@@ -26,6 +26,7 @@ CONFIG_EXTRA = '''# opt/gki.conf 开关 + 内置 CONFIG_CMDLINE（Phase 0.5）
 
 CONFIG_TAIL = '''
 # ---- Phase 0.5: opt 开关与内置 CMDLINE 生效断言（opt/apply.sh 注入）----
+grep -q "^CONFIG_NOMOUNT=y" "$O/.config" || { echo "config_gki: CONFIG_NOMOUNT did not take"; exit 1; }
 grep -q "^CONFIG_CMDLINE_EXTEND=y" "$O/.config" || { echo "config_gki: CONFIG_CMDLINE_EXTEND did not take"; exit 1; }
 while read -r _op _name; do
     [ -z "${_op:-}" ] && continue
@@ -36,6 +37,27 @@ while read -r _op _name; do
 done < <(grep -vE '^[[:space:]]*(#|$)' "$OP13_ROOT/opt/gki.conf")
 '''
 
+
+NOMOUNT_BLOCK = r'''# ---- NoMount built-in VFS 路径重定向（opt/apply.sh 注入）----
+NM_SRC=$ROOT/src/nomount/kernel/src
+[ -f "$NM_SRC/Kconfig" ] || { echo "NoMount: $NM_SRC missing"; exit 1; }
+ln -sfn ../../nomount/kernel/src "$C/fs/nomount"
+[ -f "$C/fs/nomount/Kconfig" ] || { echo "NoMount: fs/nomount link broken"; exit 1; }
+grep -q 'CONFIG_NOMOUNT' "$C/fs/Makefile" || printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> "$C/fs/Makefile"
+if ! grep -q 'source "fs/nomount/Kconfig"' "$C/fs/Kconfig"; then
+	awk '
+		/^endmenu/ { last_match = NR }
+		{ lines[NR] = $0 }
+		END {
+			for (i = 1; i <= NR; i++) {
+				if (i == last_match) print "source \"fs/nomount/Kconfig\""
+				print lines[i]
+			}
+		}
+	' "$C/fs/Kconfig" > "$C/fs/Kconfig.tmp" && mv "$C/fs/Kconfig.tmp" "$C/fs/Kconfig"
+fi
+echo "NoMount: built-in VFS redirection wired at fs/nomount"
+'''
 DROPPED_BLOCK = '''# ---- Phase 0.5: opt 死模块裁剪（opt/apply.sh 注入）----
 OP13_MODS_DROP="__DROP__ "
 _op13_saved=0
@@ -92,6 +114,19 @@ def patch_config_gki():
         print("[opt] config_gki.sh: 注入内置 CMDLINE + opt/gki.conf 开关 + 断言")
     write(rel, s)
 
+def patch_prep_common():
+    rel = "tools/prep_common.sh"
+    s = read(rel)
+    anchor = "# built-in initramfs (our module layer) unpacked after the bootloader's ramdisks, so it wins"
+    if "NoMount: built-in VFS redirection wired" in s:
+        print("[opt] prep_common.sh: NoMount 块已存在，跳过")
+        return
+    if anchor not in s:
+        raise SystemExit("[opt] prep_common.sh: 未找到 built-in initramfs 注释锚点")
+    s = s.replace(anchor, NOMOUNT_BLOCK + anchor, 1)
+    print("[opt] prep_common.sh: 注入 NoMount 内置 VFS 重定向")
+    write(rel, s)
+
 def patch_build_bootimg():
     rel = "scripts/build_bootimg.sh"
     s = read(rel)
@@ -131,5 +166,6 @@ def patch_build_bootimg():
 if __name__ == "__main__":
     patch_env_sh()
     patch_config_gki()
+    patch_prep_common()
     patch_build_bootimg()
     print("[opt] apply_inject 完成")

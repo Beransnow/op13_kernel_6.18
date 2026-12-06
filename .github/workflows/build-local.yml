@@ -99,6 +99,19 @@ jobs:
             git -C src/soc clean -fdq 2>/dev/null || true
           fi
           bash scripts/fetch.sh
+
+          # NoMount 内置 VFS 路径重定向源码（幂等拉取，锁死 commit；opt/apply.sh 注入 fs/nomount 链接）
+          NOMOUNT_URL=https://github.com/maxsteeel/nomount.git
+          NOMOUNT_REV=6849f00a342b80338fb4398765f75f014dbcd557
+          if [ "$(git -C src/nomount rev-parse -q --verify HEAD 2>/dev/null || true)" != "$NOMOUNT_REV" ]; then
+            rm -rf src/nomount
+            mkdir -p src/nomount
+            git -C src/nomount init -q
+            git -C src/nomount remote add origin "$NOMOUNT_URL"
+            git -C src/nomount fetch -q --depth 1 --no-tags origin "$NOMOUNT_REV"
+            git -C src/nomount -c advice.detachedHead=false checkout -q FETCH_HEAD
+          fi
+          echo "src/nomount: $(git -C src/nomount rev-parse --short HEAD)"
           PATH="/usr/lib/llvm-22/bin:$PATH" LIBCLANG_PATH=/usr/lib/llvm-22/lib \
             make -C src/common ARCH=arm64 LLVM=1 LLVM_IAS=1 rustavailable
 

@@ -58,6 +58,14 @@ if ! grep -q 'source "fs/nomount/Kconfig"' "$C/fs/Kconfig"; then
 fi
 echo "NoMount: built-in VFS redirection wired at fs/nomount"
 '''
+
+VENDOR_BLOCK = r'''# ---- Phase 0.5: 提前标记 opt/mods-drop.txt 死模块为已存在，避免白编（opt/apply.sh 注入）----
+for d in __DROP__; do
+    : > "$HAVE/$d.ko"
+    echo "build_vendor: opt 跳过死模块编译 $d.ko"
+done
+
+'''
 DROPPED_BLOCK = '''# ---- Phase 0.5: opt 死模块裁剪（opt/apply.sh 注入）----
 OP13_MODS_DROP="__DROP__ "
 _op13_saved=0
@@ -127,6 +135,24 @@ def patch_prep_common():
     print("[opt] prep_common.sh: 注入 NoMount 内置 VFS 重定向")
     write(rel, s)
 
+def patch_build_vendor():
+    rel = "scripts/build_vendor.sh"
+    s = read(rel)
+    if "opt 跳过死模块编译" in s:
+        print("[opt] build_vendor.sh: 死模块跳过块已存在，跳过")
+        return
+    drop = [ln.strip() for ln in (root / "opt" / "mods-drop.txt").read_text(encoding="utf-8").split("\n")
+            if ln.strip() and not ln.strip().startswith("#")]
+    if not drop:
+        print("[opt] build_vendor.sh: opt/mods-drop.txt 为空，跳过")
+        return
+    anchor = 'SYMS="$S/Module.symvers'
+    if anchor not in s:
+        raise SystemExit("[opt] build_vendor.sh: 未找到 SYMS 锚点")
+    s = s.replace(anchor, VENDOR_BLOCK.replace("__DROP__", " ".join(drop)) + anchor, 1)
+    print("[opt] build_vendor.sh: 注入死模块提前跳过 " + " ".join(drop))
+    write(rel, s)
+
 def patch_build_bootimg():
     rel = "scripts/build_bootimg.sh"
     s = read(rel)
@@ -167,5 +193,6 @@ if __name__ == "__main__":
     patch_env_sh()
     patch_config_gki()
     patch_prep_common()
+    patch_build_vendor()
     patch_build_bootimg()
     print("[opt] apply_inject 完成")

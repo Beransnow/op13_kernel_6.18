@@ -24,7 +24,7 @@ on:
       jobs:
         description: '并发线程数'
         type: string
-        default: '16'
+        default: '20'
 
 concurrency:
   group: kbuild-618
@@ -115,6 +115,39 @@ jobs:
           PATH="/usr/lib/llvm-22/bin:$PATH" LIBCLANG_PATH=/usr/lib/llvm-22/lib \
             make -C src/common ARCH=arm64 LLVM=1 LLVM_IAS=1 rustavailable
 
+      # 官方原版 tiann/KernelSU（杜绝 BakaSU 混入；origin/HEAD 硬断言 + GITHUB_STEP_SUMMARY 留证）
+      - name: 官方 tiann/KernelSU 切换步骤
+        if: inputs.mode == 'full'
+        run: |
+          set -euo pipefail
+          KSU_ORIGIN=https://github.com/tiann/KernelSU.git
+          cur=$(git -C src/KernelSU remote get-url origin 2>/dev/null || true)
+          if [ -d src/KernelSU/.git ] && [ "$cur" != "$KSU_ORIGIN" ]; then
+            echo "现有 src/KernelSU origin 非 tiann/KernelSU（$cur），删除重建"
+            rm -rf src/KernelSU
+          fi
+          if [ ! -d src/KernelSU/.git ]; then
+            git clone --filter=blob:none "$KSU_ORIGIN" src/KernelSU
+          else
+            git -C src/KernelSU remote set-url origin "$KSU_ORIGIN" 2>/dev/null || true
+            git -C src/KernelSU fetch --tags --unshallow origin main 2>/dev/null \
+              || git -C src/KernelSU fetch --tags origin main
+            git -C src/KernelSU reset --hard FETCH_HEAD
+          fi
+          # 硬断言：origin 必须是 tiann/KernelSU，且 HEAD 提交信息非空
+          [ "$(git -C src/KernelSU remote get-url origin)" = "$KSU_ORIGIN" ] \
+            || { echo "::error::src/KernelSU origin 不是 tiann/KernelSU"; exit 1; }
+          [ -n "$(git -C src/KernelSU log -1 --format=%s)" ] \
+            || { echo "::error::src/KernelSU HEAD 提交信息为空"; exit 1; }
+          KSU_COMMIT=$(git -C src/KernelSU rev-parse --short HEAD)
+          KSU_TAG=$(git -C src/KernelSU describe --tags --abbrev=0 2>/dev/null || echo '(none)')
+          KSU_COUNT=$(git -C src/KernelSU rev-list --count HEAD)
+          KSU_VERSION=$((30000 + KSU_COUNT))
+          echo "原版 KernelSU: commit=$KSU_COMMIT tag=$KSU_TAG rev-list-count=$KSU_COUNT KSU_VERSION=$KSU_VERSION"
+          {
+            echo '### 内置 KernelSU'
+            echo "- 官方 tiann/KernelSU: $KSU_COMMIT（最新 tag $KSU_TAG，KSU_VERSION=$KSU_VERSION）"
+          } >> "$GITHUB_STEP_SUMMARY"
       # 纯净源码树：保证 prep_common.sh（本仓 opt 补丁注入的 3042e1b）每次幂等应用，不影响 ccache 命中
       - name: src/common 纯净工作树（mode=full）
         if: inputs.mode == 'full'
@@ -225,7 +258,7 @@ jobs:
             echo "mode: ${{ inputs.mode }}  daily_mode: ${{ inputs.daily_mode }}"
             echo '### 体积与 SHA256'
             for f in out/boot/boot-full.img out/boot/boot-full-flash.img out/boot/boot-full-flash-avb.img; do
-              [ -f "$f" ] && awk -v f="$f" 'BEGIN{printf "%s: %d B (%.2f MiB)\n", f, s, s/1048576}' s=$(stat -c %s "$f")
+              [ -f "$f" ] && awk -v f="$f" -v s="$(stat -c %s "$f")" 'BEGIN{printf "%s: %d B (%.2f MiB)\n", f, s, s/1048576}'
             done
             sha256sum out/boot/boot-full-flash-avb.img 2>/dev/null || true
           } >> "$GITHUB_STEP_SUMMARY"

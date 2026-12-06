@@ -1,0 +1,5 @@
+# 一加 13 实测加载 qca_cld3_peach_v2，以下两份 WiFi 驱动合计 47.74 MiB 永不加载
+qca_cld3_peach
+qca_cld3_kiwi_v2
+# 内核锁压测调试模块
+oplus_lock_torture

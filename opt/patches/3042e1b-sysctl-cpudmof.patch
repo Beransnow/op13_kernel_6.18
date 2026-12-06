@@ -1,0 +1,102 @@
+From 3042e1b6cd4b1eb1e46dc25ece2e8ebfd1a62e19 Mon Sep 17 00:00:00 2001
+From: kernel-upstream-test <gochmyradov0@gmail.com>
+Date: Mon, 30 Nov 2026 14:59:27 +0100
+Subject: [PATCH] fix: test-71's dmesg: sysctl tables with a { } sentinel, the
+ zygote watchdog, cpudmof's idle wait
+
+- kernel: a sysctl table ends at its first entry without a procname, as 6.6 read it. 6.11
+  dropped that stop, so every 6.6 vendor table ending in { } was refused whole: fbg,
+  game_frame_sync, sched-penalty's walt/sched_auto_penalty and six net/oplus_* tables, and
+  oplus_network_game_first did not load (-ENOMEM without its table)
+- op13_deadline: zygote counts as up once system_server runs; ART renames zygote's main thread
+  "main", so a normal boot dumped "no zygote" at 60, 120 and 180 s
+- qti_dmof_scmi: the per-CPU cpudmof threads wait in TASK_IDLE, not TASK_KILLABLE (eight threads
+  in D state, the load average 8 higher)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017X7bEV9J7MLpxnwivx87fS
+---
+ scripts/soc_fix.py   |  7 +++++++
+ tools/prep_common.sh | 34 +++++++++++++++++++++++++++++++++-
+ 2 files changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/scripts/soc_fix.py b/scripts/soc_fix.py
+index 70a2ff9..1e47691 100755
+--- a/scripts/soc_fix.py
++++ b/scripts/soc_fix.py
+@@ -72,6 +72,13 @@ EDITS = [
+      "\t\t\t\twait_for_completion(wq);\n\t\t\t\tfill_wq_resume_args(smc, smc_call_ctx);\n",
+      "\t\t\t\twait_for_completion_state(wq, TASK_IDLE);\t/* op13 (scripts/soc_fix.py) */\n"
+      "\t\t\t\tfill_wq_resume_args(smc, smc_call_ctx);\n"),
++    # DMOF's per-CPU threads (cpudmof/N) wait for a request from its sysfs file, which may never
++    # come, in TASK_KILLABLE: uninterruptible, so all eight sat in D, looked hung in every task dump
++    # and kept the load average 8 higher (test-71). A kernel thread gets no SIGKILL, so TASK_IDLE
++    # is the same wait without either
++    ("drivers/soc/qcom/qti_dmof_scmi.c",
++     "\t\twait_event_killable(fds->waitq[cpu], per_cpu(need_ack, cpu));\n",
++     "\t\twait_event_idle(fds->waitq[cpu], per_cpu(need_ack, cpu));\t/* op13 (scripts/soc_fix.py) */\n"),
+     # 6.18's blk-crypto calls the standard key type RAW
+     ("drivers/mmc/host/cqhci-crypto.c", "profile->key_types_supported = BLK_CRYPTO_KEY_TYPE_STANDARD;",
+      "profile->key_types_supported = BLK_CRYPTO_KEY_TYPE_RAW;"),
+diff --git a/tools/prep_common.sh b/tools/prep_common.sh
+index f2c5bcd..d5701ae 100755
+--- a/tools/prep_common.sh
++++ b/tools/prep_common.sh
+@@ -395,6 +395,9 @@ if ! grep -q 'op13_deadline' $PA; then
+ static unsigned int op13_deadline;
+ core_param(op13_deadline, op13_deadline, uint, 0444);
+ 
++/* zygote, or the system_server it forks: ART names zygote's main thread "main" once it starts, so
++ * by the deadline zygote's comm is no longer "zygote64" (test-71: a boot that reached the home
++ * screen at ~12 s dumped "no zygote" at 60, 120 and 180 s); system_server keeps its name */
+ static bool op13_zygote_seen(void)
+ {
+ 	struct task_struct *p;
+@@ -402,7 +405,7 @@ static bool op13_zygote_seen(void)
+ 
+ 	rcu_read_lock();
+ 	for_each_process(p) {
+-		if (!strncmp(p->comm, "zygote", 6)) {
++		if (!strncmp(p->comm, "zygote", 6) || !strcmp(p->comm, "system_server")) {
+ 			seen = true;
+ 			break;
+ 		}
+@@ -724,6 +727,35 @@ PY2
+ 	echo "op13_proc_mkdir_shared: shared top-level /proc directories"
+ fi
+ 
++# A sysctl table ends at its first entry without a procname, as 6.6 read it: 6.6's vendor code ends
++# every table with a { } sentinel, and register_sysctl() is register_sysctl_sz(ARRAY_SIZE) since
++# 6.6 too, but 6.11 dropped the "&& entry->procname" stop from list_for_each_table_entry, so the
++# sentinel became an entry of its own and sysctl_check_table() refuses the whole table ("procname
++# is null", "No proc_handler"). test-71: 9 tables -- fbg, game_frame_sync, sched-penalty's
++# walt/sched_auto_penalty and 6 net/oplus_* -- were never created, and oplus_network_game_first did
++# not load at all (its init returns -ENOMEM without its table). Entries past the first unnamed one
++# were never read on 6.6 either. register_net_sysctl_sz() comes through here as well.
++PS=$C/fs/proc/proc_sysctl.c
++if ! grep -q 'op13: a table ends at its first' $PS; then
++	python3 -I - "$PS" <<'PY2'
++import sys
++p = sys.argv[1]
++t = open(p).read()
++old = ("\tstruct ctl_dir *dir;\n\tstruct ctl_node *node;\n\n"
++       "\theader = kzalloc(sizeof(struct ctl_table_header) +\n")
++new = ("\tstruct ctl_dir *dir;\n\tstruct ctl_node *node;\n\n"
++       "\t/* op13: a table ends at its first entry without a procname, its { } sentinel, as 6.6\n"
++       "\t * read it (tools/prep_common.sh) */\n"
++       "\tfor (size_t i = 0; i < table_size; i++) {\n"
++       "\t\tif (!table[i].procname) {\n\t\t\ttable_size = i;\n\t\t\tbreak;\n\t\t}\n\t}\n\n"
++       "\theader = kzalloc(sizeof(struct ctl_table_header) +\n")
++assert t.count(old) == 1, "__register_sysctl_table"
++open(p, "w").write(t.replace(old, new, 1))
++PY2
++	grep -q 'op13: a table ends at its first' $PS || { echo "sysctl sentinel: edit failed"; exit 1; }
++	echo "sysctl: tables end at their { } sentinel, as in 6.6"
++fi
++
+ # A NAPI context that was never added (napi->dev NULL) is deleted or disabled as in 6.6: nothing to
+ # do. 6.18 takes the device's instance lock first (netdev_lock(napi->dev)), so the same call is a
+ # NULL dereference. IPA deletes the TX NAPI of every producer pipe it tears down, added or not: the
+-- 
+2.56.1.windows.1
+

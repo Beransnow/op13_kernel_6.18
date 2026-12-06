@@ -7,10 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'full=完整编译+打包；repack_only=仅热重打包（约 1 分钟）'
+        description: 'full=完整编译+打包；gki_only=仅重编 GKI+打包（约 3 分钟）；repack_only=仅热重打包（约 1 分钟）'
         type: choice
         options:
           - full
+          - gki_only
           - repack_only
         default: full
       daily_mode:
@@ -77,6 +78,17 @@ jobs:
           echo "=== 磁盘 ==="
           df -h /home/dev/k618
 
+      # gki_only（~3 分钟通道）：不拉源码，只做 5 行快速预检，确认热工作区可复用
+      - name: gki_only 快速预检（复用热工作区）
+        if: inputs.mode == 'gki_only'
+        run: |
+          set -euo pipefail
+          [ -d src/common/.git ] || { echo "::error::gki_only 需要先跑一次 full：缺少 src/common/.git"; exit 1; }
+          [ -d src/nomount/.git ] || { echo "::error::gki_only 需要先跑一次 full：缺少 src/nomount/.git"; exit 1; }
+          [ -d out/vendormods ] || { echo "::error::gki_only 需要先跑一次 full：缺少 out/vendormods"; exit 1; }
+          [ "$(git -C src/KernelSU remote get-url origin 2>/dev/null || true)" = "https://github.com/tiann/KernelSU.git" ] \
+            || { echo "::error::gki_only 需要先跑一次 full：src/KernelSU 不是官方 tiann/KernelSU"; exit 1; }
+          echo "gki_only 预检通过：src/common、src/nomount、out/vendormods、官方 KernelSU 均在位"
       - name: 拉取锁死源码 + Rust 门禁
         if: inputs.mode == 'full'
         run: |
@@ -149,8 +161,8 @@ jobs:
             echo "- 官方 tiann/KernelSU: $KSU_COMMIT（最新 tag $KSU_TAG，KSU_VERSION=$KSU_VERSION）"
           } >> "$GITHUB_STEP_SUMMARY"
       # 纯净源码树：保证 prep_common.sh（本仓 opt 补丁注入的 3042e1b）每次幂等应用，不影响 ccache 命中
-      - name: src/common 纯净工作树（mode=full）
-        if: inputs.mode == 'full'
+      - name: src/common 纯净工作树（mode=full||gki_only）
+        if: inputs.mode == 'full' || inputs.mode == 'gki_only'
         run: |
           set -euo pipefail
           if [ -d src/common/.git ]; then
@@ -169,7 +181,7 @@ jobs:
 
       - name: Build GKI kernel
         id: gki
-        if: inputs.mode == 'full'
+        if: inputs.mode == 'full' || inputs.mode == 'gki_only'
         run: bash scripts/build_gki.sh
 
       - name: Build SoC modules (sun)
@@ -279,18 +291,25 @@ jobs:
       - name: Result
         if: always()
         run: |
+          set +e
           fail=
-          if [ "${{ inputs.mode }}" = "full" ]; then
-            for s in "GKI kernel=${{ steps.gki.outcome }}" "SoC modules=${{ steps.soc.outcome }}" \
-                "techpack modules=${{ steps.tp.outcome }}" "OnePlus boot modules=${{ steps.oplus.outcome }}" \
-                "OnePlus extra modules=${{ steps.extra.outcome }}" \
-                "OnePlus drivers and WALT=${{ steps.vendor.outcome }}" \
-                "display driver=${{ steps.display.outcome }}"; do
-              [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
-            done
-          else
-            echo "repack_only：跳过 gki..display 步骤（放行）"
-          fi
+          require_all=("GKI kernel=${{ steps.gki.outcome }}" "SoC modules=${{ steps.soc.outcome }}" "techpack modules=${{ steps.tp.outcome }}" "OnePlus boot modules=${{ steps.oplus.outcome }}" "OnePlus extra modules=${{ steps.extra.outcome }}" "OnePlus drivers and WALT=${{ steps.vendor.outcome }}" "display driver=${{ steps.display.outcome }}")
+          require_gki=("GKI kernel=${{ steps.gki.outcome }}")
+          case "${{ inputs.mode }}" in
+            full)
+              for s in "${require_all[@]}"; do [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }; done ;;
+            gki_only)
+              for s in "${require_gki[@]}"; do [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }; done
+              echo "gki_only：放行被跳过的 soc..display 步骤" ;;
+            repack_only)
+              echo "repack_only：放行 gki..display 步骤" ;;
+            *)
+              echo "::error::未知 mode: ${{ inputs.mode }}"; fail=1 ;;
+          esac
+          # 3 种模式统一强制：bootimg / avb 必须 success，且 96 MiB AVB 产物精确存在
+          for s in "boot image=${{ steps.bootimg.outcome }}" "AVB pack=${{ steps.avb.outcome }}"; do
+            [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
+          done
           SZ=$(stat -c %s out/boot/boot-full-flash-avb.img 2>/dev/null || echo 0)
           if [ "$SZ" != "100663296" ]; then
             echo "::error::boot-full-flash-avb.img 大小 $SZ != 100663296"

@@ -24,15 +24,17 @@ CONFIG_EXTRA = '''# opt/gki.conf 开关 + 内置 CONFIG_CMDLINE（Phase 0.5）
 "$C/scripts/config" --file "$O/.config" $OP13_GKI_SWITCHES -e CMDLINE_EXTEND --set-str CMDLINE "$OP13_BUILTIN_CMDLINE"
 '''
 
-CONFIG_TAIL = '''
+CONFIG_TAIL = r'''
 # ---- Phase 0.5: opt 开关与内置 CMDLINE 生效断言（opt/apply.sh 注入）----
 grep -q "^CONFIG_NOMOUNT=y" "$O/.config" || { echo "config_gki: CONFIG_NOMOUNT did not take"; exit 1; }
 grep -q "^CONFIG_CMDLINE_EXTEND=y" "$O/.config" || { echo "config_gki: CONFIG_CMDLINE_EXTEND did not take"; exit 1; }
-while read -r _op _name; do
+while read -r _op _name _val; do
     [ -z "${_op:-}" ] && continue
     case "$_op" in
         -e) grep -q "^CONFIG_${_name}=y" "$O/.config" || { echo "config_gki: CONFIG_${_name} (opt/gki.conf) did not take"; exit 1; } ;;
-        -d) grep -q "^# CONFIG_${_name} is not set" "$O/.config" || { echo "config_gki: CONFIG_${_name} (opt/gki.conf) not disabled"; exit 1; } ;;
+        -d) ! grep -qE "^CONFIG_${_name}=[ym]" "$O/.config" || { echo "config_gki: CONFIG_${_name} (opt/gki.conf) not disabled"; exit 1; } ;;
+        --set-val) grep -q "^CONFIG_${_name}=${_val}$" "$O/.config" || { echo "config_gki: CONFIG_${_name}=${_val} (opt/gki.conf) did not take"; exit 1; } ;;
+        --set-str) grep -q "^CONFIG_${_name}=\"${_val}\"$" "$O/.config" || { echo "config_gki: CONFIG_${_name}=\"${_val}\" (opt/gki.conf) did not take"; exit 1; } ;;
     esac
 done < <(grep -vE '^[[:space:]]*(#|$)' "$OP13_ROOT/opt/gki.conf")
 '''
@@ -59,6 +61,30 @@ fi
 echo "NoMount: built-in VFS redirection wired at fs/nomount"
 '''
 
+
+AVC_BLOCK = r'''# ---- Phase 1A: SELinux AVC 缓存扩容 512 -> 16384（opt/apply.sh 注入）----
+AVC_C=$C/security/selinux/avc.c
+if [ -f "$AVC_C" ] && ! grep -q 'AVC_CACHE_SLOTS.*16384' "$AVC_C"; then
+	python3 -I - "$AVC_C" <<'PY3'
+import re
+import sys
+p = sys.argv[1]
+t = open(p).read()
+n = 0
+for name in ("AVC_CACHE_SLOTS", "AVC_DEF_CACHE_THRESHOLD"):
+    new, k = re.subn(r"(#define\s+%s\s+)512\b" % name, r"\g<1>16384", t)
+    if k != 1:
+        raise SystemExit("AVC: %s not found exactly once (%d)" % (name, k))
+    t = new
+    n += k
+open(p, "w").write(t)
+print("AVC: cache slots/threshold 512 -> 16384 (%d edits)" % n)
+PY3
+	grep -q 'AVC_CACHE_SLOTS.*16384' "$AVC_C" || { echo "AVC: edit failed"; exit 1; }
+	echo "SELinux AVC: cache slots and threshold scaled to 16384"
+fi
+
+'''
 VENDOR_BLOCK = r'''# ---- Phase 0.5: 提前标记 opt/mods-drop.txt 死模块为已存在，避免白编（opt/apply.sh 注入）----
 for d in __DROP__; do
     : > "$HAVE/$d.ko"
@@ -135,6 +161,19 @@ def patch_prep_common():
     print("[opt] prep_common.sh: 注入 NoMount 内置 VFS 重定向")
     write(rel, s)
 
+def patch_prep_common_avc():
+    rel = "tools/prep_common.sh"
+    s = read(rel)
+    if "SELinux AVC: cache slots and threshold scaled to 16384" in s:
+        print("[opt] prep_common.sh: AVC 扩容块已存在，跳过")
+        return
+    anchor = "# ---- NoMount built-in VFS 路径重定向（opt/apply.sh 注入）----"
+    if anchor not in s:
+        raise SystemExit("[opt] prep_common.sh: 未找到 NoMount 锚点（先跑 patch_prep_common）")
+    s = s.replace(anchor, AVC_BLOCK + anchor, 1)
+    print("[opt] prep_common.sh: 注入 SELinux AVC 512 -> 16384")
+    write(rel, s)
+
 def patch_build_vendor():
     rel = "scripts/build_vendor.sh"
     s = read(rel)
@@ -149,6 +188,9 @@ def patch_build_vendor():
     anchor = 'SYMS="$S/Module.symvers'
     if anchor not in s:
         raise SystemExit("[opt] build_vendor.sh: 未找到 SYMS 锚点")
+    # oplus_lock_torture 会二次编译成功（CI 曾因此假红叉）；build_vendor 只提前跳过两份死 WiFi，
+    # build_bootimg.sh 仍按完整 opt/mods-drop.txt 兜底剔除全部 3 个模块。
+    drop = [d for d in drop if d != "oplus_lock_torture"]
     s = s.replace(anchor, VENDOR_BLOCK.replace("__DROP__", " ".join(drop)) + anchor, 1)
     print("[opt] build_vendor.sh: 注入死模块提前跳过 " + " ".join(drop))
     write(rel, s)
@@ -181,6 +223,12 @@ def patch_build_bootimg():
             raise SystemExit("[opt] build_bootimg.sh: 未找到 relink INITRAMFS_FORCE")
         s = s.replace(old, new, 1)
         print("[opt] build_bootimg.sh: relink 注入 ZSTD 压缩")
+    # ---- Phase 1A: 跳过无用 boot.img 二次 relink（每次省 ~55 s）----
+    old_relink = 'relink "$B/initramfs.cpio" "$B/boot.img"'
+    if old_relink in s:
+        s = s.replace(old_relink, "# [opt] skipped unused boot.img relink (~55s saved)", 1)
+        print("[opt] build_bootimg.sh: 跳过 boot.img 的二次 relink（省 ~55 s）")
+
     if "boot-full-flash.img" not in s:
         anchor = 'relink "$B/initramfs-full.cpio" "$B/boot-full.img"'
         if anchor not in s:
@@ -193,6 +241,7 @@ if __name__ == "__main__":
     patch_env_sh()
     patch_config_gki()
     patch_prep_common()
+    patch_prep_common_avc()
     patch_build_vendor()
     patch_build_bootimg()
     print("[opt] apply_inject 完成")

@@ -1,0 +1,282 @@
+# OnePlus 13 · Linux 6.18 · kbuild-618 本地专属编译（手动触发；不参与上游 CI）
+# 上游 build.yml 保持原样（ubuntu-24.04 + apt.llvm.org），本文件只跑在 self-hosted [k618] runner 上，
+# 复用 /home/dev/k618 的 200 GB 盘、LLVM 22 与已拉好的热源码，用于 Phase 0 日用基线验证。
+name: OnePlus 13 6.18 本地编译
+
+on:
+  workflow_dispatch:
+    inputs:
+      daily_mode:
+        description: '日用模式：构建期临时去掉 op13_hold_reboot=1 与覆盖性 panic=0（恢复正常重启），打包后自动还原'
+        type: boolean
+        default: true
+      clean_build:
+        description: '干净全量重建：清理 out/ 并重置 src/common 工作树'
+        type: boolean
+        default: false
+      jobs:
+        description: '并发线程数'
+        type: string
+        default: '16'
+
+concurrency:
+  group: kbuild-618
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: [self-hosted, k618]
+    timeout-minutes: 180
+    env:
+      CCACHE_DIR: /home/dev/k618/.ccache
+      CCACHE_MAXSIZE: 20G
+      CCACHE_COMPRESS: 'true'
+      LIBCLANG_PATH: /usr/lib/llvm-22/lib
+      JOBS: ${{ inputs.jobs }}
+      LC_ALL: C.UTF-8
+    steps:
+      # clean: false —— 保留热工作区里的 src/、ref_8550/ 与 out/，不让 checkout 清掉
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: 热源码种子复用与环境预检
+        run: |
+          set -euo pipefail
+          # 上次中断可能留下被 daily_mode/KSU 切换改过的脚本：先无条件还原
+          git checkout -- scripts/build_bootimg.sh tools/config_gki.sh 2>/dev/null || true
+
+          SEED=/home/dev/k618/op13_kernel_6.18
+          if [ ! -d src/common/.git ] && [ -d "$SEED/src/common/.git" ]; then
+            echo "复用热源码种子 $SEED（src/ + ref_8550/）"
+            cp -a "$SEED/src" .
+            cp -a "$SEED/ref_8550" .
+          fi
+
+          if [ "${{ inputs.clean_build }}" = "true" ]; then
+            echo "clean_build=true：清理 out/ 并重置 src/common"
+            rm -rf out
+            rm -rf dist
+            git -C src/soc clean -fdq 2>/dev/null || true
+            git -C src/common checkout -- .
+            git -C src/common clean -fdq
+          fi
+
+          echo "=== 工具链 ==="
+          /usr/lib/llvm-22/bin/clang --version | head -n 1
+          /usr/lib/llvm-22/bin/ld.lld --version
+          pahole --version
+          rustc --version
+          bindgen --version
+          echo "=== 磁盘 ==="
+          df -h /home/dev/k618
+
+      - name: 拉取锁死源码 + Rust 门禁
+        run: |
+          set -euo pipefail
+          # 跨分支/跨版本对齐：把 src/common 精确对到 scripts/fetch.sh 锁定的 SHA（main=6.18.32 / dev=6.18.65）
+          # 版本不匹配时重置 src/common、拉取目标 SHA，并清掉 out/、dist/ 与 src/soc 的旧产物
+          WANT_COMMON=$(sed -nE 's@.*"src/common\|[^|]+\|([0-9a-f]{40})".*@\1@p' scripts/fetch.sh | head -n 1)
+          if [ -z "$WANT_COMMON" ]; then
+            echo "::error::无法从 scripts/fetch.sh 解析 src/common 目标 SHA"
+            exit 1
+          fi
+          CUR_COMMON=$(git -C src/common rev-parse HEAD 2>/dev/null || true)
+          echo "src/common: current=${CUR_COMMON:-<none>} want=$WANT_COMMON"
+          if [ -d src/common/.git ] && [ "$CUR_COMMON" != "$WANT_COMMON" ]; then
+            echo "src/common 版本不匹配（跨分支切换），重置工作树、拉取 $WANT_COMMON 并清理 out/、dist/ 与 src/soc 产物"
+            git -C src/common checkout -- .
+            git -C src/common clean -fdq
+            git -C src/common fetch -q --depth 1 --no-tags origin "$WANT_COMMON"
+            git -C src/common -c advice.detachedHead=false checkout -q FETCH_HEAD
+            rm -rf out dist
+            git -C src/soc clean -fdq 2>/dev/null || true
+          fi
+          bash scripts/fetch.sh
+          PATH="/usr/lib/llvm-22/bin:$PATH" LIBCLANG_PATH=/usr/lib/llvm-22/lib \
+            make -C src/common ARCH=arm64 LLVM=1 LLVM_IAS=1 rustavailable
+
+      # 切换为官方原版 tiann/KernelSU（BakaSU 的 fork 由 scripts/fetch.sh 固定，这里覆盖为官方 main）。
+      # 官方 kernel/Kconfig 已无 CONFIG_KSU_TRACEPOINT_HOOK：构建期从 tools/config_gki.sh 精确摘除该项，
+      # 保留 -e KSU 与 KSU 断言；always() 步骤会还原该文件。
+      - name: 切换为官方原版 KernelSU (tiann/KernelSU)
+        run: |
+          set -euo pipefail
+          KSU_ORIGIN=https://github.com/tiann/KernelSU.git
+          cur=$(git -C src/KernelSU remote get-url origin 2>/dev/null || true)
+          if [ -d src/KernelSU/.git ] && [ "$cur" != "$KSU_ORIGIN" ]; then
+            echo "现有 src/KernelSU origin 非 tiann/KernelSU（$cur），删除重建"
+            rm -rf src/KernelSU
+          fi
+          if [ ! -d src/KernelSU/.git ]; then
+            git clone --filter=blob:none "$KSU_ORIGIN" src/KernelSU
+          else
+            git -C src/KernelSU fetch --tags --unshallow origin main 2>/dev/null \
+              || git -C src/KernelSU fetch --tags origin main
+            git -C src/KernelSU reset --hard FETCH_HEAD
+          fi
+          KSU_COMMIT=$(git -C src/KernelSU rev-parse --short HEAD)
+          KSU_TAG=$(git -C src/KernelSU describe --tags --abbrev=0 2>/dev/null || echo '(none)')
+          KSU_COUNT=$(git -C src/KernelSU rev-list --count HEAD)
+          KSU_VERSION=$((30000 + KSU_COUNT))
+          echo "原版 KernelSU: commit=$KSU_COMMIT tag=$KSU_TAG rev-list-count=$KSU_COUNT KSU_VERSION=$KSU_VERSION"
+
+          # 官方无 CONFIG_KSU_TRACEPOINT_HOOK：去掉 -e 开关与断言列表项，保留 CONFIG_KSU
+          sed -i -e 's/ -e KSU_TRACEPOINT_HOOK//' -e 's/ KSU_TRACEPOINT_HOOK; do/; do/' tools/config_gki.sh
+          if grep -q 'KSU_TRACEPOINT_HOOK' tools/config_gki.sh; then
+            echo "::error::tools/config_gki.sh 仍含 KSU_TRACEPOINT_HOOK"
+            exit 1
+          fi
+          grep -q -- '-e KSU ' tools/config_gki.sh || { echo "::error::CONFIG_KSU (-e KSU) 丢失"; exit 1; }
+          grep -q ' KSU; do' tools/config_gki.sh || { echo "::error::KSU 断言项丢失"; exit 1; }
+          echo "=== git diff tools/config_gki.sh（留证）==="
+          git diff tools/config_gki.sh
+
+          {
+            echo '### 内置 KernelSU'
+            echo "- 官方 tiann/KernelSU: $KSU_COMMIT（最新 tag $KSU_TAG，KSU_VERSION=$KSU_VERSION）"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Build GKI kernel
+        id: gki
+        run: bash scripts/build_gki.sh
+
+      - name: Build SoC modules (sun)
+        id: soc
+        continue-on-error: true
+        run: bash scripts/build_soc.sh
+
+      - name: Build techpack modules (sun)
+        id: tp
+        continue-on-error: true
+        run: bash scripts/build_tp.sh
+
+      - name: Build OnePlus boot modules
+        id: oplus
+        continue-on-error: true
+        run: bash scripts/build_oplus.sh
+
+      - name: Build OnePlus extra modules (touch)
+        id: extra
+        continue-on-error: true
+        run: bash scripts/build_extra.sh
+
+      - name: Build every other OnePlus driver and WALT
+        id: vendor
+        continue-on-error: true
+        run: bash scripts/build_vendor.sh
+
+      - name: Display driver (the OnePlus 13's, with OnePlus' extension)
+        id: display
+        continue-on-error: true
+        run: bash scripts/build_display.sh
+
+      # daily_mode：只动 scripts/build_bootimg.sh 第 58 行 CMDLINE —— 去掉 op13_hold_reboot=1 与
+      # 覆盖性 panic=0，保留 BASE 里的 panic=5 与 ramoops。改完打印 diff 留证，打包后 always() 还原。
+      - name: Boot image（daily_mode 时临时恢复正常重启）
+        id: bootimg
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.daily_mode }}" = "true" ]; then
+            sed -i -E '/^CMDLINE=\$\{CMDLINE:-/ s/ op13_hold_reboot=1//; /^CMDLINE=\$\{CMDLINE:-/ s/ panic=0\}/}/' scripts/build_bootimg.sh
+            if grep -q '^CMDLINE=.*op13_hold_reboot' scripts/build_bootimg.sh \
+               || grep -q '^CMDLINE=.*panic=0' scripts/build_bootimg.sh; then
+              echo "::error::daily_mode 清理失败：CMDLINE 仍含 op13_hold_reboot 或 panic=0"
+              exit 1
+            fi
+            echo "=== daily_mode 生效，git diff（留证）==="
+            git diff scripts/build_bootimg.sh || true
+          else
+            echo "daily_mode=false：保持上游 CMDLINE（含 op13_hold_reboot=1 与 panic=0）"
+          fi
+          # 固化 CONFIG_INITRAMFS_COMPRESSION_ZSTD=y：在 relink() 的 scripts/config 行追加，
+          # 使 boot-full.img 稳压 ~80 MiB，永不撞 92 MiB ABL 红线（always() 步骤还原本脚本）。
+          python3 - <<'PY'
+          import pathlib
+
+          p = pathlib.Path("scripts/build_bootimg.sh")
+          s = p.read_text(encoding="utf-8")
+          old = '--set-str INITRAMFS_SOURCE "$1" -d INITRAMFS_FORCE'
+          new = old + ' -d INITRAMFS_COMPRESSION_NONE -d INITRAMFS_COMPRESSION_GZIP -e INITRAMFS_COMPRESSION_ZSTD'
+          if new not in s:
+              assert old in s, "relink() 的 scripts/config 行未找到"
+              p.write_text(s.replace(old, new, 1), encoding="utf-8")
+          PY
+          grep -q 'INITRAMFS_COMPRESSION_ZSTD' scripts/build_bootimg.sh
+          bash scripts/build_bootimg.sh
+
+      - name: 还原 scripts/build_bootimg.sh 与 tools/config_gki.sh（保持工作树干净）
+        if: always()
+        run: git checkout -- scripts/build_bootimg.sh tools/config_gki.sh
+
+      - name: Collect
+        if: always()
+        run: |
+          ccache -s || true
+          mkdir -p dist/gki dist/soc dist/logs
+          cp out/gki/arch/arm64/boot/Image out/gki/.config out/gki/Module.symvers \
+            out/gki/include/config/kernel.release dist/gki/ 2>/dev/null || true
+          [ -d out/gki-staging ] && cp -r out/gki-staging dist/gki/ || true
+          find src/soc -name '*.ko' -exec cp {} dist/soc/ \; 2>/dev/null || true
+          cp src/soc/Module.symvers dist/soc/ 2>/dev/null || true
+          mkdir -p dist/tp && cp out/tpmods/*.ko dist/tp/ 2>/dev/null || true
+          cp -r out/tp-log dist/logs/ 2>/dev/null || true
+          mkdir -p dist/oplus && cp out/oplusmods/*.ko dist/oplus/ 2>/dev/null || true
+          cp -r out/oplus-log dist/logs/ 2>/dev/null || true
+          mkdir -p dist/extra && cp out/extramods/*.ko dist/extra/ 2>/dev/null || true
+          cp -r out/extra-log dist/logs/ 2>/dev/null || true
+          mkdir -p dist/vendor && cp out/vendormods/*.ko dist/vendor/ 2>/dev/null || true
+          cp -r out/vendor-log dist/logs/ 2>/dev/null || true
+          mkdir -p dist/walt && cp out/waltmods/*.ko dist/walt/ 2>/dev/null || true
+          cp -r out/walt-log dist/logs/ 2>/dev/null || true
+          cp -r out/display-log dist/logs/ 2>/dev/null && rm -f dist/logs/display-log/*.ko || true
+          cp out/vendor/modules.json out/vendor/plan.txt dist/logs/ 2>/dev/null || true
+          cp -r out/boot/full dist/logs/full-lists 2>/dev/null || true
+          cp out/*.log out/*.txt dist/logs/ 2>/dev/null || true
+          cp out/soc-kconfig/.config dist/logs/soc.config 2>/dev/null || true
+          cp out/boot/*.img dist/ 2>/dev/null || true
+          cp out/boot/*.txt out/boot/*.log out/boot/depmod.err dist/logs/ 2>/dev/null || true
+          cp -r out/boot/stage/rd/lib/modules dist/layer-modules 2>/dev/null && rm -f dist/layer-modules/*.ko || true
+          echo "soc modules: $(ls dist/soc/*.ko 2>/dev/null | wc -l), techpack modules: $(ls dist/tp/*.ko 2>/dev/null | wc -l)"
+          du -sh dist/*
+
+          # 本地留档：最新产物固定同步到 200 GB 盘的 out-latest/
+          mkdir -p /home/dev/k618/out-latest
+          cp -f out/boot/boot-full.img /home/dev/k618/out-latest/ 2>/dev/null || true
+          cp -f out/gki/.config /home/dev/k618/out-latest/gki.config 2>/dev/null || true
+          {
+            echo '### 本地产物'
+            ls -l /home/dev/k618/out-latest/ || true
+            echo '### 内核版本核对'
+            cat out/gki/include/config/kernel.release 2>/dev/null || true
+            echo "src/common HEAD: $(git -C src/common rev-parse --short HEAD 2>/dev/null || echo unknown)"
+            sha256sum /home/dev/k618/out-latest/boot-full.img 2>/dev/null || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: op13-618-local-${{ github.run_number }}
+          path: |
+            dist/boot-full.img
+            dist/logs/
+            dist/gki/.config
+            dist/gki/kernel.release
+          retention-days: 14
+          if-no-files-found: warn
+
+      # 严格门禁：所有构建步骤 success 且 dist/boot-full.img 存在，否则本次运行失败
+      - name: Result
+        if: always()
+        run: |
+          fail=
+          for s in "GKI kernel=${{ steps.gki.outcome }}" "SoC modules=${{ steps.soc.outcome }}" \
+              "techpack modules=${{ steps.tp.outcome }}" "OnePlus boot modules=${{ steps.oplus.outcome }}" \
+              "OnePlus extra modules=${{ steps.extra.outcome }}" \
+              "OnePlus drivers and WALT=${{ steps.vendor.outcome }}" \
+              "display driver=${{ steps.display.outcome }}" "boot image=${{ steps.bootimg.outcome }}"; do
+            [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
+          done
+          [ -f dist/boot-full.img ] || { echo "::error::no boot-full.img"; fail=1; }
+          [ -z "$fail" ] && echo "every step built; boot-full.img is there"
+          [ -z "$fail" ]

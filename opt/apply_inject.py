@@ -138,6 +138,14 @@ def patch_config_gki():
         s = s.replace("-e KSU -e KSU_TRACEPOINT_HOOK", "-e KSU")
         s = s.replace(" KSU KSU_TRACEPOINT_HOOK; do", " KSU; do")
         print("[opt] config_gki.sh: 移除 KSU_TRACEPOINT_HOOK")
+    gki_conf = (root / "opt" / "gki.conf").read_text(encoding="utf-8")
+    if "-d DEBUG_INFO_BTF_MODULES" in gki_conf:
+        if " -e MODULE_ALLOW_BTF_MISMATCH" in s:
+            s = s.replace(" -e MODULE_ALLOW_BTF_MISMATCH", "")
+            print("[opt] config_gki.sh: 已关模块 BTF，移除 -e MODULE_ALLOW_BTF_MISMATCH")
+        if " MODULE_ALLOW_BTF_MISMATCH" in s:
+            s = s.replace(" MODULE_ALLOW_BTF_MISMATCH", "")
+            print("[opt] config_gki.sh: 已关模块 BTF，移除 MODULE_ALLOW_BTF_MISMATCH 断言")
     if "OP13_BUILTIN_CMDLINE" not in s:
         anchor = '$C/scripts/config --file "$O/.config" $args'
         if anchor not in s:

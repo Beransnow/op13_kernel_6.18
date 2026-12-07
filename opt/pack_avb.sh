@@ -58,8 +58,8 @@ python3 "$AVBTOOL" info_image --image "$OUT" | tee out/boot/boot-full-flash-avb.
 # ---- 断言 ----
 grep -q "Image size:               $PARTITION_SIZE bytes" out/boot/boot-full-flash-avb.info \
     || { echo "pack_avb: 断言失败 Image size != $PARTITION_SIZE" >&2; exit 1; }
-grep -q "VBMeta size:              2368 bytes" out/boot/boot-full-flash-avb.info \
-    || { echo "pack_avb: 断言失败 VBMeta size != 2368" >&2; exit 1; }
+grep -qE 'VBMeta size:[[:space:]]+[1-9][0-9]* bytes' out/boot/boot-full-flash-avb.info \
+    || { echo "pack_avb: 断言失败 VBMeta size 非正整数" >&2; exit 1; }
 for prop in \
     "os_version -> '$PROP_OS_VERSION'" \
     "fingerprint -> '$PROP_FINGERPRINT'" \

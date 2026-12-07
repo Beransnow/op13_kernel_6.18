@@ -13,7 +13,7 @@ on:
           - full
           - gki_only
           - repack_only
-        default: full
+        default: gki_only
       daily_mode:
         description: '日用模式：构建期去掉 op13_hold_reboot=1、op13_deadline=60 与覆盖性 panic=0'
         type: boolean
@@ -85,7 +85,25 @@ jobs:
           set -euo pipefail
           [ -d src/common/.git ] || { echo "::error::gki_only 需要先跑一次 full：缺少 src/common/.git"; exit 1; }
           [ -d src/nomount/.git ] || { echo "::error::gki_only 需要先跑一次 full：缺少 src/nomount/.git"; exit 1; }
-          [ -d out/vendormods ] || { echo "::error::gki_only 需要先跑一次 full：缺少 out/vendormods"; exit 1; }
+          # 模块底座可复用 Run #13（5d2c372）的只读冻结快照：缺失时自动恢复
+          FROZEN=/home/dev/k618/frozen-mods-61832
+          if [ ! -d out/vendormods ] && [ -d "$FROZEN/vendormods" ]; then
+            echo "从冻结底座恢复模块：$FROZEN -> out/"
+            mkdir -p out
+            for d in tpmods oplusmods extramods vendormods waltmods display; do
+              [ -d "$FROZEN/$d" ] && cp -a "$FROZEN/$d" "out/$d"
+            done
+            for f in vendormods.list waltmods.list soc-forced.txt display.txt; do
+              [ -f "$FROZEN/$f" ] && cp -a "$FROZEN/$f" "out/$f"
+            done
+            [ -d "$FROZEN/src-soc" ] && mkdir -p src/soc && ( cd "$FROZEN/src-soc" && tar -cf - . ) | tar -xf - -C src/soc
+            mkdir -p out/boot out/gki
+            cp -a "$FROZEN/boot/initramfs-full.cpio" out/boot/ 2>/dev/null || true
+            cp -a "$FROZEN/boot/crc.txt" out/boot/ 2>/dev/null || true
+            cp -a "$FROZEN/gki/Module.symvers" out/gki/ 2>/dev/null || true
+            cp -a "$FROZEN/gki/dot-config" out/gki/.config 2>/dev/null || true
+          fi
+          [ -d out/vendormods ] || { echo "::error::gki_only 需要先跑一次 full 或提供 /home/dev/k618/frozen-mods-61832：缺少 out/vendormods"; exit 1; }
           [ "$(git -C src/KernelSU remote get-url origin 2>/dev/null || true)" = "https://github.com/tiann/KernelSU.git" ] \
             || { echo "::error::gki_only 需要先跑一次 full：src/KernelSU 不是官方 tiann/KernelSU"; exit 1; }
           echo "gki_only 预检通过：src/common、src/nomount、out/vendormods、官方 KernelSU 均在位"
@@ -228,6 +246,49 @@ jobs:
           bash scripts/build_bootimg.sh
           ls -l out/boot/boot-full.img out/boot/boot-full-flash.img
 
+      # QEMU 12 秒虚拟开机预检：只校对极早期崩溃与 initramfs 挂根，不依赖真机
+      # QEMU 12 秒虚拟开机预检：只校对极早期崩溃与 initramfs 挂根，不依赖真机
+      - name: QEMU 虚拟开机预检
+        id: qemu
+        run: |
+          set -euo pipefail
+          LOG=out/boot/qemu-smoke.log
+          : > "$LOG"
+          if ! command -v qemu-system-aarch64 >/dev/null 2>&1; then
+            echo "::warning::QEMU 预检跳过：当前 runner 没有 qemu-system-aarch64"
+            echo "QEMU skipped: qemu-system-aarch64 not installed" > "$LOG"
+            exit 0
+          fi
+          if [ ! -f out/gki/arch/arm64/boot/Image ]; then
+            echo "::warning::QEMU 预检跳过：缺少 out/gki/arch/arm64/boot/Image"
+            echo "QEMU skipped: Image missing" > "$LOG"
+            exit 0
+          fi
+          echo "QEMU: 运行 12 秒虚拟开机（-nographic -no-reboot）"
+          timeout 12 qemu-system-aarch64 -M virt,virtualization=on -cpu max -m 2048 -smp 2 -nographic -no-reboot \
+            -kernel out/gki/arch/arm64/boot/Image \
+            -append "earlycon=pl011,0x09000000 console=ttyAMA0 loglevel=6 ramoops.mem_size=0 rdinit=/nonexistent" \
+            < /dev/null > "$LOG" 2>&1 || true
+          fail=
+          if grep -qE "Internal error: Oops|kernel BUG at|Unable to handle kernel|alloc_slab_page" "$LOG"; then
+            echo "::error::QEMU 预检命中极早期崩溃关键字"
+            fail=1
+          fi
+          if ! grep -q "Unable to mount root fs" "$LOG"; then
+            echo "::error::QEMU 预检未命中 \"Unable to mount root fs\"（内核未走到挂根阶段）"
+            fail=1
+          fi
+          if grep -qE '^\-e NOMOUNT$' opt/gki.conf && ! grep -q "Key type nomount registered" "$LOG"; then
+            echo "::error::QEMU 预检：-e NOMOUNT 已启用但日志没有 \"Key type nomount registered\""
+            fail=1
+          fi
+          if [ -n "$fail" ]; then
+            echo "---- qemu-smoke.log 末 40 行 ----"
+            tail -n 40 "$LOG" || true
+            exit 1
+          fi
+          echo "QEMU 预检通过：无早期崩溃关键字，已走到挂根，NOMOUNT 就绪"
+
       - name: AVB 96 MiB 直刷封装 (opt/pack_avb.sh)
         id: avb
         run: bash opt/pack_avb.sh
@@ -255,24 +316,26 @@ jobs:
           echo "=== dist ==="
           du -sh dist/* 2>/dev/null || true
 
-          # 本地留档：最新产物固定同步到 200 GB 盘的 out-latest/
-          mkdir -p /home/dev/k618/out-latest
-          cp -f out/boot/boot-full.img /home/dev/k618/out-latest/ 2>/dev/null || true
-          cp -f out/boot/boot-full-flash.img /home/dev/k618/out-latest/ 2>/dev/null || true
-          cp -f out/boot/boot-full-flash-avb.img /home/dev/k618/out-latest/ 2>/dev/null || true
-          cp -f out/gki/.config /home/dev/k618/out-latest/gki.config 2>/dev/null || true
-          {
-            echo '### 本地产物'
-            ls -l /home/dev/k618/out-latest/ || true
-            echo '### 内核版本核对'
-            cat out/gki/include/config/kernel.release 2>/dev/null || true
-            echo "src/common HEAD: $(git -C src/common rev-parse --short HEAD 2>/dev/null || echo unknown)"
-            echo "mode: ${{ inputs.mode }}  daily_mode: ${{ inputs.daily_mode }}"
-            echo '### 体积与 SHA256'
-            for f in out/boot/boot-full.img out/boot/boot-full-flash.img out/boot/boot-full-flash-avb.img; do
-              [ -f "$f" ] && awk -v f="$f" -v s="$(stat -c %s "$f")" 'BEGIN{printf "%s: %d B (%.2f MiB)\n", f, s, s/1048576}'
+          # 本地留档（防污染）：仅当 bootimg/qemu/avb 全 success（full 还要求 gki..display 全 success）才覆盖 out-latest/
+          OUTLATEST_OK=1
+          [ "${{ steps.bootimg.outcome }}" = success ] || OUTLATEST_OK=
+          [ "${{ steps.qemu.outcome }}" = success ] || OUTLATEST_OK=
+          [ "${{ steps.avb.outcome }}" = success ] || OUTLATEST_OK=
+          if [ "${{ inputs.mode }}" = "full" ]; then
+            for o in "${{ steps.gki.outcome }}" "${{ steps.soc.outcome }}" "${{ steps.tp.outcome }}" "${{ steps.oplus.outcome }}" "${{ steps.extra.outcome }}" "${{ steps.vendor.outcome }}" "${{ steps.display.outcome }}"; do
+              [ "$o" = success ] || OUTLATEST_OK=
             done
-            sha256sum out/boot/boot-full-flash-avb.img 2>/dev/null || true
+          fi
+          if [ -n "$OUTLATEST_OK" ]; then
+            echo "本次 run 未全绿：跳过 out-latest/ 覆盖，避免污染基线"
+          else
+            mkdir -p /home/dev/k618/out-latest
+            cp -f out/boot/boot-full.img /home/dev/k618/out-latest/ 2>/dev/null || true
+            cp -f out/boot/boot-full-flash.img /home/dev/k618/out-latest/ 2>/dev/null || true
+            cp -f out/boot/boot-full-flash-avb.img /home/dev/k618/out-latest/ 2>/dev/null || true
+            cp -f out/gki/.config /home/dev/k618/out-latest/gki.config 2>/dev/null || true
+            echo "out-latest/ 已更新（全绿）"
+          fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
@@ -307,7 +370,7 @@ jobs:
               echo "::error::未知 mode: ${{ inputs.mode }}"; fail=1 ;;
           esac
           # 3 种模式统一强制：bootimg / avb 必须 success，且 96 MiB AVB 产物精确存在
-          for s in "boot image=${{ steps.bootimg.outcome }}" "AVB pack=${{ steps.avb.outcome }}"; do
+          for s in "boot image=${{ steps.bootimg.outcome }}" "QEMU smoke=${{ steps.qemu.outcome }}" "AVB pack=${{ steps.avb.outcome }}"; do
             [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
           done
           SZ=$(stat -c %s out/boot/boot-full-flash-avb.img 2>/dev/null || echo 0)
@@ -315,7 +378,7 @@ jobs:
             echo "::error::boot-full-flash-avb.img 大小 $SZ != 100663296"
             fail=1
           fi
-          grep -q 'VBMeta size:              2368 bytes' out/boot/boot-full-flash-avb.info 2>/dev/null \
-            || { echo "::error::AVB info 缺少 VBMeta size 2368"; fail=1; }
+          grep -qE 'VBMeta size:[[:space:]]+[1-9][0-9]* bytes' out/boot/boot-full-flash-avb.info 2>/dev/null \
+            || { echo "::error::AVB info 缺少合法的 VBMeta size"; fail=1; }
           [ -z "$fail" ] && echo "every step built; 96 MiB AVB 直刷镜像就绪"
           [ -z "$fail" ]

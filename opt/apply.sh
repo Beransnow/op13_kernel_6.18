@@ -17,7 +17,9 @@ for p in opt/patches/*.patch; do
         git apply "$p"
         info "已应用补丁: $(basename "$p")"
     else
-        info "补丁无法应用（上游可能已合入或变基），跳过: $(basename "$p")"
+        echo "::error::补丁冲突: $(basename "$p") 既不能反向应用（非已合入），也不能正向应用（上下文不匹配）" >&2
+        git apply --check -v "$p" 2>&1 | tail -n 10 >&2 || true
+        exit 1
     fi
 done
 shopt -u nullglob

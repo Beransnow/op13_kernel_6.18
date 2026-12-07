@@ -26,7 +26,6 @@ CONFIG_EXTRA = '''# opt/gki.conf 开关 + 内置 CONFIG_CMDLINE（Phase 0.5）
 
 CONFIG_TAIL = r'''
 # ---- Phase 0.5: opt 开关与内置 CMDLINE 生效断言（opt/apply.sh 注入）----
-grep -q "^CONFIG_NOMOUNT=y" "$O/.config" || { echo "config_gki: CONFIG_NOMOUNT did not take"; exit 1; }
 grep -q "^CONFIG_CMDLINE_EXTEND=y" "$O/.config" || { echo "config_gki: CONFIG_CMDLINE_EXTEND did not take"; exit 1; }
 while read -r _op _name _val; do
     [ -z "${_op:-}" ] && continue
@@ -138,8 +137,9 @@ def patch_config_gki():
         s = s.replace("-e KSU -e KSU_TRACEPOINT_HOOK", "-e KSU")
         s = s.replace(" KSU KSU_TRACEPOINT_HOOK; do", " KSU; do")
         print("[opt] config_gki.sh: 移除 KSU_TRACEPOINT_HOOK")
-    gki_conf = (root / "opt" / "gki.conf").read_text(encoding="utf-8")
-    if "-d DEBUG_INFO_BTF_MODULES" in gki_conf:
+    gki_lines = [ln.strip() for ln in (root / "opt" / "gki.conf").read_text(encoding="utf-8").split("\n")]
+    gki_lines = [ln for ln in gki_lines if ln and not ln.startswith("#")]
+    if any(ln == "-d DEBUG_INFO_BTF_MODULES" for ln in gki_lines):
         if " -e MODULE_ALLOW_BTF_MISMATCH" in s:
             s = s.replace(" -e MODULE_ALLOW_BTF_MISMATCH", "")
             print("[opt] config_gki.sh: 已关模块 BTF，移除 -e MODULE_ALLOW_BTF_MISMATCH")

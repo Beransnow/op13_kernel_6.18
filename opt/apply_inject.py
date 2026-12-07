@@ -352,6 +352,20 @@ if "op13: .incbin config_data.gz bypasses ThinLTO cache" not in t:
     t = t.replace(a_cfg, a_cfg + ins_cfg, 1)
     write(p, t)
     print("phase2.5: kernel/Makefile configs.o LTO removed")
+# 10) camera_extension：仅该模块放宽 -Wframe-larger-than 到 3072（EEPROM_*Write 2080B > 2048）
+p = need("scripts/Makefile.extrawarn")
+t = read(p)
+if "op13: camera_extension frame-larger-than" not in t:
+    a_fw = "KBUILD_CFLAGS += -Wframe-larger-than=$(CONFIG_FRAME_WARN)\n"
+    if t.count(a_fw) != 1:
+        raise SystemExit("phase2.5: Makefile.extrawarn frame-larger-than anchor count != 1")
+    ins_fw = ("# op13: camera_extension frame-larger-than (ThinLTO import=300 EEPROM_*Write 2080B vs 16KiB stack)\n"
+              "ifneq ($(findstring camera_extension,$(OPMOD)$(KBUILD_MODNAME)),)\n"
+              "KBUILD_CFLAGS += -Wframe-larger-than=3072\n"
+              "endif\n")
+    t = t.replace(a_fw, a_fw + ins_fw, 1)
+    write(p, t)
+    print("phase2.5: camera_extension frame-larger-than 3072")
 print("phase2.5: %d files changed" % len(changed))
 PY6
 

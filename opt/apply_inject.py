@@ -245,6 +245,24 @@ if 'pr_debug_ratelimited("IRQ%u: set affinity failed' not in t:
     write(p, t)
     print("phase2.5: irq cpuhotplug warn -> debug")
 
+p = need("init/Kconfig.gki")
+t = read(p)
+orig_kg = t
+if "select HMM_MIRROR if (DRM && MMU_NOTIFIER)" not in t:
+    old_hmm = "\tselect HMM_MIRROR if (DRM)\n"
+    if t.count(old_hmm) != 1:
+        raise SystemExit("phase2.5: init/Kconfig.gki HMM_MIRROR anchor count != 1")
+    t = t.replace(old_hmm, "\tselect HMM_MIRROR if (DRM && MMU_NOTIFIER)\n", 1)
+    print("phase2.5: init/Kconfig.gki HMM_MIRROR guarded with MMU_NOTIFIER")
+if "select CAN_RX_OFFLOAD if (CAN_DEV && CAN_NETLINK)" not in t:
+    old_can = "        select CAN_RX_OFFLOAD\n"
+    if t.count(old_can) != 1:
+        raise SystemExit("phase2.5: init/Kconfig.gki CAN_RX_OFFLOAD anchor count != 1")
+    t = t.replace(old_can, "        select CAN_RX_OFFLOAD if (CAN_DEV && CAN_NETLINK)\n", 1)
+    print("phase2.5: init/Kconfig.gki CAN_RX_OFFLOAD guarded with CAN_DEV && CAN_NETLINK")
+if t != orig_kg:
+    write(p, t)
+
 print("phase2.5: %d files changed" % len(changed))
 PY6
 

@@ -84,6 +84,55 @@ PY3
 fi
 
 '''
+
+KCONFIG_LTO_BLOCK = r'''# ---- Phase 2: 放宽 init/Kconfig 的 RUST + DEBUG_INFO_BTF + LTO 守卫（opt/apply.sh 注入）----
+if grep -qE '^[[:space:]]*-e LTO_CLANG_THIN$' "$ROOT/opt/gki.conf"; then
+	KC=$C/init/Kconfig
+	OLD='depends on !DEBUG_INFO_BTF || (PAHOLE_HAS_LANG_EXCLUDE && !LTO)'
+	NEW='depends on !DEBUG_INFO_BTF || PAHOLE_HAS_LANG_EXCLUDE'
+	if ! grep -qF "$NEW" "$KC"; then
+		python3 -I - "$KC" "$OLD" "$NEW" <<'PY4'
+import sys
+p, old, new = sys.argv[1], sys.argv[2], sys.argv[3]
+t = open(p).read()
+n = t.count(old)
+if n != 1:
+    raise SystemExit("init/Kconfig guard: expected exactly 1 hit, got %d" % n)
+t = t.replace(old, new, 1)
+open(p, "w").write(t)
+print("init/Kconfig: RUST LTO guard relaxed")
+PY4
+		grep -qF "$NEW" "$KC" || { echo "init/Kconfig: guard edit failed"; exit 1; }
+		echo "init/Kconfig: RUST + DEBUG_INFO_BTF + LTO guard relaxed for ThinLTO"
+	fi
+fi
+
+'''
+
+MTUNE_BLOCK = r'''# ---- Phase 2: 统一注入 -mtune=oryon-1（build_gki 与 relink 使用同一套编译标志）----
+MK=$C/arch/arm64/Makefile
+if ! grep -q 'mtune=oryon-1' "$MK"; then
+	python3 -I - "$MK" <<'PY5'
+import sys
+p = sys.argv[1]
+lines = open(p).read().split("\n")
+out = []
+done = False
+for ln in lines:
+    out.append(ln)
+    if not done and ln.startswith("CC_FLAGS_NO_FPU") and "-mgeneral-regs-only" in ln:
+        out.append("KBUILD_CFLAGS += -mtune=oryon-1")
+        done = True
+if not done:
+    raise SystemExit("arch/arm64/Makefile: CC_FLAGS_NO_FPU anchor not found")
+open(p, "w").write("\n".join(out))
+print("arch/arm64/Makefile: KBUILD_CFLAGS += -mtune=oryon-1")
+PY5
+	grep -q 'mtune=oryon-1' "$MK" || { echo "arch/arm64/Makefile: mtune inject failed"; exit 1; }
+	echo "arch/arm64/Makefile: -mtune=oryon-1 已统一注入"
+fi
+
+'''
 VENDOR_BLOCK = r'''# ---- Phase 0.5: 提前标记 opt/mods-drop.txt 死模块为已存在，避免白编（opt/apply.sh 注入）----
 for d in __DROP__; do
     : > "$HAVE/$d.ko"
@@ -182,6 +231,33 @@ def patch_prep_common_avc():
     print("[opt] prep_common.sh: 注入 SELinux AVC 512 -> 16384")
     write(rel, s)
 
+def patch_phase2_kconfig():
+    rel = "tools/prep_common.sh"
+    s = read(rel)
+    if "init/Kconfig: RUST + DEBUG_INFO_BTF + LTO guard relaxed" in s:
+        print("[opt] prep_common.sh: Phase 2 Kconfig 守卫块已存在，跳过")
+        return
+    anchor = "# built-in initramfs (our module layer) unpacked after the bootloader's ramdisks, so it wins"
+    if anchor not in s:
+        raise SystemExit("[opt] prep_common.sh: 未找到 built-in initramfs 锚点")
+    s = s.replace(anchor, KCONFIG_LTO_BLOCK + anchor, 1)
+    print("[opt] prep_common.sh: 注入 Phase 2 init/Kconfig LTO 守卫放宽")
+    write(rel, s)
+
+
+def patch_phase2_mtune():
+    rel = "tools/prep_common.sh"
+    s = read(rel)
+    if "arch/arm64/Makefile: -mtune=oryon-1 已统一注入" in s:
+        print("[opt] prep_common.sh: Phase 2 mtune 块已存在，跳过")
+        return
+    anchor = "# built-in initramfs (our module layer) unpacked after the bootloader's ramdisks, so it wins"
+    if anchor not in s:
+        raise SystemExit("[opt] prep_common.sh: 未找到 built-in initramfs 锚点")
+    s = s.replace(anchor, MTUNE_BLOCK + anchor, 1)
+    print("[opt] prep_common.sh: 注入 Phase 2 -mtune=oryon-1")
+    write(rel, s)
+
 def patch_build_vendor():
     rel = "scripts/build_vendor.sh"
     s = read(rel)
@@ -250,6 +326,8 @@ if __name__ == "__main__":
     patch_config_gki()
     patch_prep_common()
     patch_prep_common_avc()
+    patch_phase2_kconfig()
+    patch_phase2_mtune()
     patch_build_vendor()
     patch_build_bootimg()
     print("[opt] apply_inject 完成")

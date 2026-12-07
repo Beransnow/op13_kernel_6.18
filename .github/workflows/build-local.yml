@@ -247,7 +247,6 @@ jobs:
           ls -l out/boot/boot-full.img out/boot/boot-full-flash.img
 
       # QEMU 12 秒虚拟开机预检：只校对极早期崩溃与 initramfs 挂根，不依赖真机
-      # QEMU 12 秒虚拟开机预检：只校对极早期崩溃与 initramfs 挂根，不依赖真机
       - name: QEMU 虚拟开机预检
         id: qemu
         run: |
@@ -316,7 +315,6 @@ jobs:
           echo "=== dist ==="
           du -sh dist/* 2>/dev/null || true
 
-          # 本地留档（防污染）：仅当 bootimg/qemu/avb 全 success（full 还要求 gki..display 全 success）才覆盖 out-latest/
           OUTLATEST_OK=1
           [ "${{ steps.bootimg.outcome }}" = success ] || OUTLATEST_OK=
           [ "${{ steps.qemu.outcome }}" = success ] || OUTLATEST_OK=
@@ -325,8 +323,10 @@ jobs:
             for o in "${{ steps.gki.outcome }}" "${{ steps.soc.outcome }}" "${{ steps.tp.outcome }}" "${{ steps.oplus.outcome }}" "${{ steps.extra.outcome }}" "${{ steps.vendor.outcome }}" "${{ steps.display.outcome }}"; do
               [ "$o" = success ] || OUTLATEST_OK=
             done
+          elif [ "${{ inputs.mode }}" = "gki_only" ]; then
+            [ "${{ steps.gki.outcome }}" = success ] || OUTLATEST_OK=
           fi
-          if [ -n "$OUTLATEST_OK" ]; then
+          if [ -z "$OUTLATEST_OK" ]; then
             echo "本次 run 未全绿：跳过 out-latest/ 覆盖，避免污染基线"
           else
             mkdir -p /home/dev/k618/out-latest
@@ -336,6 +336,18 @@ jobs:
             cp -f out/gki/.config /home/dev/k618/out-latest/gki.config 2>/dev/null || true
             echo "out-latest/ 已更新（全绿）"
           fi
+          {
+            echo '### 本地产物'
+            ls -l /home/dev/k618/out-latest/ || true
+            echo '### 内核版本核对'
+            cat out/gki/include/config/kernel.release 2>/dev/null || true
+            echo "src/common HEAD: $(git -C src/common rev-parse --short HEAD 2>/dev/null || echo unknown)"
+            echo "mode: ${{ inputs.mode }}  daily_mode: ${{ inputs.daily_mode }}"
+            echo '### 体积与 SHA256'
+            for f in out/boot/boot-full.img out/boot/boot-full-flash.img out/boot/boot-full-flash-avb.img; do
+              [ -f "$f" ] && awk -v f="$f" -v s="$(stat -c %s "$f")" 'BEGIN{printf "%s: %d B (%.2f MiB)\n", f, s, s/1048576}'
+            done
+            sha256sum out/boot/boot-full-flash-avb.img 2>/dev/null || true
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4

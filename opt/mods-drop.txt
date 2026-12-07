@@ -25,3 +25,26 @@ qnoc-tuna
 videocc-tuna
 # Phase B: 集成 WiFi 驱动（一加 13 用 PCIe cnss2 + qca_cld3_peach_v2，实机未加载）
 icnss2
+# Phase B-1: 主动禁用的 GKI 模块（避免 build_vendor.sh 报 not built 假红）
+kheaders
+macsec
+can_dev
+vcan
+slcan
+can
+can_raw
+can_bcm
+can_gw
+tipc
+6lowpan
+nhc_dest
+nhc_fragment
+nhc_hop
+nhc_ipv6
+nhc_mobility
+nhc_routing
+nhc_udp
+ieee802154_6lowpan
+ieee802154
+ieee802154_socket
+mac802154

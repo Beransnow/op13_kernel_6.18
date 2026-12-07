@@ -221,20 +221,6 @@ if "op13: default gc_merge" not in t:
     write(p, t)
     print("phase2.5: f2fs default gc_merge")
 
-if "op13: default atgc" not in t:
-    a_atgc = ("\tif (ctx_test_opt(ctx, F2FS_MOUNT_ATGC) &&\n"
-              "\t    F2FS_CTX_INFO(ctx).fs_mode == FS_MODE_LFS) {\n"
-              "\t\tf2fs_err(sbi, \"LFS is not compatible with ATGC\");\n"
-              "\t\treturn -EINVAL;\n"
-              "\t}")
-    if t.count(a_atgc) != 1:
-        raise SystemExit("phase2.5: f2fs super.c ATGC anchor count != 1")
-    ins_atgc = ("\n\tif (!f2fs_is_readonly(sbi) && !f2fs_lfs_mode(sbi) &&\n"
-                "\t    F2FS_CTX_INFO(ctx).fs_mode != FS_MODE_LFS)\n"
-                "\t\tctx_set_opt(ctx, F2FS_MOUNT_ATGC);\t/* op13: default atgc */")
-    t = t.replace(a_atgc, a_atgc + ins_atgc, 1)
-    write(p, t)
-    print("phase2.5: f2fs default atgc")
 p = need("kernel/irq/cpuhotplug.c")
 t = read(p)
 if 'pr_debug_ratelimited("IRQ%u: set affinity failed' not in t:
@@ -263,6 +249,16 @@ if "select CAN_RX_OFFLOAD if (CAN_DEV && CAN_NETLINK)" not in t:
 if t != orig_kg:
     write(p, t)
 
+p = need("kernel/Makefile")
+t = read(p)
+if "op13: .incbin config_data.gz bypasses ThinLTO cache" not in t:
+    a_cfg = "obj-$(CONFIG_IKCONFIG) += configs.o\n"
+    if t.count(a_cfg) != 1:
+        raise SystemExit("phase2.5: kernel/Makefile configs.o anchor count != 1")
+    ins_cfg = "CFLAGS_REMOVE_configs.o += $(CC_FLAGS_LTO)\t# op13: .incbin config_data.gz bypasses ThinLTO cache\n"
+    t = t.replace(a_cfg, a_cfg + ins_cfg, 1)
+    write(p, t)
+    print("phase2.5: kernel/Makefile configs.o LTO removed")
 print("phase2.5: %d files changed" % len(changed))
 PY6
 

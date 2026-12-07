@@ -18,6 +18,21 @@ OP13_BUILTIN_CMDLINE="__CMDLINE__"
 OP13_GKI_SWITCHES=$(grep -vE '^[[:space:]]*(#|$)' "$OP13_ROOT/opt/gki.conf" | tr '\\n' ' ')
 
 '''
+
+PARALLEL_STRIP_BLOCK = r'''# op13: parallel strip+sign（xargs -P，任一失败整体非零）
+{
+	find "$S" -name '*.ko' -print0
+	for f in "$ROOT"/out/tpmods/*.ko "$ROOT"/out/oplusmods/*.ko "$ROOT"/out/extramods/*.ko "$ROOT"/out/vendormods/*.ko "$ROOT"/out/waltmods/*.ko "$B"/helpers/*.ko; do
+		[ -f "$f" ] && printf '%s\0' "$f"
+	done
+} | K="$K" O="$O" xargs -0 -r -n1 -P "${J:-$(nproc)}" bash -c '
+	f=$1
+	[ -f "$f" ] || exit 0
+	llvm-strip --strip-debug -o "$K/$(basename "$f")" "$f" || exit 1
+	"$O/scripts/sign-file" sha256 "$O/certs/signing_key.pem" "$O/certs/signing_key.x509" "$K/$(basename "$f")" || exit 1
+' _
+
+'''
 CONFIG_HEAD = CONFIG_HEAD.replace("__CMDLINE__", CMDLINE)
 
 CONFIG_EXTRA = '''# opt/gki.conf 开关 + 内置 CONFIG_CMDLINE（Phase 0.5）
@@ -249,6 +264,33 @@ if "select CAN_RX_OFFLOAD if (CAN_DEV && CAN_NETLINK)" not in t:
 if t != orig_kg:
     write(p, t)
 
+# 6) 外置模块跳过 DWARF5 调试段（仅当 KBUILD_EXTMOD 非空且 MODVERSIONS/BTF_MODULES 都关：strip 后无意义）
+p = need("scripts/Makefile.debug")
+t = read(p)
+if "op13: skip DWARF on external .ko" not in t:
+    a_dbg = "KBUILD_CFLAGS\t+= $(DEBUG_CFLAGS)\n"
+    if t.count(a_dbg) != 1:
+        raise SystemExit("phase2.5: Makefile.debug KBUILD_CFLAGS anchor count != 1")
+    wrap_dbg = ("# op13: skip DWARF on external .ko when MODVERSIONS/BTF_MODULES are off (stripped in build_bootimg.sh)\n"
+                "ifneq ($(if $(KBUILD_EXTMOD),,1)$(CONFIG_MODVERSIONS)$(CONFIG_DEBUG_INFO_BTF_MODULES),)\n"
+                "KBUILD_CFLAGS += $(DEBUG_CFLAGS)\n"
+                "endif\n")
+    t = t.replace(a_dbg, wrap_dbg, 1)
+    write(p, t)
+    print("phase2.5: Makefile.debug extmod DWARF skipped")
+
+# 7) initramfs zstd 多线程（-T0 -16）
+p = need("scripts/Makefile.lib")
+t = read(p)
+if "op13: parallel zstd -T0 -16" not in t:
+    a_zstd = "      cmd_zstd = cat $(real-prereqs) | $(ZSTD) -19 > $@"
+    if t.count(a_zstd) != 1:
+        raise SystemExit("phase2.5: Makefile.lib cmd_zstd anchor count != 1")
+    ins_zstd = ("      # op13: parallel zstd -T0 -16\n"
+                "      cmd_zstd = cat $(real-prereqs) | $(ZSTD) -T0 -16 > $@")
+    t = t.replace(a_zstd, ins_zstd, 1)
+    write(p, t)
+    print("phase2.5: Makefile.lib zstd -T0 -16")
 p = need("kernel/Makefile")
 t = read(p)
 if "op13: .incbin config_data.gz bypasses ThinLTO cache" not in t:
@@ -319,7 +361,7 @@ p = C + "/Makefile"
 t = read(p)
 OLD2 = "KBUILD_LDFLAGS += -mllvm -import-instr-limit=5"
 NEW2 = ("KBUILD_LDFLAGS += --thinlto-cache-dir=/home/dev/k618/thinlto-cache "
-        "--thinlto-cache-policy=cache_size_bytes=4g --thinlto-jobs=8 "
+        "--thinlto-cache-policy=cache_size_bytes=16g --thinlto-jobs=12 "
         "-mllvm -import-instr-limit=100 -mllvm -inline-threshold=300 "
         "-mllvm -inlinehint-threshold=500 -mllvm -unroll-threshold=300 "
         "-mllvm -enable-ext-tsp-block-placement=1 -mllvm -align-all-nofallthru-blocks=5 "
@@ -482,6 +524,75 @@ for d in __DROP__; do
     echo "build_vendor: opt 跳过死模块编译 $d.ko"
 done
 
+'''
+
+VENDOR_CACHE_HEAD = r'''# ---- op13: vendor-prep-cache（opt/apply.sh 注入）----
+VPCACHE=/home/dev/k618/vendor-prep-cache
+if [ "${OP13_NO_VENDOR_CACHE:-0}" = "1" ]; then
+	echo "[opt] vendor-prep-cache 已禁用（OP13_NO_VENDOR_CACHE=1）"
+else
+	mkdir -p "$VPCACHE"
+fi
+vp_key() {
+	local h="" r rev f
+	for r in "$ROOT/src/mods8750" "$ROOT/src/mods8850" "$ROOT/src/touch-drivers" "$ROOT/src/msm8750"; do
+		rev=$(git -C "$r" rev-parse HEAD 2>/dev/null) || return 1
+		h="$h$rev"
+	done
+	for f in "$ROOT/scripts/build_vendor.sh" "$ROOT/scripts/bzl_eval.py" "$ROOT/scripts/vendor_fix618.py" \
+		"$ROOT/scripts/par_fix618.py" "$ROOT/scripts/oplus_fix.py" "$ROOT/scripts/tp_fix.py" \
+		"$REF/k618_fix618.py" "$ROOT/device/op13/oplus-features.config" "$ROOT/out/soc-kconfig/.config"; do
+		[ -f "$f" ] || continue
+		h="$h$(sha256sum "$f" | cut -d' ' -f1)"
+	done
+	printf '%s' "$h$ROOT" | sha256sum | cut -c1-16
+}
+vp_restore() {
+	local P=$1 name=$2 c="$VPCACHE/$2"
+	[ "${OP13_NO_VENDOR_CACHE:-0}" = "1" ] && return 1
+	[ -f "$c/.ready" ] || return 1
+	rm -rf "$P"
+	cp -al "$c" "$P" || return 1
+	rm -f "$P/.ready"
+	echo "[opt] vendor-prep-cache HIT $name ($(du -sh "$c" 2>/dev/null | cut -f1))"
+}
+vp_save() {
+	local P=$1 name=$2 c="$VPCACHE/$2" old
+	[ "${OP13_NO_VENDOR_CACHE:-0}" = "1" ] && return 0
+	rm -rf "$c.tmp.$$"
+	cp -al "$P" "$c.tmp.$$" || { rm -rf "$c.tmp.$$"; echo "[opt] vendor-prep-cache: 保存失败，忽略"; return 0; }
+	touch "$c.tmp.$$/.ready"
+	rm -rf "$c"
+	mv "$c.tmp.$$" "$c"
+	for old in "$VPCACHE"/"${name%%-*}"-*; do
+		[ -d "$old" ] && [ "$old" != "$c" ] && rm -rf "$old"
+	done
+	echo "[opt] vendor-prep-cache SAVE $name ($(du -sh "$c" | cut -f1))"
+}
+VK1=$(vp_key 2>/dev/null || true)
+if [ -n "$VK1" ] && vp_restore "$P1" "op13-$VK1"; then
+	:
+else
+	rm -rf "$P1"
+'''
+
+VENDOR_CACHE_TAIL = r'''	[ -n "$VK1" ] && vp_save "$P1" "op13-$VK1"
+fi
+if ! grep -qx "qca_cld3_peach_v2" "$ROOT/opt/mods-drop.txt" 2>/dev/null; then
+	: > "$HAVE/qca_cld3_peach_v2.ko"
+	OP13_PEACH_SKIP=1
+fi
+__BUILD__
+[ -n "${OP13_PEACH_SKIP:-}" ] && rm -f "$HAVE/qca_cld3_peach_v2.ko"'''
+
+VENDOR_CACHE_P2 = r'''VK2=$(vp_key 2>/dev/null || true)
+if [ -n "$VK2" ] && vp_restore "$P2" "op15-$VK2"; then
+	:
+else
+	rm -rf "$P2"
+	prepare "$P2" "$ROOT/src/mods8850" 6.12
+	[ -n "$VK2" ] && vp_save "$P2" "op15-$VK2"
+fi
 '''
 DROPPED_BLOCK = '''# ---- Phase 0.5: opt 死模块裁剪（opt/apply.sh 注入）----
 OP13_MODS_DROP="__DROP__ "
@@ -649,22 +760,32 @@ def patch_phase26_tweaks():
 def patch_build_vendor():
     rel = "scripts/build_vendor.sh"
     s = read(rel)
-    if "opt 跳过死模块编译" in s:
-        print("[opt] build_vendor.sh: 死模块跳过块已存在，跳过")
-        return
     drop = [ln.strip() for ln in (root / "opt" / "mods-drop.txt").read_text(encoding="utf-8").split("\n")
             if ln.strip() and not ln.strip().startswith("#")]
-    if not drop:
-        print("[opt] build_vendor.sh: opt/mods-drop.txt 为空，跳过")
-        return
-    anchor = 'SYMS="$S/Module.symvers'
-    if anchor not in s:
-        raise SystemExit("[opt] build_vendor.sh: 未找到 SYMS 锚点")
-    # oplus_lock_torture 会二次编译成功（CI 曾因此假红叉）；build_vendor 只提前跳过两份死 WiFi，
-    # build_bootimg.sh 仍按完整 opt/mods-drop.txt 兜底剔除全部 3 个模块。
-    drop = [d for d in drop if d != "oplus_lock_torture"]
-    s = s.replace(anchor, VENDOR_BLOCK.replace("__DROP__", " ".join(drop)) + anchor, 1)
-    print("[opt] build_vendor.sh: 注入死模块提前跳过 " + " ".join(drop))
+    if "opt 跳过死模块编译" not in s and drop:
+        anchor = 'SYMS="$S/Module.symvers'
+        if anchor not in s:
+            raise SystemExit("[opt] build_vendor.sh: 未找到 SYMS 锚点")
+        # oplus_lock_torture 会二次编译成功（CI 曾因此假红叉）；build_vendor 只提前跳过两份死 WiFi，
+        # build_bootimg.sh 仍按完整 opt/mods-drop.txt 兜底剔除全部 3 个模块。
+        drop_v = [d for d in drop if d != "oplus_lock_torture"]
+        s = s.replace(anchor, VENDOR_BLOCK.replace("__DROP__", " ".join(drop_v)) + anchor, 1)
+        print("[opt] build_vendor.sh: 注入死模块提前跳过 " + " ".join(drop_v))
+    if "op13: vendor-prep-cache" not in s:
+        a1 = 'P1=$W/op13\n'
+        if s.count(a1) != 1:
+            raise SystemExit("[opt] build_vendor.sh: 未找到 P1 锚点")
+        s = s.replace(a1, a1 + VENDOR_CACHE_HEAD, 1)
+        import re as _re
+        m = _re.search(r'^build "\$P1" .*$', s, _re.M)
+        if not m:
+            raise SystemExit("[opt] build_vendor.sh: 未找到 build P1 行")
+        s = s[:m.start()] + VENDOR_CACHE_TAIL.replace("__BUILD__", m.group(0)) + s[m.end():]
+        m2 = _re.search(r'^[ \t]*P2=\$W/op15\n([ \t]*prepare "\$P2" "\$ROOT/src/mods8850" 6\.12\n)', s, _re.M)
+        if not m2:
+            raise SystemExit("[opt] build_vendor.sh: 未找到 P2 prepare 锚点")
+        s = s[:m2.start()] + m2.group(0).split('prepare')[0] + VENDOR_CACHE_P2 + s[m2.end():]
+        print("[opt] build_vendor.sh: 注入 vendor-prep-cache（op13/op15 预处理缓存 + pass1 peach 跳过）")
     write(rel, s)
 
 def patch_build_bootimg():
@@ -707,6 +828,14 @@ def patch_build_bootimg():
             raise SystemExit("[opt] build_bootimg.sh: 未找到 relink full 调用")
         s = s.replace(anchor, anchor + FLASH_BLOCK, 1)
         print("[opt] build_bootimg.sh: 追加 boot-full-flash.img 产出")
+    if "op13: parallel strip+sign" not in s:
+        i0 = s.find('for f in $(find "$S" -name ')
+        i1 = s.find("\ndone\n", i0)
+        if i0 < 0 or i1 < 0:
+            raise SystemExit("[opt] build_bootimg.sh: 未找到 strip 循环")
+        nl = s.find("\n", i1 + 1) + 1
+        s = s[:i0] + PARALLEL_STRIP_BLOCK + s[nl:]
+        print("[opt] build_bootimg.sh: strip+sign 改为并发（xargs -P）")
     write(rel, s)
 
 if __name__ == "__main__":

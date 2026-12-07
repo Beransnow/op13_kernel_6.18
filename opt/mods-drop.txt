@@ -3,3 +3,5 @@ qca_cld3_peach
 qca_cld3_kiwi_v2
 # 内核锁压测调试模块
 oplus_lock_torture
+# 一加平板磁吸键盘驱动（一加 13 无 pogo 硬件；ThinLTO 下 test_mode_store 栈帧 2544 > 2048 B）
+oplus_bsp_pogo_keyboard

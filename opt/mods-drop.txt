@@ -5,3 +5,23 @@ qca_cld3_kiwi_v2
 oplus_lock_torture
 # 一加平板磁吸键盘驱动（一加 13 无 pogo 硬件；ThinLTO 下 test_mode_store 栈帧 2544 > 2048 B）
 oplus_bsp_pogo_keyboard
+# Phase B: 异平台高通芯片驱动（一加 13 为 sun；原厂 modules.load 会误加载进常驻内存）
+cambistmclkcc-tuna
+camcc-kera
+camcc-tuna
+debugcc-kera
+debugcc-tuna
+dispcc-tuna
+evacc-tuna
+gcc-kera
+gcc-tuna
+gpucc-kera
+gpucc-tuna
+phy-qcom-ufs-qmp-v4-niobe
+pinctrl-kera
+pinctrl-tuna
+qnoc-kera
+qnoc-tuna
+videocc-tuna
+# Phase B: 集成 WiFi 驱动（一加 13 用 PCIe cnss2 + qca_cld3_peach_v2，实机未加载）
+icnss2

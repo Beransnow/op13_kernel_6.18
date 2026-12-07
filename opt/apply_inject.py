@@ -61,9 +61,9 @@ echo "NoMount: built-in VFS redirection wired at fs/nomount"
 '''
 
 
-AVC_BLOCK = r'''# ---- Phase 1A: SELinux AVC 缓存扩容 512 -> 16384（opt/apply.sh 注入）----
+AVC_BLOCK = r'''# ---- Phase 1A: SELinux AVC 缓存扩容 512 -> 32768（opt/apply.sh 注入）----
 AVC_C=$C/security/selinux/avc.c
-if [ -f "$AVC_C" ] && ! grep -q 'AVC_CACHE_SLOTS.*16384' "$AVC_C"; then
+if [ -f "$AVC_C" ] && ! grep -q 'AVC_CACHE_SLOTS.*32768' "$AVC_C"; then
 	python3 -I - "$AVC_C" <<'PY3'
 import re
 import sys
@@ -71,16 +71,16 @@ p = sys.argv[1]
 t = open(p).read()
 n = 0
 for name in ("AVC_CACHE_SLOTS", "AVC_DEF_CACHE_THRESHOLD"):
-    new, k = re.subn(r"(#define\s+%s\s+)512\b" % name, r"\g<1>16384", t)
+    new, k = re.subn(r"(#define\s+%s\s+)(?:512|16384)\b" % name, r"\g<1>32768", t)
     if k != 1:
         raise SystemExit("AVC: %s not found exactly once (%d)" % (name, k))
     t = new
     n += k
 open(p, "w").write(t)
-print("AVC: cache slots/threshold 512 -> 16384 (%d edits)" % n)
+print("AVC: cache slots/threshold 512/16384 -> 32768 (%d edits)" % n)
 PY3
-	grep -q 'AVC_CACHE_SLOTS.*16384' "$AVC_C" || { echo "AVC: edit failed"; exit 1; }
-	echo "SELinux AVC: cache slots and threshold scaled to 16384"
+	grep -q 'AVC_CACHE_SLOTS.*32768' "$AVC_C" || { echo "AVC: edit failed"; exit 1; }
+	echo "SELinux AVC: cache slots and threshold scaled to 32768"
 fi
 
 '''
@@ -221,6 +221,20 @@ if "op13: default gc_merge" not in t:
     write(p, t)
     print("phase2.5: f2fs default gc_merge")
 
+if "op13: default atgc" not in t:
+    a_atgc = ("\tif (ctx_test_opt(ctx, F2FS_MOUNT_ATGC) &&\n"
+              "\t    F2FS_CTX_INFO(ctx).fs_mode == FS_MODE_LFS) {\n"
+              "\t\tf2fs_err(sbi, \"LFS is not compatible with ATGC\");\n"
+              "\t\treturn -EINVAL;\n"
+              "\t}")
+    if t.count(a_atgc) != 1:
+        raise SystemExit("phase2.5: f2fs super.c ATGC anchor count != 1")
+    ins_atgc = ("\n\tif (!f2fs_is_readonly(sbi) && !f2fs_lfs_mode(sbi) &&\n"
+                "\t    F2FS_CTX_INFO(ctx).fs_mode != FS_MODE_LFS)\n"
+                "\t\tctx_set_opt(ctx, F2FS_MOUNT_ATGC);\t/* op13: default atgc */")
+    t = t.replace(a_atgc, a_atgc + ins_atgc, 1)
+    write(p, t)
+    print("phase2.5: f2fs default atgc")
 p = need("kernel/irq/cpuhotplug.c")
 t = read(p)
 if 'pr_debug_ratelimited("IRQ%u: set affinity failed' not in t:
@@ -543,14 +557,14 @@ def patch_prep_common():
 def patch_prep_common_avc():
     rel = "tools/prep_common.sh"
     s = read(rel)
-    if "SELinux AVC: cache slots and threshold scaled to 16384" in s:
+    if "SELinux AVC: cache slots and threshold scaled to 32768" in s:
         print("[opt] prep_common.sh: AVC 扩容块已存在，跳过")
         return
     anchor = "# ---- NoMount built-in VFS 路径重定向（opt/apply.sh 注入）----"
     if anchor not in s:
         raise SystemExit("[opt] prep_common.sh: 未找到 NoMount 锚点（先跑 patch_prep_common）")
     s = s.replace(anchor, AVC_BLOCK + anchor, 1)
-    print("[opt] prep_common.sh: 注入 SELinux AVC 512 -> 16384")
+    print("[opt] prep_common.sh: 注入 SELinux AVC 512 -> 32768")
     write(rel, s)
 
 def patch_phase2_mtune():

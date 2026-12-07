@@ -202,6 +202,48 @@ jobs:
         if: inputs.mode == 'full' || inputs.mode == 'gki_only'
         run: bash scripts/build_gki.sh
 
+      - name: ABI 指纹记录 / gki_only 失配护栏（MODVERSIONS=n）
+        if: inputs.mode == 'full' || inputs.mode == 'gki_only'
+        run: |
+          set -euo pipefail
+          COMMON_HEAD=$(git -C src/common rev-parse HEAD)
+          HDR_HASH=$(git -C src/common diff -- include/ arch/arm64/include/ | sha256sum | awk '{print $1}')
+          grep -vE '^#define CONFIG_(INITRAMFS_|RD_ZSTD|CMDLINE|CLANG_AUTOFDO|PROPELLER|LOCALVERSION|BUILD_SALT)' \
+            out/gki/include/generated/autoconf.h | sort > out/cur-abi.autoconf
+          CFG_HASH=$(sha256sum out/cur-abi.autoconf | awk '{print $1}')
+          printf 'COMMON_HEAD=%s\nHDR_HASH=%s\nCFG_HASH=%s\n' "$COMMON_HEAD" "$HDR_HASH" "$CFG_HASH" > out/full-abi.stamp.pending
+          if [ "${{ inputs.mode }}" = "full" ]; then
+            echo "ABI 指纹已暂存（full 全绿后将在 Collect 落盘）: head=${COMMON_HEAD:0:12} hdr=${HDR_HASH:0:12} cfg=${CFG_HASH:0:12}"
+            exit 0
+          fi
+          if grep -q '^CONFIG_MODVERSIONS=y' out/gki/.config; then
+            echo "MODVERSIONS=y：CRC 由内核自行校验，跳过静态 ABI 护栏"
+            exit 0
+          fi
+          if [ ! -f out/full-abi.stamp ]; then
+            echo "::warning::缺少 out/full-abi.stamp（上次 full 早于本护栏），跳过静态 ABI 比对；下次 full 全绿后将自动生成"
+            exit 0
+          fi
+          OLD_HEAD=$(sed -n 's/^COMMON_HEAD=//p' out/full-abi.stamp)
+          OLD_HDR=$(sed -n 's/^HDR_HASH=//p' out/full-abi.stamp)
+          OLD_CFG=$(sed -n 's/^CFG_HASH=//p' out/full-abi.stamp)
+          bad=
+          if [ "$COMMON_HEAD" != "$OLD_HEAD" ]; then
+            echo "::error::MODVERSIONS=n 且 src/common HEAD 变化 ($OLD_HEAD -> $COMMON_HEAD)，严禁 gki_only 复用旧模块，请改跑 mode=full"
+            bad=1
+          fi
+          if [ "$HDR_HASH" != "$OLD_HDR" ]; then
+            echo "::error::MODVERSIONS=n 且 include/ 或 arch/arm64/include/ 相对上次 full 构建已变化 ($OLD_HDR -> $HDR_HASH)，请改跑 mode=full"
+            bad=1
+          fi
+          if [ "$CFG_HASH" != "$OLD_CFG" ]; then
+            echo "::error::MODVERSIONS=n 且 autoconf.h 相对上次 full 构建已变化 ($OLD_CFG -> $CFG_HASH)，请改跑 mode=full"
+            [ -f out/full-abi.autoconf ] && diff -u out/full-abi.autoconf out/cur-abi.autoconf | head -n 40 || true
+            bad=1
+          fi
+          [ -z "$bad" ] || exit 1
+          echo "gki_only ABI 护栏通过（与上次 full 一致）: head=${COMMON_HEAD:0:12} hdr=${HDR_HASH:0:12} cfg=${CFG_HASH:0:12}"
+
       - name: Build SoC modules (sun)
         id: soc
         if: inputs.mode == 'full'
@@ -339,6 +381,12 @@ jobs:
             cp -f out/boot/boot-full-flash.img /home/dev/k618/out-latest/ 2>/dev/null || true
             cp -f out/boot/boot-full-flash-avb.img /home/dev/k618/out-latest/ 2>/dev/null || true
             cp -f out/gki/.config /home/dev/k618/out-latest/gki.config 2>/dev/null || true
+            if [ "${{ inputs.mode }}" = "full" ] && [ -f out/full-abi.stamp.pending ]; then
+              mv -f out/full-abi.stamp.pending out/full-abi.stamp
+              cp -f out/cur-abi.autoconf out/full-abi.autoconf 2>/dev/null || true
+              cp -f out/full-abi.stamp /home/dev/k618/out-latest/full-abi.stamp 2>/dev/null || true
+              echo "full-abi.stamp 已落盘（full 全绿）"
+            fi
             echo "out-latest/ 已更新（全绿）"
           fi
           {

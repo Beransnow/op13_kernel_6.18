@@ -429,11 +429,11 @@ if "min_age __read_mostly = 30000000;" not in t:
     write(pth, t.replace(old3, "static unsigned long min_age __read_mostly = 30000000;", 1))
     print("phase2.6: damon reclaim min_age 120s -> 30s")
 
-# 4) 调度器微调 NEXT_BUDDY / HRTICK / LB_MIN
+# 4) 调度器微调 NEXT_BUDDY / LB_MIN（6.18 EEVDF + CONFIG_SCHED_HRTICK=y 下 HRTICK 保持 false 避免高频 hrtimer/IPI 耗电）
 pth = need(os.path.join(C, "kernel", "sched", "features.h"))
 t = read(pth)
 orig = t
-for feat in ("NEXT_BUDDY", "HRTICK", "LB_MIN"):
+for feat in ("NEXT_BUDDY", "LB_MIN"):
     if "SCHED_FEAT(%s, true)" % feat in t:
         continue
     old4 = "SCHED_FEAT(%s, false)" % feat

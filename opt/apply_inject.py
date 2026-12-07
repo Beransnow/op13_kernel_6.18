@@ -10,7 +10,7 @@ import sys
 root = pathlib.Path(sys.argv[1]).resolve()
 daily = (sys.argv[2] if len(sys.argv) > 2 else "true").lower() == "true"
 
-CMDLINE = "console=ttynull stack_depot_disable=on cgroup_disable=pressure kasan=off kasan.stacktrace=off kvm-arm.mode=protected bootconfig op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0 op13_ramoops=0x240000@0x880000000 ramoops.mem_address=0x880000000 ramoops.mem_size=0x240000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x200000 ramoops.record_size=0 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.ecc=0 ramoops.console_pin=98304"
+CMDLINE = "console=ttynull stack_depot_disable=on cgroup_disable=pressure kasan=off kasan.stacktrace=off hardened_usercopy=off kvm-arm.mode=protected bootconfig op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0 op13_ramoops=0x240000@0x880000000 ramoops.mem_address=0x880000000 ramoops.mem_size=0x240000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x200000 ramoops.record_size=0 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.ecc=0 ramoops.console_pin=98304"
 
 CONFIG_HEAD = '''# ---- Phase 0.5 (opt/apply.sh 注入) ----
 OP13_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -88,7 +88,7 @@ fi
 
 MTUNE_BLOCK = r'''# ---- Phase 2: 统一注入 arm64 KBUILD_CFLAGS（build_gki 与 relink 使用同一套编译标志）----
 MK=$C/arch/arm64/Makefile
-WANT_CFLAGS='KBUILD_CFLAGS += -mtune=oryon-1 -mllvm -enable-ext-tsp-block-placement=1'
+WANT_CFLAGS='KBUILD_CFLAGS += -mtune=oryon-1 -fno-semantic-interposition -mllvm -enable-ext-tsp-block-placement=1 -mllvm -inline-threshold=300 -mllvm -inlinehint-threshold=500 -mllvm -unroll-threshold=300 -mllvm -enable-load-pre -mllvm -enable-constraint-elimination -mllvm -align-all-nofallthru-blocks=5'
 if ! grep -qxF "$WANT_CFLAGS" "$MK"; then
 	python3 -I - "$MK" "$WANT_CFLAGS" <<'PY5'
 import sys
@@ -110,6 +110,123 @@ PY5
 	[ "$(grep -cF 'KBUILD_CFLAGS += -mtune=oryon-1' "$MK")" = 1 ] || { echo "arch/arm64/Makefile: duplicate mtune line"; exit 1; }
 	echo "arch/arm64/Makefile: 已统一注入 $WANT_CFLAGS"
 fi
+
+'''
+
+PHASE25_BLOCK = r'''# ---- Phase 2.5: 局部 -O3 与源码微调（opt/apply.sh 注入）----
+python3 -I - "$C" <<'PY6'
+import os
+import sys
+
+C = sys.argv[1]
+MARK = "# op13: phase2.5 selective -O3"
+changed = []
+
+
+def read(p):
+    with open(p, encoding="utf-8") as f:
+        return f.read()
+
+
+def write(p, t):
+    with open(p, "w", encoding="utf-8", newline="\n") as f:
+        f.write(t)
+    changed.append(p)
+
+
+def need(p):
+    full = os.path.join(C, p)
+    if not os.path.exists(full):
+        raise SystemExit("phase2.5: missing %s" % p)
+    return full
+
+
+O3 = [
+    ("drivers/android/Makefile", ["CFLAGS_binder.o += -O3", "CFLAGS_binder_alloc.o += -O3"],
+     ["drivers/android/binder.c", "drivers/android/binder_alloc.c"]),
+    ("kernel/sched/Makefile", ["CFLAGS_fair.o += -O3", "CFLAGS_core.o += -O3"],
+     ["kernel/sched/fair.c", "kernel/sched/core.c"]),
+    ("mm/Makefile", ["CFLAGS_slub.o += -O3", "CFLAGS_page_alloc.o += -O3", "CFLAGS_memory.o += -O3", "CFLAGS_filemap.o += -O3"],
+     ["mm/slub.c", "mm/page_alloc.c", "mm/memory.c", "mm/filemap.c"]),
+    ("fs/f2fs/Makefile", ["CFLAGS_data.o += -O3", "CFLAGS_node.o += -O3", "CFLAGS_file.o += -O3", "CFLAGS_compress.o += -O3"],
+     ["fs/f2fs/data.c", "fs/f2fs/node.c", "fs/f2fs/file.c", "fs/f2fs/compress.c"]),
+    ("fs/Makefile", ["CFLAGS_dcache.o += -O3", "CFLAGS_namei.o += -O3"],
+     ["fs/dcache.c", "fs/namei.c"]),
+    ("net/core/Makefile", ["CFLAGS_dev.o += -O3", "CFLAGS_skbuff.o += -O3"],
+     ["net/core/dev.c", "net/core/skbuff.c"]),
+    ("net/ipv4/Makefile", ["CFLAGS_tcp.o += -O3", "CFLAGS_tcp_input.o += -O3", "CFLAGS_tcp_output.o += -O3", "CFLAGS_tcp_bbr.o += -O3"],
+     ["net/ipv4/tcp.c", "net/ipv4/tcp_input.c", "net/ipv4/tcp_output.c", "net/ipv4/tcp_bbr.c"]),
+    ("security/selinux/Makefile", ["CFLAGS_avc.o += -O3"],
+     ["security/selinux/avc.c"]),
+    ("lib/zstd/Makefile", ["ccflags-y += -O3"], []),
+]
+
+for mk, flags, srcs in O3:
+    need(mk)
+    for c in srcs:
+        need(c)
+    p = need(mk)
+    t = read(p)
+    if MARK not in t:
+        add = [MARK] + flags
+        if not t.endswith("\n"):
+            t += "\n"
+        t += "\n".join(add) + "\n"
+        write(p, t)
+        print("phase2.5: -O3 -> %s (%d flags)" % (mk, len(flags)))
+
+p = need("arch/arm64/lib/clear_page.S")
+t = read(p)
+if ".p2align 4" not in t:
+    a = "SYM_FUNC_START(__pi_clear_page)"
+    if t.count(a) != 1:
+        raise SystemExit("phase2.5: clear_page.S anchor count != 1")
+    t = t.replace(a, "\t.p2align 4\n" + a, 1)
+    write(p, t)
+    print("phase2.5: clear_page.S .p2align 4")
+
+p = need("fs/dcache.c")
+t = read(p)
+if "sysctl_vfs_cache_pressure __read_mostly = 50;" not in t:
+    old = "static int sysctl_vfs_cache_pressure __read_mostly = 100;"
+    if t.count(old) != 1:
+        raise SystemExit("phase2.5: dcache vfs_cache_pressure anchor count != 1")
+    t = t.replace(old, "static int sysctl_vfs_cache_pressure __read_mostly = 50;", 1)
+    write(p, t)
+    print("phase2.5: dcache vfs_cache_pressure 100 -> 50")
+
+p = need("fs/f2fs/gc.h")
+t = read(p)
+if "DEF_GC_THREAD_URGENT_SLEEP_TIME\t50\t" not in t:
+    old = "#define DEF_GC_THREAD_URGENT_SLEEP_TIME\t500\t/* 500 ms */"
+    if t.count(old) != 1:
+        raise SystemExit("phase2.5: f2fs gc.h anchor count != 1")
+    t = t.replace(old, "#define DEF_GC_THREAD_URGENT_SLEEP_TIME\t50\t/* 50 ms */", 1)
+    write(p, t)
+    print("phase2.5: f2fs gc.h urgent sleep 500 -> 50 ms")
+
+p = need("fs/f2fs/super.c")
+t = read(p)
+if "op13: default gc_merge" not in t:
+    a = "\tif (f2fs_sb_has_readonly(sbi))\n\t\tF2FS_OPTION(sbi).active_logs = NR_CURSEG_RO_TYPE;"
+    if t.count(a) != 1:
+        raise SystemExit("phase2.5: f2fs super.c anchor count != 1")
+    t = t.replace(a, "\tset_opt(sbi, GC_MERGE);\t/* op13: default gc_merge */\n" + a, 1)
+    write(p, t)
+    print("phase2.5: f2fs default gc_merge")
+
+p = need("kernel/irq/cpuhotplug.c")
+t = read(p)
+if 'pr_debug_ratelimited("IRQ%u: set affinity failed' not in t:
+    old = 'pr_warn_ratelimited("IRQ%u: set affinity failed(%d).\\n",'
+    if t.count(old) != 1:
+        raise SystemExit("phase2.5: cpuhotplug pr_warn anchor count != 1")
+    t = t.replace(old, 'pr_debug_ratelimited("IRQ%u: set affinity failed(%d).\\n",', 1)
+    write(p, t)
+    print("phase2.5: irq cpuhotplug warn -> debug")
+
+print("phase2.5: %d files changed" % len(changed))
+PY6
 
 '''
 VENDOR_BLOCK = r'''# ---- Phase 0.5: 提前标记 opt/mods-drop.txt 死模块为已存在，避免白编（opt/apply.sh 注入）----
@@ -223,6 +340,19 @@ def patch_phase2_mtune():
     print("[opt] prep_common.sh: 注入 Phase 2 -mtune=oryon-1 + ext-TSP")
     write(rel, s)
 
+def patch_phase25_tweaks():
+    rel = "tools/prep_common.sh"
+    s = read(rel)
+    if "# ---- Phase 2.5: 局部 -O3 与源码微调" in s:
+        print("[opt] prep_common.sh: Phase 2.5 块已存在，跳过")
+        return
+    anchor = "# built-in initramfs (our module layer) unpacked after the bootloader's ramdisks, so it wins"
+    if anchor not in s:
+        raise SystemExit("[opt] prep_common.sh: 未找到 built-in initramfs 锚点")
+    s = s.replace(anchor, PHASE25_BLOCK + anchor, 1)
+    print("[opt] prep_common.sh: 注入 Phase 2.5 局部 -O3 与源码微调")
+    write(rel, s)
+
 def patch_build_vendor():
     rel = "scripts/build_vendor.sh"
     s = read(rel)
@@ -292,6 +422,7 @@ if __name__ == "__main__":
     patch_prep_common()
     patch_prep_common_avc()
     patch_phase2_mtune()
+    patch_phase25_tweaks()
     patch_build_vendor()
     patch_build_bootimg()
     print("[opt] apply_inject 完成")

@@ -862,13 +862,13 @@ def patch_build_bootimg():
             raise SystemExit("[opt] build_bootimg.sh: 未找到 rm -f 死模块行")
         s = s.replace(anchor, DROPPED_BLOCK.replace("__DROP__", " ".join(drop)) + anchor, 1)
         print("[opt] build_bootimg.sh: 注入死模块裁剪 " + " ".join(drop))
-    if "RD_ZSTD" not in s:
+    if "INITRAMFS_COMPRESSION_LZ4" not in s:
         old = "-d INITRAMFS_FORCE"
-        new = old + " -d INITRAMFS_COMPRESSION_NONE -d INITRAMFS_COMPRESSION_GZIP -e RD_ZSTD -e INITRAMFS_COMPRESSION_ZSTD"
+        new = old + " -d INITRAMFS_COMPRESSION_NONE -d INITRAMFS_COMPRESSION_GZIP -d INITRAMFS_COMPRESSION_ZSTD -e RD_LZ4 -e INITRAMFS_COMPRESSION_LZ4"
         if old not in s:
             raise SystemExit("[opt] build_bootimg.sh: 未找到 relink INITRAMFS_FORCE")
         s = s.replace(old, new, 1)
-        print("[opt] build_bootimg.sh: relink 注入 ZSTD 压缩")
+        print("[opt] build_bootimg.sh: relink 注入 LZ4 压缩（lz4 -l -12 --favor-decSpeed）")
     # ---- Phase 1A: 跳过无用 boot.img 二次 relink（每次省 ~55 s）----
     old_relink = 'relink "$B/initramfs.cpio" "$B/boot.img"'
     if old_relink in s:

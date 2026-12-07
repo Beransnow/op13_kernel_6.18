@@ -324,7 +324,7 @@ jobs:
             -append "earlycon=pl011,0x09000000 console=ttyAMA0 loglevel=6 ramoops.mem_size=0 rdinit=/nonexistent" \
             < /dev/null > "$LOG" 2>&1 || true
           fail=
-          if grep -qE "Internal error: Oops|kernel BUG at|Unable to handle kernel|alloc_slab_page" "$LOG"; then
+          if grep -qE "Internal error: Oops|kernel BUG at|Unable to handle kernel|alloc_slab_page|Initramfs unpacking failed" "$LOG"; then
             echo "::error::QEMU 预检命中极早期崩溃关键字"
             fail=1
           fi

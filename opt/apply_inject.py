@@ -21,10 +21,14 @@ OP13_GKI_SWITCHES=$(grep -vE '^[[:space:]]*(#|$)' "$OP13_ROOT/opt/gki.conf" | tr
 
 PARALLEL_STRIP_BLOCK = r'''# op13: parallel strip+sign（xargs -P，任一失败整体非零）
 {
-	find "$S" -name '*.ko' -print0
-	for f in "$ROOT"/out/tpmods/*.ko "$ROOT"/out/oplusmods/*.ko "$ROOT"/out/extramods/*.ko "$ROOT"/out/vendormods/*.ko "$ROOT"/out/waltmods/*.ko "$B"/helpers/*.ko; do
-		[ -f "$f" ] && printf '%s\0' "$f"
-	done
+	declare -A _op13_seen=()
+	while IFS= read -r -d '' f; do
+		_op13_seen["${f##*/}"]="$f"
+	done < <(find "$S" -name '*.ko' -print0
+		for f in "$ROOT"/out/tpmods/*.ko "$ROOT"/out/oplusmods/*.ko "$ROOT"/out/extramods/*.ko "$ROOT"/out/vendormods/*.ko "$ROOT"/out/waltmods/*.ko "$B"/helpers/*.ko; do
+			[ -f "$f" ] && printf '%s\0' "$f"
+		done)
+	printf '%s\0' "${_op13_seen[@]}"
 } | K="$K" O="$O" xargs -0 -r -n1 -P "${J:-$(nproc)}" bash -c '
 	f=$1
 	[ -f "$f" ] || exit 0
@@ -554,6 +558,8 @@ vp_restore() {
 	rm -rf "$P"
 	cp -al "$c" "$P" || return 1
 	rm -f "$P/.ready"
+	# 硬链接解链：vendor_kbuild.py 会 open("Kbuild","w") 原地改写，防止污染缓存
+	find "$P/tree" -type f -name 'Kbuild' -links +1 -exec sh -c 'for kf; do cp -p "$kf" "$kf.op13tmp" && mv -f "$kf.op13tmp" "$kf"; done' _ {} +
 	echo "[opt] vendor-prep-cache HIT $name ($(du -sh "$c" 2>/dev/null | cut -f1))"
 }
 vp_save() {
@@ -565,7 +571,9 @@ vp_save() {
 	rm -rf "$c"
 	mv "$c.tmp.$$" "$c"
 	for old in "$VPCACHE"/"${name%%-*}"-*; do
-		[ -d "$old" ] && [ "$old" != "$c" ] && rm -rf "$old"
+		if [ -d "$old" ] && [ "$old" != "$c" ]; then
+			rm -rf "$old"
+		fi
 	done
 	echo "[opt] vendor-prep-cache SAVE $name ($(du -sh "$c" | cut -f1))"
 }
@@ -576,14 +584,18 @@ else
 	rm -rf "$P1"
 '''
 
-VENDOR_CACHE_TAIL = r'''	[ -n "$VK1" ] && vp_save "$P1" "op13-$VK1"
+VENDOR_CACHE_TAIL = r'''	if [ -n "$VK1" ]; then
+		vp_save "$P1" "op13-$VK1"
+	fi
 fi
 if ! grep -qx "qca_cld3_peach_v2" "$ROOT/opt/mods-drop.txt" 2>/dev/null; then
 	: > "$HAVE/qca_cld3_peach_v2.ko"
 	OP13_PEACH_SKIP=1
 fi
 __BUILD__
-[ -n "${OP13_PEACH_SKIP:-}" ] && rm -f "$HAVE/qca_cld3_peach_v2.ko"'''
+if [ -n "${OP13_PEACH_SKIP:-}" ]; then
+	rm -f "$HAVE/qca_cld3_peach_v2.ko"
+fi'''
 
 VENDOR_CACHE_P2 = r'''VK2=$(vp_key 2>/dev/null || true)
 if [ -n "$VK2" ] && vp_restore "$P2" "op15-$VK2"; then
@@ -591,7 +603,9 @@ if [ -n "$VK2" ] && vp_restore "$P2" "op15-$VK2"; then
 else
 	rm -rf "$P2"
 	prepare "$P2" "$ROOT/src/mods8850" 6.12
-	[ -n "$VK2" ] && vp_save "$P2" "op15-$VK2"
+	if [ -n "$VK2" ]; then
+		vp_save "$P2" "op15-$VK2"
+	fi
 fi
 '''
 DROPPED_BLOCK = '''# ---- Phase 0.5: opt 死模块裁剪（opt/apply.sh 注入）----
@@ -777,10 +791,14 @@ def patch_build_vendor():
             raise SystemExit("[opt] build_vendor.sh: 未找到 P1 锚点")
         s = s.replace(a1, a1 + VENDOR_CACHE_HEAD, 1)
         import re as _re
-        m = _re.search(r'^build "\$P1" .*$', s, _re.M)
-        if not m:
-            raise SystemExit("[opt] build_vendor.sh: 未找到 build P1 行")
-        s = s[:m.start()] + VENDOR_CACHE_TAIL.replace("__BUILD__", m.group(0)) + s[m.end():]
+        pat_p1 = r'^build "\$P1" (?:.*\\\n)*.*$'
+        if len(_re.findall(pat_p1, s, _re.M)) != 1:
+            raise SystemExit("[opt] build_vendor.sh: build P1 命令匹配数 != 1")
+        m = _re.search(pat_p1, s, _re.M)
+        blk_p1 = m.group(0)
+        if "msm8750" not in blk_p1 or blk_p1.rstrip().endswith("\\"):
+            raise SystemExit("[opt] build_vendor.sh: build P1 命令解析异常")
+        s = s[:m.start()] + VENDOR_CACHE_TAIL.replace("__BUILD__", blk_p1) + s[m.end():]
         m2 = _re.search(r'^[ \t]*P2=\$W/op15\n([ \t]*prepare "\$P2" "\$ROOT/src/mods8850" 6\.12\n)', s, _re.M)
         if not m2:
             raise SystemExit("[opt] build_vendor.sh: 未找到 P2 prepare 锚点")

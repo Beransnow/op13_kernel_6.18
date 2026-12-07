@@ -107,7 +107,7 @@ fi
 
 MTUNE_BLOCK = r'''# ---- Phase 2: 统一注入 arm64 KBUILD_CFLAGS（build_gki 与 relink 使用同一套编译标志）----
 MK=$C/arch/arm64/Makefile
-WANT_CFLAGS='KBUILD_CFLAGS += -mtune=oryon-1 -fno-semantic-interposition -fno-math-errno -falign-functions=16 -falign-loops=32 -mllvm -enable-ext-tsp-block-placement=1 -mllvm -inline-threshold=300 -mllvm -inlinehint-threshold=500 -mllvm -unroll-threshold=300 -mllvm -partial-unrolling-threshold=16 -mllvm -enable-load-pre -mllvm -enable-constraint-elimination -mllvm -align-all-nofallthru-blocks=5 -mllvm -enable-misched=true -mllvm -misched-postra=true -mllvm -enable-aarch64-lsr-cost-opt -mllvm -enable-aarch64-or-like-select -mllvm -enable-loop-distribute -mllvm -vectorizer-min-trip-count=2'
+WANT_CFLAGS='KBUILD_CFLAGS += -mtune=oryon-1 -march=armv8.6-a+crc+lse+rcpc+rng+ssbs -fno-semantic-interposition -fno-math-errno -falign-functions=16 -falign-loops=32 -mllvm -enable-ext-tsp-block-placement=1 -mllvm -inline-threshold=300 -mllvm -inlinehint-threshold=500 -mllvm -unroll-threshold=300 -mllvm -partial-unrolling-threshold=16 -mllvm -enable-load-pre -mllvm -enable-constraint-elimination -mllvm -align-all-nofallthru-blocks=5 -mllvm -enable-misched=true -mllvm -misched-postra=true -mllvm -enable-aarch64-lsr-cost-opt -mllvm -enable-aarch64-or-like-select -mllvm -enable-loop-distribute -mllvm -vectorizer-min-trip-count=2'
 if ! grep -qxF "$WANT_CFLAGS" "$MK"; then
 	python3 -I - "$MK" "$WANT_CFLAGS" <<'PY5'
 import sys

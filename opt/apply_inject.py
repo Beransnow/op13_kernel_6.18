@@ -320,7 +320,7 @@ if "op13: function alignment 16B" not in t:
     a_fa = "\tselect FUNCTION_ALIGNMENT_4B\n"
     if t.count(a_fa) != 1:
         raise SystemExit("phase2.5: arm64 Kconfig FUNCTION_ALIGNMENT_4B anchor count != 1")
-    t = t.replace(a_fa, a_fa + "\tselect FUNCTION_ALIGNMENT_16B\t# op13: function alignment 16B\n", 1)
+    t = t.replace(a_fa, a_fa + "\t# op13: function alignment 16B\n\tselect FUNCTION_ALIGNMENT_16B\n", 1)
     write(p, t)
     print("phase2.5: arm64 Kconfig select FUNCTION_ALIGNMENT_16B")
 

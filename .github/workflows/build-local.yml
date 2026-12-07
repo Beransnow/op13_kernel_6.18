@@ -27,7 +27,7 @@ on:
         type: string
         default: '20'
       kernel_suffix:
-        description: '内核产物后缀（默认 oneplus13-4k-aosp17；当前仅用于产物命名，LOCALVERSION 留待 Batch 3 full 切换）'
+        description: '内核后缀（默认 oneplus13-4k-aosp17；同步用于 Artifact 名与 uname -r LOCALVERSION，修改后缀须跑 mode=full）'
         type: string
         default: 'oneplus13-4k-aosp17'
 
@@ -360,6 +360,7 @@ jobs:
           git diff --stat -- scripts/ tools/
 
       - name: Collect
+        if: always()
         run: |
           ccache -s || true
           mkdir -p dist/gki dist/logs

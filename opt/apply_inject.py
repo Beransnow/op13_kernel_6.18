@@ -141,25 +141,26 @@ def need(p):
     return full
 
 
+# 注意：LLVM 22 AArch64 在 -O3 下会启用 GlobalMerge，导致 static DEFINE_PER_CPU 发出 DW_OP_plus_uconst，pahole v1.31 丢弃偏移造成 .BTF DATASEC 重叠（BPF: Invalid offset -> bpfloader-failed），必须配 -mno-global-merge
 O3 = [
-    ("block/Makefile", ["CFLAGS_adios.o += -O3"], ["block/adios.c"]),
-    ("drivers/android/Makefile", ["CFLAGS_binder.o += -O3", "CFLAGS_binder_alloc.o += -O3"],
+    ("block/Makefile", ["CFLAGS_adios.o += -O3 -mno-global-merge"], ["block/adios.c"]),
+    ("drivers/android/Makefile", ["CFLAGS_binder.o += -O3 -mno-global-merge", "CFLAGS_binder_alloc.o += -O3 -mno-global-merge"],
      ["drivers/android/binder.c", "drivers/android/binder_alloc.c"]),
-    ("kernel/sched/Makefile", ["CFLAGS_fair.o += -O3", "CFLAGS_core.o += -O3"],
+    ("kernel/sched/Makefile", ["CFLAGS_fair.o += -O3 -mno-global-merge", "CFLAGS_core.o += -O3 -mno-global-merge"],
      ["kernel/sched/fair.c", "kernel/sched/core.c"]),
-    ("mm/Makefile", ["CFLAGS_slub.o += -O3", "CFLAGS_page_alloc.o += -O3", "CFLAGS_memory.o += -O3", "CFLAGS_filemap.o += -O3"],
+    ("mm/Makefile", ["CFLAGS_slub.o += -O3 -mno-global-merge", "CFLAGS_page_alloc.o += -O3 -mno-global-merge", "CFLAGS_memory.o += -O3 -mno-global-merge", "CFLAGS_filemap.o += -O3 -mno-global-merge"],
      ["mm/slub.c", "mm/page_alloc.c", "mm/memory.c", "mm/filemap.c"]),
-    ("fs/f2fs/Makefile", ["CFLAGS_data.o += -O3", "CFLAGS_node.o += -O3", "CFLAGS_file.o += -O3", "CFLAGS_compress.o += -O3"],
+    ("fs/f2fs/Makefile", ["CFLAGS_data.o += -O3 -mno-global-merge", "CFLAGS_node.o += -O3 -mno-global-merge", "CFLAGS_file.o += -O3 -mno-global-merge", "CFLAGS_compress.o += -O3 -mno-global-merge"],
      ["fs/f2fs/data.c", "fs/f2fs/node.c", "fs/f2fs/file.c", "fs/f2fs/compress.c"]),
-    ("fs/Makefile", ["CFLAGS_dcache.o += -O3", "CFLAGS_namei.o += -O3"],
+    ("fs/Makefile", ["CFLAGS_dcache.o += -O3 -mno-global-merge", "CFLAGS_namei.o += -O3 -mno-global-merge"],
      ["fs/dcache.c", "fs/namei.c"]),
-    ("net/core/Makefile", ["CFLAGS_dev.o += -O3", "CFLAGS_skbuff.o += -O3"],
+    ("net/core/Makefile", ["CFLAGS_dev.o += -O3 -mno-global-merge", "CFLAGS_skbuff.o += -O3 -mno-global-merge"],
      ["net/core/dev.c", "net/core/skbuff.c"]),
-    ("net/ipv4/Makefile", ["CFLAGS_tcp.o += -O3", "CFLAGS_tcp_input.o += -O3", "CFLAGS_tcp_output.o += -O3", "CFLAGS_tcp_bbr.o += -O3", "CFLAGS_tcp_rate.o += -O3"],
+    ("net/ipv4/Makefile", ["CFLAGS_tcp.o += -O3 -mno-global-merge", "CFLAGS_tcp_input.o += -O3 -mno-global-merge", "CFLAGS_tcp_output.o += -O3 -mno-global-merge", "CFLAGS_tcp_bbr.o += -O3 -mno-global-merge", "CFLAGS_tcp_rate.o += -O3 -mno-global-merge"],
      ["net/ipv4/tcp.c", "net/ipv4/tcp_input.c", "net/ipv4/tcp_output.c", "net/ipv4/tcp_bbr.c", "net/ipv4/tcp_rate.c"]),
-    ("security/selinux/Makefile", ["CFLAGS_avc.o += -O3"],
+    ("security/selinux/Makefile", ["CFLAGS_avc.o += -O3 -mno-global-merge"],
      ["security/selinux/avc.c"]),
-    ("lib/zstd/Makefile", ["ccflags-y += -O3"], []),
+    ("lib/zstd/Makefile", ["ccflags-y += -O3 -mno-global-merge"], []),
 ]
 
 for mk, flags, srcs in O3:

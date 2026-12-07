@@ -273,6 +273,11 @@ jobs:
             echo "::error::QEMU 预检命中极早期崩溃关键字"
             fail=1
           fi
+          if grep -qE "BPF: Invalid|sched_ext: Failed to register kfunc" "$LOG"; then
+            echo "::error::QEMU 预检命中 vmlinux BTF/BPF 校验失败（会导致 Android bpfloader 重启）"
+            grep -nE "BPF:|sched_ext:" "$LOG" | head -n 15 || true
+            fail=1
+          fi
           if ! grep -q "Unable to mount root fs" "$LOG"; then
             echo "::error::QEMU 预检未命中 \"Unable to mount root fs\"（内核未走到挂根阶段）"
             fail=1
@@ -286,7 +291,7 @@ jobs:
             tail -n 40 "$LOG" || true
             exit 1
           fi
-          echo "QEMU 预检通过：无早期崩溃关键字，已走到挂根，NOMOUNT 就绪"
+          echo "QEMU 预检通过：无早期崩溃与 BTF/BPF 报错，已走到挂根，NOMOUNT 就绪"
 
       - name: AVB 96 MiB 直刷封装 (opt/pack_avb.sh)
         id: avb

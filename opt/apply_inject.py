@@ -381,9 +381,12 @@ if "_lz4_decompress_asm" not in t:
     if t.count(anchor) != 1:
         raise SystemExit("lz4_decompress.c: srcSize==0 anchor count != 1")
     call = ("\n#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON) && !defined(STATIC)\n"
+            "\t/* Skip overlapping buffers (e.g. EROFS in-place maptype=3): dip=false rollback + 63B NEON wildcopy > 48B margin */\n"
             "\tif (endOnInput == endOnInputSize && dict == noDict &&\n"
             "\t    outputSize > 128 && srcSize > 128 &&\n"
-            "\t    lowPrefix == (const BYTE *)dst && may_use_simd()) {\n"
+            "\t    lowPrefix == (const BYTE *)dst &&\n"
+            "\t    ((uintptr_t)ip >= (uintptr_t)oend || (uintptr_t)op >= (uintptr_t)iend) &&\n"
+            "\t    may_use_simd()) {\n"
             "\t\tu8 *dst_ptr = op;\n"
             "\t\tconst u8 *src_ptr = ip;\n"
             "\t\tint asm_ret;\n"

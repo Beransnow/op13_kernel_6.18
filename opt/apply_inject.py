@@ -86,27 +86,29 @@ fi
 '''
 
 
-MTUNE_BLOCK = r'''# ---- Phase 2: 统一注入 -mtune=oryon-1（build_gki 与 relink 使用同一套编译标志）----
+MTUNE_BLOCK = r'''# ---- Phase 2: 统一注入 arm64 KBUILD_CFLAGS（build_gki 与 relink 使用同一套编译标志）----
 MK=$C/arch/arm64/Makefile
-if ! grep -q 'mtune=oryon-1' "$MK"; then
-	python3 -I - "$MK" <<'PY5'
+WANT_CFLAGS='KBUILD_CFLAGS += -mtune=oryon-1 -mllvm -enable-ext-tsp-block-placement=1'
+if ! grep -qxF "$WANT_CFLAGS" "$MK"; then
+	python3 -I - "$MK" "$WANT_CFLAGS" <<'PY5'
 import sys
-p = sys.argv[1]
-lines = open(p).read().split("\n")
+p, want = sys.argv[1], sys.argv[2]
+lines = [ln for ln in open(p).read().split("\n") if not ln.startswith("KBUILD_CFLAGS += -mtune=oryon-1")]
 out = []
 done = False
 for ln in lines:
     out.append(ln)
     if not done and ln.startswith("CC_FLAGS_NO_FPU") and "-mgeneral-regs-only" in ln:
-        out.append("KBUILD_CFLAGS += -mtune=oryon-1 -mllvm -enable-ext-tsp-block-placement=1")
+        out.append(want)
         done = True
 if not done:
     raise SystemExit("arch/arm64/Makefile: CC_FLAGS_NO_FPU anchor not found")
 open(p, "w").write("\n".join(out))
-print("arch/arm64/Makefile: KBUILD_CFLAGS += -mtune=oryon-1")
+print("arch/arm64/Makefile: %s" % want)
 PY5
-	grep -q 'mtune=oryon-1' "$MK" || { echo "arch/arm64/Makefile: mtune inject failed"; exit 1; }
-	echo "arch/arm64/Makefile: -mtune=oryon-1 已统一注入"
+	grep -qxF "$WANT_CFLAGS" "$MK" || { echo "arch/arm64/Makefile: cflags inject failed"; exit 1; }
+	[ "$(grep -cF 'KBUILD_CFLAGS += -mtune=oryon-1' "$MK")" = 1 ] || { echo "arch/arm64/Makefile: duplicate mtune line"; exit 1; }
+	echo "arch/arm64/Makefile: 已统一注入 $WANT_CFLAGS"
 fi
 
 '''
@@ -211,14 +213,14 @@ def patch_prep_common_avc():
 def patch_phase2_mtune():
     rel = "tools/prep_common.sh"
     s = read(rel)
-    if "arch/arm64/Makefile: -mtune=oryon-1 已统一注入" in s:
+    if "# ---- Phase 2: 统一注入 arm64 KBUILD_CFLAGS" in s:
         print("[opt] prep_common.sh: Phase 2 mtune 块已存在，跳过")
         return
     anchor = "# built-in initramfs (our module layer) unpacked after the bootloader's ramdisks, so it wins"
     if anchor not in s:
         raise SystemExit("[opt] prep_common.sh: 未找到 built-in initramfs 锚点")
     s = s.replace(anchor, MTUNE_BLOCK + anchor, 1)
-    print("[opt] prep_common.sh: 注入 Phase 2 -mtune=oryon-1")
+    print("[opt] prep_common.sh: 注入 Phase 2 -mtune=oryon-1 + ext-TSP")
     write(rel, s)
 
 def patch_build_vendor():

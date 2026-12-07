@@ -161,6 +161,10 @@ O3 = [
     ("security/selinux/Makefile", ["CFLAGS_avc.o += -O3 -mno-global-merge"],
      ["security/selinux/avc.c"]),
     ("lib/zstd/Makefile", ["ccflags-y += -O3 -mno-global-merge"], []),
+    ("lib/Makefile", ["ccflags-y += -O3 -mno-global-merge"], []),
+    ("lib/crc/Makefile", ["ccflags-y += -O3 -mno-global-merge"], []),
+    ("lib/crypto/Makefile", ["ccflags-y += -O3 -mno-global-merge"], []),
+    ("crypto/Makefile", ["ccflags-y += -O3 -mno-global-merge"], []),
 ]
 
 for mk, flags, srcs in O3:
@@ -249,6 +253,198 @@ done
 shopt -u nullglob
 
 '''
+
+THINLTO_BLOCK = r'''# ---- Phase 2.6: C-ThinLTO（opt/apply.sh 注入）----
+if grep -qE '^[[:space:]]*-e LTO_CLANG_THIN$' "$ROOT/opt/gki.conf"; then
+	mkdir -p /home/dev/k618/thinlto-cache
+	python3 -I - "$C" <<'PY7'
+import sys
+
+C = sys.argv[1]
+
+
+def read(p):
+    with open(p, encoding="utf-8") as f:
+        return f.read()
+
+
+def write(p, t):
+    with open(p, "w", encoding="utf-8", newline="\n") as f:
+        f.write(t)
+        f.flush()
+
+
+# 1) init/Kconfig：放宽 RUST + DEBUG_INFO_BTF + LTO 守卫
+p = C + "/init/Kconfig"
+t = read(p)
+OLD = "depends on !DEBUG_INFO_BTF || (PAHOLE_HAS_LANG_EXCLUDE && !LTO)"
+NEW = "depends on !DEBUG_INFO_BTF || PAHOLE_HAS_LANG_EXCLUDE"
+if NEW not in t:
+    n = t.count(OLD)
+    if n != 1:
+        raise SystemExit("init/Kconfig guard: expected exactly 1 hit, got %d" % n)
+    write(p, t.replace(OLD, NEW, 1))
+    print("thinlto: init/Kconfig guard relaxed")
+
+# 2) Makefile：ThinLTO KBUILD_LDFLAGS 升级（缓存目录 + 4g 策略 + 8 jobs + 优化参数）
+p = C + "/Makefile"
+t = read(p)
+OLD2 = "KBUILD_LDFLAGS += -mllvm -import-instr-limit=5"
+NEW2 = ("KBUILD_LDFLAGS += --thinlto-cache-dir=/home/dev/k618/thinlto-cache "
+        "--thinlto-cache-policy=cache_size_bytes=4g --thinlto-jobs=8 "
+        "-mllvm -import-instr-limit=100 -mllvm -inline-threshold=300 "
+        "-mllvm -inlinehint-threshold=500 -mllvm -unroll-threshold=300 "
+        "-mllvm -enable-ext-tsp-block-placement=1 -mllvm -align-all-nofallthru-blocks=5 "
+        "-mllvm -enable-global-merge=false -mllvm -aarch64-enable-global-merge=false")
+if NEW2 not in t:
+    n = t.count(OLD2)
+    if n != 1:
+        raise SystemExit("Makefile thinlto anchor: expected exactly 1 hit, got %d" % n)
+    write(p, t.replace(OLD2, NEW2, 1))
+    print("thinlto: Makefile KBUILD_LDFLAGS upgraded")
+PY7
+	echo "Phase 2.6: C-ThinLTO 注入完成"
+fi
+
+'''
+
+PHASE26_BLOCK = r'''# ---- Phase 2.6: LZ4 NEON 与 3 项小甜点（opt/apply.sh 注入）----
+python3 -I - "$C" "$ROOT" <<'PY8'
+import os
+import sys
+
+C, ROOT = sys.argv[1], sys.argv[2]
+changed = []
+
+
+def read(p):
+    with open(p, encoding="utf-8") as f:
+        return f.read()
+
+
+def write(p, t):
+    with open(p, "w", encoding="utf-8", newline="\n") as f:
+        f.write(t)
+    changed.append(p)
+
+
+def need(p):
+    if not os.path.exists(p):
+        raise SystemExit("phase2.6: missing %s" % p)
+    return p
+
+
+# 1) LZ4 ARMv8 NEON 解压加速
+src = need(os.path.join(ROOT, "opt", "lz4armv8", "lz4armv8.S"))
+dst = os.path.join(C, "lib", "lz4", "lz4armv8", "lz4armv8.S")
+os.makedirs(os.path.dirname(dst), exist_ok=True)
+body = read(src)
+if (not os.path.exists(dst)) or read(dst) != body:
+    with open(dst, "w", encoding="utf-8", newline="\n") as f:
+        f.write(body)
+    changed.append(dst)
+    print("phase2.6: lz4armv8.S -> lib/lz4/lz4armv8/")
+
+mk = need(os.path.join(C, "lib", "lz4", "Makefile"))
+t = read(mk)
+if ("ccflags-y += -O3\n" in t) and ("ccflags-y += -O3 -mno-global-merge" not in t):
+    if t.count("ccflags-y += -O3\n") != 1:
+        raise SystemExit("lib/lz4/Makefile: ccflags-y -O3 count != 1")
+    write(mk, t.replace("ccflags-y += -O3\n", "ccflags-y += -O3 -mno-global-merge\n", 1))
+    print("phase2.6: lib/lz4/Makefile ccflags -O3 -> -O3 -mno-global-merge")
+t = read(mk)
+if "lz4armv8/lz4armv8.o" not in t:
+    if not t.endswith("\n"):
+        t += "\n"
+    t += ("\n# op13: phase2.6 lz4armv8 NEON\n"
+          "ifeq ($(CONFIG_ARM64)$(CONFIG_KERNEL_MODE_NEON),yy)\n"
+          "obj-$(CONFIG_LZ4_DECOMPRESS) += lz4armv8/lz4armv8.o\n"
+          "endif\n")
+    write(mk, t)
+    print("phase2.6: lib/lz4/Makefile + lz4armv8.o")
+
+dc = need(os.path.join(C, "lib", "lz4", "lz4_decompress.c"))
+t = read(dc)
+if "_lz4_decompress_asm" not in t:
+    inc = "#include <linux/unaligned.h>\n"
+    if t.count(inc) != 1:
+        raise SystemExit("lz4_decompress.c: unaligned.h anchor count != 1")
+    decl = ("#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON) && !defined(STATIC)\n"
+            "#include <asm/simd.h>\n"
+            "asmlinkage int _lz4_decompress_asm(u8 **dst_ptr, u8 *dst_begin,\n"
+            "\t\t\t\t   u8 *dst_end, const u8 **src_ptr,\n"
+            "\t\t\t\t   const u8 *src_end, bool dip);\n"
+            "#endif\n")
+    t = t.replace(inc, inc + decl, 1)
+    anchor = ("\tif ((endOnInput) && unlikely(srcSize == 0))\n"
+              "\t\treturn -1;\n")
+    if t.count(anchor) != 1:
+        raise SystemExit("lz4_decompress.c: srcSize==0 anchor count != 1")
+    call = ("\n#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON) && !defined(STATIC)\n"
+            "\tif (endOnInput == endOnInputSize && dict == noDict &&\n"
+            "\t    outputSize > 128 && srcSize > 128 &&\n"
+            "\t    lowPrefix == (const BYTE *)dst && may_use_simd()) {\n"
+            "\t\tu8 *dst_ptr = op;\n"
+            "\t\tconst u8 *src_ptr = ip;\n"
+            "\t\tint asm_ret;\n"
+            "\n"
+            "\t\tscoped_ksimd()\n"
+            "\t\t\tasm_ret = _lz4_decompress_asm(&dst_ptr, op,\n"
+            "\t\t\t\t\t\t      oend - 128, &src_ptr,\n"
+            "\t\t\t\t\t\t      iend - 128, false);\n"
+            "\t\tif (unlikely(asm_ret))\n"
+            "\t\t\treturn -1;\n"
+            "\t\tip = src_ptr;\n"
+            "\t\top = dst_ptr;\n"
+            "\t\tif (unlikely(ip == iend))\n"
+            "\t\t\treturn (int)(((char *)op) - dst);\n"
+            "\t\tif (unlikely(ip > iend || op > oend))\n"
+            "\t\t\treturn -1;\n"
+            "\t}\n"
+            "#endif\n")
+    t = t.replace(anchor, anchor + call, 1)
+    write(dc, t)
+    print("phase2.6: lz4_decompress.c NEON fast path")
+
+# 2) F2FS DEF_MIN_FSYNC_BLOCKS 8 -> 20
+pth = need(os.path.join(C, "fs", "f2fs", "segment.h"))
+t = read(pth)
+if "DEF_MIN_FSYNC_BLOCKS\t20" not in t:
+    old2 = "#define DEF_MIN_FSYNC_BLOCKS\t8"
+    if t.count(old2) != 1:
+        raise SystemExit("f2fs segment.h anchor count != 1")
+    write(pth, t.replace(old2, "#define DEF_MIN_FSYNC_BLOCKS\t20", 1))
+    print("phase2.6: f2fs DEF_MIN_FSYNC_BLOCKS 8 -> 20")
+
+# 3) DAMON min_age 120s -> 30s
+pth = need(os.path.join(C, "mm", "damon", "reclaim.c"))
+t = read(pth)
+if "min_age __read_mostly = 30000000;" not in t:
+    old3 = "static unsigned long min_age __read_mostly = 120000000;"
+    if t.count(old3) != 1:
+        raise SystemExit("damon reclaim min_age anchor count != 1")
+    write(pth, t.replace(old3, "static unsigned long min_age __read_mostly = 30000000;", 1))
+    print("phase2.6: damon reclaim min_age 120s -> 30s")
+
+# 4) 调度器微调 NEXT_BUDDY / HRTICK / LB_MIN
+pth = need(os.path.join(C, "kernel", "sched", "features.h"))
+t = read(pth)
+orig = t
+for feat in ("NEXT_BUDDY", "HRTICK", "LB_MIN"):
+    if "SCHED_FEAT(%s, true)" % feat in t:
+        continue
+    old4 = "SCHED_FEAT(%s, false)" % feat
+    if t.count(old4) != 1:
+        raise SystemExit("sched features.h %s anchor count != 1" % feat)
+    t = t.replace(old4, "SCHED_FEAT(%s, true)" % feat, 1)
+    print("phase2.6: SCHED_FEAT(%s) false -> true" % feat)
+if t != orig:
+    write(pth, t)
+
+print("phase2.6: %d files changed" % len(changed))
+PY8
+
+'''
 VENDOR_BLOCK = r'''# ---- Phase 0.5: 提前标记 opt/mods-drop.txt 死模块为已存在，避免白编（opt/apply.sh 注入）----
 for d in __DROP__; do
     : > "$HAVE/$d.ko"
@@ -311,6 +507,13 @@ def patch_config_gki():
         if " MODULE_ALLOW_BTF_MISMATCH" in s:
             s = s.replace(" MODULE_ALLOW_BTF_MISMATCH", "")
             print("[opt] config_gki.sh: 已关模块 BTF，移除 MODULE_ALLOW_BTF_MISMATCH 断言")
+    if any(ln == "-d MODVERSIONS" for ln in gki_lines):
+        if " -e GENDWARFKSYMS" in s:
+            s = s.replace(" -e GENDWARFKSYMS", "")
+            print("[opt] config_gki.sh: 已关 MODVERSIONS，移除 -e GENDWARFKSYMS")
+        if " GENDWARFKSYMS" in s:
+            s = s.replace(" GENDWARFKSYMS", "")
+            print("[opt] config_gki.sh: 已关 MODVERSIONS，移除 GENDWARFKSYMS 断言")
     if "OP13_BUILTIN_CMDLINE" not in s:
         anchor = '$C/scripts/config --file "$O/.config" $args'
         if anchor not in s:
@@ -386,6 +589,32 @@ def patch_phase25_tweaks():
     print("[opt] prep_common.sh: 注入 Phase 2.5 局部 -O3 与源码微调")
     write(rel, s)
 
+def patch_phase26_thinlto():
+    rel = "tools/prep_common.sh"
+    s = read(rel)
+    if "# ---- Phase 2.6: C-ThinLTO" in s:
+        print("[opt] prep_common.sh: Phase 2.6 ThinLTO 块已存在，跳过")
+        return
+    anchor = "# built-in initramfs (our module layer) unpacked after the bootloader's ramdisks, so it wins"
+    if anchor not in s:
+        raise SystemExit("[opt] prep_common.sh: 未找到 built-in initramfs 锚点")
+    s = s.replace(anchor, THINLTO_BLOCK + anchor, 1)
+    print("[opt] prep_common.sh: 注入 Phase 2.6 C-ThinLTO")
+    write(rel, s)
+
+def patch_phase26_tweaks():
+    rel = "tools/prep_common.sh"
+    s = read(rel)
+    if "# ---- Phase 2.6: LZ4 NEON 与 3 项小甜点" in s:
+        print("[opt] prep_common.sh: Phase 2.6 tweaks 块已存在，跳过")
+        return
+    anchor = "# built-in initramfs (our module layer) unpacked after the bootloader's ramdisks, so it wins"
+    if anchor not in s:
+        raise SystemExit("[opt] prep_common.sh: 未找到 built-in initramfs 锚点")
+    s = s.replace(anchor, PHASE26_BLOCK + anchor, 1)
+    print("[opt] prep_common.sh: 注入 Phase 2.6 LZ4 NEON 与 3 项小甜点")
+    write(rel, s)
+
 def patch_build_vendor():
     rel = "scripts/build_vendor.sh"
     s = read(rel)
@@ -457,6 +686,8 @@ if __name__ == "__main__":
     patch_phase2_mtune()
     patch_common_patches()
     patch_phase25_tweaks()
+    patch_phase26_thinlto()
+    patch_phase26_tweaks()
     patch_build_vendor()
     patch_build_bootimg()
     print("[opt] apply_inject 完成")

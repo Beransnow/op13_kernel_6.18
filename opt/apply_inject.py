@@ -142,6 +142,7 @@ def need(p):
 
 
 O3 = [
+    ("block/Makefile", ["CFLAGS_adios.o += -O3"], ["block/adios.c"]),
     ("drivers/android/Makefile", ["CFLAGS_binder.o += -O3", "CFLAGS_binder_alloc.o += -O3"],
      ["drivers/android/binder.c", "drivers/android/binder_alloc.c"]),
     ("kernel/sched/Makefile", ["CFLAGS_fair.o += -O3", "CFLAGS_core.o += -O3"],
@@ -154,8 +155,8 @@ O3 = [
      ["fs/dcache.c", "fs/namei.c"]),
     ("net/core/Makefile", ["CFLAGS_dev.o += -O3", "CFLAGS_skbuff.o += -O3"],
      ["net/core/dev.c", "net/core/skbuff.c"]),
-    ("net/ipv4/Makefile", ["CFLAGS_tcp.o += -O3", "CFLAGS_tcp_input.o += -O3", "CFLAGS_tcp_output.o += -O3", "CFLAGS_tcp_bbr.o += -O3"],
-     ["net/ipv4/tcp.c", "net/ipv4/tcp_input.c", "net/ipv4/tcp_output.c", "net/ipv4/tcp_bbr.c"]),
+    ("net/ipv4/Makefile", ["CFLAGS_tcp.o += -O3", "CFLAGS_tcp_input.o += -O3", "CFLAGS_tcp_output.o += -O3", "CFLAGS_tcp_bbr.o += -O3", "CFLAGS_tcp_rate.o += -O3"],
+     ["net/ipv4/tcp.c", "net/ipv4/tcp_input.c", "net/ipv4/tcp_output.c", "net/ipv4/tcp_bbr.c", "net/ipv4/tcp_rate.c"]),
     ("security/selinux/Makefile", ["CFLAGS_avc.o += -O3"],
      ["security/selinux/avc.c"]),
     ("lib/zstd/Makefile", ["ccflags-y += -O3"], []),
@@ -227,6 +228,24 @@ if 'pr_debug_ratelimited("IRQ%u: set affinity failed' not in t:
 
 print("phase2.5: %d files changed" % len(changed))
 PY6
+
+'''
+
+COMMON_PATCHES_BLOCK = r'''# ---- Phase 2.5: opt/common-patches 离线补丁注入（ADIOS / BBRv3；opt/apply.sh 注入）----
+shopt -s nullglob
+for _cp in "$ROOT/opt/common-patches"/*.patch; do
+    if git -C "$C" apply --reverse --check "$_cp" >/dev/null 2>&1; then
+        echo "common-patch: 已在源码树中，跳过 $(basename "$_cp")"
+    elif git -C "$C" apply --check "$_cp" >/dev/null 2>&1; then
+        git -C "$C" apply "$_cp"
+        echo "common-patch: 已应用 $(basename "$_cp")"
+    else
+        echo "::error::common-patch 冲突: $(basename "$_cp")"
+        git -C "$C" apply --check -v "$_cp" 2>&1 | tail -n 10
+        exit 1
+    fi
+done
+shopt -u nullglob
 
 '''
 VENDOR_BLOCK = r'''# ---- Phase 0.5: 提前标记 opt/mods-drop.txt 死模块为已存在，避免白编（opt/apply.sh 注入）----
@@ -340,6 +359,19 @@ def patch_phase2_mtune():
     print("[opt] prep_common.sh: 注入 Phase 2 -mtune=oryon-1 + ext-TSP")
     write(rel, s)
 
+def patch_common_patches():
+    rel = "tools/prep_common.sh"
+    s = read(rel)
+    if "# ---- Phase 2.5: opt/common-patches" in s:
+        print("[opt] prep_common.sh: common-patches 块已存在，跳过")
+        return
+    anchor = "# built-in initramfs (our module layer) unpacked after the bootloader's ramdisks, so it wins"
+    if anchor not in s:
+        raise SystemExit("[opt] prep_common.sh: 未找到 built-in initramfs 锚点")
+    s = s.replace(anchor, COMMON_PATCHES_BLOCK + anchor, 1)
+    print("[opt] prep_common.sh: 注入 opt/common-patches 离线补丁")
+    write(rel, s)
+
 def patch_phase25_tweaks():
     rel = "tools/prep_common.sh"
     s = read(rel)
@@ -422,6 +454,7 @@ if __name__ == "__main__":
     patch_prep_common()
     patch_prep_common_avc()
     patch_phase2_mtune()
+    patch_common_patches()
     patch_phase25_tweaks()
     patch_build_vendor()
     patch_build_bootimg()

@@ -239,6 +239,24 @@ if "op13: default gc_merge" not in t:
     t = t.replace(a, "\tset_opt(sbi, GC_MERGE);\t/* op13: default gc_merge */\n" + a, 1)
     write(p, t)
     print("phase2.5: f2fs default gc_merge")
+if "op13: default atgc" not in t:
+    a_atgc = ("\tif (f2fs_sb_has_blkzoned(sbi))\n"
+              "\t\tF2FS_OPTION(sbi).fs_mode = FS_MODE_LFS;\n"
+              "\telse\n"
+              "\t\tF2FS_OPTION(sbi).fs_mode = FS_MODE_ADAPTIVE;\n")
+    if t.count(a_atgc) != 1:
+        raise SystemExit("phase2.5: f2fs super.c atgc anchor count != 1")
+    r_atgc = ("\tif (f2fs_sb_has_blkzoned(sbi)) {\n"
+              "\t\tF2FS_OPTION(sbi).fs_mode = FS_MODE_LFS;\n"
+              "\t} else {\n"
+              "\t\tF2FS_OPTION(sbi).fs_mode = FS_MODE_ADAPTIVE;\n"
+              "\t\tif (!remount && !f2fs_sb_has_readonly(sbi) && !f2fs_is_readonly(sbi))\n"
+              "\t\t\tset_opt(sbi, ATGC);\t/* op13: default atgc */\n"
+              "\t}\n")
+    t = t.replace(a_atgc, r_atgc, 1)
+    write(p, t)
+    print("phase2.5: f2fs default atgc")
+
 
 p = need("kernel/irq/cpuhotplug.c")
 t = read(p)

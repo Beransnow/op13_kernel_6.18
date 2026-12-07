@@ -107,7 +107,7 @@ fi
 
 MTUNE_BLOCK = r'''# ---- Phase 2: 统一注入 arm64 KBUILD_CFLAGS（build_gki 与 relink 使用同一套编译标志）----
 MK=$C/arch/arm64/Makefile
-WANT_CFLAGS='KBUILD_CFLAGS += -mtune=oryon-1 -march=armv8.6-a+crc+lse+rcpc+rng+ssbs -fno-semantic-interposition -fno-math-errno -falign-functions=16 -falign-loops=32 -mllvm -enable-ext-tsp-block-placement=1 -mllvm -inline-threshold=300 -mllvm -inlinehint-threshold=500 -mllvm -unroll-threshold=300 -mllvm -partial-unrolling-threshold=16 -mllvm -enable-load-pre -mllvm -enable-constraint-elimination -mllvm -align-all-nofallthru-blocks=5 -mllvm -enable-misched=true -mllvm -misched-postra=true -mllvm -enable-aarch64-lsr-cost-opt -mllvm -enable-aarch64-or-like-select -mllvm -enable-loop-distribute -mllvm -vectorizer-min-trip-count=2'
+WANT_CFLAGS='KBUILD_CFLAGS += -mtune=oryon-1 -march=armv8.6-a+crc+lse+rcpc+rng+ssbs -fno-semantic-interposition -fno-math-errno -falign-loops=32 -mllvm -enable-ext-tsp-block-placement=1 -mllvm -inline-threshold=300 -mllvm -inlinehint-threshold=500 -mllvm -unroll-threshold=300 -mllvm -partial-unrolling-threshold=16 -mllvm -enable-load-pre -mllvm -enable-constraint-elimination -mllvm -align-all-nofallthru-blocks=5 -mllvm -enable-misched=true -mllvm -misched-postra=true -mllvm -enable-aarch64-lsr-cost-opt -mllvm -enable-aarch64-or-like-select -mllvm -enable-loop-distribute -mllvm -vectorizer-min-trip-count=2'
 if ! grep -qxF "$WANT_CFLAGS" "$MK"; then
 	python3 -I - "$MK" "$WANT_CFLAGS" <<'PY5'
 import sys
@@ -313,6 +313,35 @@ if "op13: parallel zstd -T0 -16" not in t:
     t = t.replace(a_zstd, ins_zstd, 1)
     write(p, t)
     print("phase2.5: Makefile.lib zstd -T0 -16")
+# 8) arm64 Kconfig：原生 16B 函数对齐（覆盖汇编 SYM_FUNC_START 与全部 .ko）
+p = need("arch/arm64/Kconfig")
+t = read(p)
+if "op13: function alignment 16B" not in t:
+    a_fa = "\tselect FUNCTION_ALIGNMENT_4B\n"
+    if t.count(a_fa) != 1:
+        raise SystemExit("phase2.5: arm64 Kconfig FUNCTION_ALIGNMENT_4B anchor count != 1")
+    t = t.replace(a_fa, a_fa + "\tselect FUNCTION_ALIGNMENT_16B\t# op13: function alignment 16B\n", 1)
+    write(p, t)
+    print("phase2.5: arm64 Kconfig select FUNCTION_ALIGNMENT_16B")
+
+# 9) f2fs fill_super：显式 mode=lfs 时清除默认 ATGC（防 ATGC+LFS 共存）
+p = need("fs/f2fs/super.c")
+t = read(p)
+if "op13: clear atgc on explicit lfs" not in t:
+    a_atgc2 = ("\tf2fs_apply_options(fc, sb);\n"
+               "\n"
+               "\terr = f2fs_sanity_check_options(sbi, false);\n")
+    if t.count(a_atgc2) != 1:
+        raise SystemExit("phase2.5: f2fs fill_super apply_options anchor count != 1")
+    r_atgc2 = ("\tf2fs_apply_options(fc, sb);\n"
+               "\n"
+               "\tif (F2FS_OPTION(sbi).fs_mode == FS_MODE_LFS)\n"
+               "\t\tclear_opt(sbi, ATGC);\t/* op13: clear atgc on explicit lfs */\n"
+               "\n"
+               "\terr = f2fs_sanity_check_options(sbi, false);\n")
+    t = t.replace(a_atgc2, r_atgc2, 1)
+    write(p, t)
+    print("phase2.5: f2fs fill_super clear atgc on explicit lfs")
 p = need("kernel/Makefile")
 t = read(p)
 if "op13: .incbin config_data.gz bypasses ThinLTO cache" not in t:
@@ -689,6 +718,13 @@ def patch_config_gki():
         s = s.replace("-e KSU -e KSU_TRACEPOINT_HOOK", "-e KSU")
         s = s.replace(" KSU KSU_TRACEPOINT_HOOK; do", " KSU; do")
         print("[opt] config_gki.sh: 移除 KSU_TRACEPOINT_HOOK")
+    old_kn = "KNAME=-palaziks.ShiftPorts"
+    new_kn = 'KNAME="-${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"'
+    if old_kn in s:
+        s = s.replace(old_kn, new_kn, 1)
+        print("[opt] config_gki.sh: KNAME 动态化")
+    elif new_kn not in s:
+        raise SystemExit("[opt] config_gki.sh: 未找到 KNAME 行")
     gki_lines = [ln.strip() for ln in (root / "opt" / "gki.conf").read_text(encoding="utf-8").split("\n")]
     gki_lines = [ln for ln in gki_lines if ln and not ln.startswith("#")]
     if any(ln == "-d DEBUG_INFO_BTF_MODULES" for ln in gki_lines):
@@ -841,6 +877,35 @@ def patch_build_vendor():
         print("[opt] build_vendor.sh: 注入 vendor-prep-cache（op13/op15 预处理缓存 + pass1 peach 跳过）")
     write(rel, s)
 
+def patch_build_gki():
+    rel = "scripts/build_gki.sh"
+    s = read(rel)
+    if "_OP13_WANT_SFX" in s:
+        print("[opt] build_gki.sh: kernel release 校验已动态化，跳过")
+        return
+    lines = s.split("\n")
+    i = None
+    for k, ln in enumerate(lines):
+        if "ShiftPorts$" in ln and "grep -qE" in ln:
+            i = k
+            break
+    if i is None:
+        raise SystemExit("[opt] build_gki.sh: 未找到 kernel release 断言")
+    if "build_gki: kernel release is" not in lines[i + 1]:
+        raise SystemExit("[opt] build_gki.sh: 未找到 kernel release 断言续行")
+    new = [
+        '_OP13_KREL=$(cat "$O/include/config/kernel.release")',
+        '_OP13_WANT_SFX="${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"',
+        'case "$_OP13_KREL" in',
+        '\t6.18.*-"$_OP13_WANT_SFX") ;;',
+        '\t*) echo "build_gki: kernel release is $_OP13_KREL (want 6.18.*-$_OP13_WANT_SFX)"; exit 1 ;;',
+        "esac",
+    ]
+    lines[i:i + 2] = new
+    write(rel, "\n".join(lines))
+    print("[opt] build_gki.sh: kernel release 校验改为 kernel_suffix 动态匹配")
+
+
 def patch_build_bootimg():
     rel = "scripts/build_bootimg.sh"
     s = read(rel)
@@ -894,6 +959,7 @@ def patch_build_bootimg():
 if __name__ == "__main__":
     patch_env_sh()
     patch_config_gki()
+    patch_build_gki()
     patch_prep_common()
     patch_prep_common_avc()
     patch_phase2_mtune()

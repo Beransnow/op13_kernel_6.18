@@ -47,6 +47,7 @@ jobs:
       JOBS: ${{ inputs.jobs }}
       LC_ALL: C.UTF-8
       DAILY_MODE: ${{ inputs.daily_mode }}
+      KERNEL_SUFFIX: ${{ inputs.kernel_suffix || 'oneplus13-4k-aosp17' }}
     steps:
       # clean: false —— 保留热工作区里的 src/、ref_8550/ 与 out/
       - uses: actions/checkout@v4
@@ -55,11 +56,11 @@ jobs:
 
       - name: 热源码种子复用与环境预检
         env:
-          KERNEL_SUFFIX: ${{ inputs.kernel_suffix }}
+          RAW_KERNEL_SUFFIX: ${{ inputs.kernel_suffix }}
         run: |
           set -euo pipefail
-          if [ -n "${KERNEL_SUFFIX:-}" ] && ! printf '%s' "$KERNEL_SUFFIX" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'; then
-            echo "::error::非法 kernel_suffix: $KERNEL_SUFFIX（需匹配 ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$）"
+          if [ -n "${RAW_KERNEL_SUFFIX:-}" ] && ! printf '%s' "$RAW_KERNEL_SUFFIX" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'; then
+            echo "::error::非法 kernel_suffix: $RAW_KERNEL_SUFFIX（需匹配 ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$）"
             exit 1
           fi
           echo "kernel_suffix=${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
@@ -221,7 +222,7 @@ jobs:
           set -euo pipefail
           COMMON_HEAD=$(git -C src/common rev-parse HEAD)
           HDR_HASH=$(git -C src/common diff -- include/ arch/arm64/include/ | sha256sum | awk '{print $1}')
-          grep -vE '^#define CONFIG_(INITRAMFS_|RD_ZSTD|CMDLINE|CLANG_AUTOFDO|PROPELLER|LOCALVERSION|BUILD_SALT)' \
+          grep -vE '^#define CONFIG_(INITRAMFS_|RD_ZSTD|RD_LZ4|CMDLINE|AUTOFDO_CLANG|CLANG_AUTOFDO|PROPELLER|BUILD_SALT)' \
             out/gki/include/generated/autoconf.h | sort > out/cur-abi.autoconf
           CFG_HASH=$(sha256sum out/cur-abi.autoconf | awk '{print $1}')
           printf 'COMMON_HEAD=%s\nHDR_HASH=%s\nCFG_HASH=%s\n' "$COMMON_HEAD" "$HDR_HASH" "$CFG_HASH" > out/full-abi.stamp.pending
@@ -359,9 +360,6 @@ jobs:
           git diff --stat -- scripts/ tools/
 
       - name: Collect
-        env:
-          KERNEL_SUFFIX: ${{ inputs.kernel_suffix }}
-        if: always()
         run: |
           ccache -s || true
           mkdir -p dist/gki dist/logs

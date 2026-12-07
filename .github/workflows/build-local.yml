@@ -26,6 +26,10 @@ on:
         description: '并发线程数'
         type: string
         default: '20'
+      kernel_suffix:
+        description: '内核产物后缀（默认 oneplus13-4k-aosp17；当前仅用于产物命名，LOCALVERSION 留待 Batch 3 full 切换）'
+        type: string
+        default: 'oneplus13-4k-aosp17'
 
 concurrency:
   group: kbuild-618
@@ -50,8 +54,15 @@ jobs:
           clean: false
 
       - name: 热源码种子复用与环境预检
+        env:
+          KERNEL_SUFFIX: ${{ inputs.kernel_suffix }}
         run: |
           set -euo pipefail
+          if [ -n "${KERNEL_SUFFIX:-}" ] && ! printf '%s' "$KERNEL_SUFFIX" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'; then
+            echo "::error::非法 kernel_suffix: $KERNEL_SUFFIX（需匹配 ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$）"
+            exit 1
+          fi
+          echo "kernel_suffix=${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
           # 上游 scripts/ tools/ 一律先还原（上一次 opt/apply.sh 的注入不得残留）
           git checkout -- scripts/ tools/ 2>/dev/null || true
 
@@ -348,6 +359,8 @@ jobs:
           git diff --stat -- scripts/ tools/
 
       - name: Collect
+        env:
+          KERNEL_SUFFIX: ${{ inputs.kernel_suffix }}
         if: always()
         run: |
           ccache -s || true
@@ -398,6 +411,7 @@ jobs:
             cat out/gki/include/config/kernel.release 2>/dev/null || true
             echo "src/common HEAD: $(git -C src/common rev-parse --short HEAD 2>/dev/null || echo unknown)"
             echo "mode: ${{ inputs.mode }}  daily_mode: ${{ inputs.daily_mode }}"
+            echo "kernel_suffix: ${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
             echo '### 体积与 SHA256'
             for f in out/boot/boot-full.img out/boot/boot-full-flash.img out/boot/boot-full-flash-avb.img; do
               [ -f "$f" ] && awk -v f="$f" -v s="$(stat -c %s "$f")" 'BEGIN{printf "%s: %d B (%.2f MiB)\n", f, s, s/1048576}'
@@ -408,7 +422,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: op13-618-local-${{ github.run_number }}
+          name: android17-6.18.32-${{ inputs.kernel_suffix || 'oneplus13-4k-aosp17' }}
           path: |
             dist/boot-full-flash-avb.img
             dist/logs/

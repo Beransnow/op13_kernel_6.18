@@ -107,7 +107,7 @@ fi
 
 MTUNE_BLOCK = r'''# ---- Phase 2: 统一注入 arm64 KBUILD_CFLAGS（build_gki 与 relink 使用同一套编译标志）----
 MK=$C/arch/arm64/Makefile
-WANT_CFLAGS='KBUILD_CFLAGS += -mtune=oryon-1 -fno-semantic-interposition -mllvm -enable-ext-tsp-block-placement=1 -mllvm -inline-threshold=300 -mllvm -inlinehint-threshold=500 -mllvm -unroll-threshold=300 -mllvm -enable-load-pre -mllvm -enable-constraint-elimination -mllvm -align-all-nofallthru-blocks=5'
+WANT_CFLAGS='KBUILD_CFLAGS += -mtune=oryon-1 -fno-semantic-interposition -fno-math-errno -falign-functions=16 -falign-loops=32 -mllvm -enable-ext-tsp-block-placement=1 -mllvm -inline-threshold=300 -mllvm -inlinehint-threshold=500 -mllvm -unroll-threshold=300 -mllvm -partial-unrolling-threshold=16 -mllvm -enable-load-pre -mllvm -enable-constraint-elimination -mllvm -align-all-nofallthru-blocks=5 -mllvm -enable-misched=true -mllvm -misched-postra=true -mllvm -enable-aarch64-lsr-cost-opt -mllvm -enable-aarch64-or-like-select -mllvm -enable-loop-distribute -mllvm -vectorizer-min-trip-count=2'
 if ! grep -qxF "$WANT_CFLAGS" "$MK"; then
 	python3 -I - "$MK" "$WANT_CFLAGS" <<'PY5'
 import sys
@@ -179,10 +179,10 @@ O3 = [
      ["net/ipv4/tcp.c", "net/ipv4/tcp_input.c", "net/ipv4/tcp_output.c", "net/ipv4/tcp_bbr.c", "net/ipv4/tcp_rate.c"]),
     ("security/selinux/Makefile", ["CFLAGS_avc.o += -O3 -mno-global-merge"],
      ["security/selinux/avc.c"]),
-    ("lib/zstd/Makefile", ["ccflags-y += -O3 -mno-global-merge"], []),
+    ("lib/zstd/Makefile", ["ccflags-y += -O3 -mno-global-merge -mllvm -polly -mllvm -polly-vectorizer=stripmine"], []),
     ("lib/Makefile", ["ccflags-y += -O3 -mno-global-merge"], []),
-    ("lib/crc/Makefile", ["ccflags-y += -O3 -mno-global-merge"], []),
-    ("lib/crypto/Makefile", ["ccflags-y += -O3 -mno-global-merge"], []),
+    ("lib/crc/Makefile", ["ccflags-y += -O3 -mno-global-merge -mllvm -polly -mllvm -polly-vectorizer=stripmine"], []),
+    ("lib/crypto/Makefile", ["ccflags-y += -O3 -mno-global-merge -mllvm -polly -mllvm -polly-vectorizer=stripmine"], []),
     ("crypto/Makefile", ["ccflags-y += -O3 -mno-global-merge"], []),
 ]
 
@@ -360,21 +360,28 @@ if NEW not in t:
     write(p, t.replace(OLD, NEW, 1))
     print("thinlto: init/Kconfig guard relaxed")
 
-# 2) Makefile：ThinLTO KBUILD_LDFLAGS 升级（缓存目录 + 4g 策略 + 8 jobs + 优化参数）
+# 2) Makefile：ThinLTO KBUILD_LDFLAGS 升级（缓存目录 + 16g 策略 + 12 jobs + Oryon 后端参数）
 p = C + "/Makefile"
 t = read(p)
 OLD2 = "KBUILD_LDFLAGS += -mllvm -import-instr-limit=5"
 NEW2 = ("KBUILD_LDFLAGS += --thinlto-cache-dir=/home/dev/k618/thinlto-cache "
         "--thinlto-cache-policy=cache_size_bytes=16g --thinlto-jobs=12 "
-        "-mllvm -import-instr-limit=100 -mllvm -inline-threshold=300 "
+        "-mllvm -import-instr-limit=300 -mllvm -inline-threshold=300 "
         "-mllvm -inlinehint-threshold=500 -mllvm -unroll-threshold=300 "
+        "-mllvm -partial-unrolling-threshold=16 "
         "-mllvm -enable-ext-tsp-block-placement=1 -mllvm -align-all-nofallthru-blocks=5 "
+        "-mllvm -enable-misched=true -mllvm -misched-postra=true "
+        "-mllvm -enable-aarch64-lsr-cost-opt -mllvm -enable-aarch64-or-like-select "
+        "-mllvm -enable-loop-distribute -mllvm -vectorizer-min-trip-count=2 "
         "-mllvm -enable-global-merge=false -mllvm -aarch64-enable-global-merge=false")
 if NEW2 not in t:
-    n = t.count(OLD2)
-    if n != 1:
-        raise SystemExit("Makefile thinlto anchor: expected exactly 1 hit, got %d" % n)
-    write(p, t.replace(OLD2, NEW2, 1))
+    import re as _re2
+    pat2 = r'^KBUILD_LDFLAGS \+= (?:-mllvm -import-instr-limit=5|--thinlto-cache-dir=.*)$'
+    hits2 = _re2.findall(pat2, t, _re2.M)
+    if len(hits2) != 1:
+        raise SystemExit("Makefile thinlto anchor: expected exactly 1 hit, got %d" % len(hits2))
+    t = _re2.sub(pat2, NEW2, t, count=1, flags=_re2.M)
+    write(p, t)
     print("thinlto: Makefile KBUILD_LDFLAGS upgraded")
 PY7
 	echo "Phase 2.6: C-ThinLTO 注入完成"
@@ -637,15 +644,25 @@ def write(rel, text):
 def patch_env_sh():
     rel = "scripts/env.sh"
     s = read(rel)
+    changed = False
     old = 'export KBUILD_BUILD_TIMESTAMP="Sat Nov 21 00:00:00 UTC 2026"'
     new = 'export KBUILD_BUILD_TIMESTAMP="$(LC_ALL=C date -u)"'
     if old in s:
-        write(rel, s.replace(old, new))
+        s = s.replace(old, new, 1)
+        changed = True
         print("[opt] env.sh: KBUILD_BUILD_TIMESTAMP -> 真实时间")
-    elif new in s:
-        print("[opt] env.sh: 已是真实时间，跳过")
-    else:
+    elif new not in s:
         raise SystemExit("[opt] env.sh: 未找到 KBUILD_BUILD_TIMESTAMP")
+    old_id = 'export KBUILD_BUILD_HOST=build-host KBUILD_BUILD_USER=build-user KBUILD_BUILD_VERSION=1'
+    new_id = 'export KBUILD_BUILD_HOST="ubuntu-build" KBUILD_BUILD_USER="OnePlus" KBUILD_BUILD_VERSION=1'
+    if old_id in s:
+        s = s.replace(old_id, new_id, 1)
+        changed = True
+        print("[opt] env.sh: KBUILD_BUILD_HOST/USER -> ubuntu-build/OnePlus")
+    elif new_id not in s:
+        raise SystemExit("[opt] env.sh: 未找到 KBUILD_BUILD_HOST/USER 行")
+    if changed:
+        write(rel, s)
 
 def patch_config_gki():
     rel = "tools/config_gki.sh"

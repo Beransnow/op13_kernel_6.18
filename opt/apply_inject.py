@@ -396,6 +396,23 @@ if "op13: hot vendor .ko -O3" not in t:
     t = t.replace(a_cf, a_cf + ins_cf, 1)
     write(p, t)
     print("phase2.5: Makefile.lib hot vendor .ko -O3 (17 modules)")
+# 12) AutoFDO: 禁用 split-machine-functions（LLVM 22 AArch64 冷段 br x0 在 ARM64_BTI_KERNEL 下缺 bti j）
+p = need("scripts/Makefile.autofdo")
+t = read(p)
+if "op13: disable split-machine-functions" not in t:
+    for old, new in (
+        ("  CFLAGS_AUTOFDO_CLANG += -fsplit-machine-functions\n",
+         "  # op13: disable split-machine-functions (LLVM 22 AArch64 br x0 from .cold lacks bti j under ARM64_BTI_KERNEL)\n"),
+        ("  RUSTFLAGS_AUTOFDO_CLANG += -Cllvm-args=-split-machine-functions\n",
+         "  # op13: disable rust split-machine-functions under ARM64_BTI_KERNEL\n"),
+        ("  KBUILD_LDFLAGS += -plugin-opt=-split-machine-functions\n",
+         "  # op13: disable lto split-machine-functions under ARM64_BTI_KERNEL\n"),
+    ):
+        if t.count(old) != 1:
+            raise SystemExit("phase2.5: Makefile.autofdo split anchor count != 1")
+        t = t.replace(old, new, 1)
+    write(p, t)
+    print("phase2.5: Makefile.autofdo split-machine-functions disabled (ARM64 BTI safe)")
 print("phase2.5: %d files changed" % len(changed))
 PY6
 

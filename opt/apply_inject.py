@@ -366,6 +366,19 @@ if "op13: camera_extension frame-larger-than" not in t:
     t = t.replace(a_fw, a_fw + ins_fw, 1)
     write(p, t)
     print("phase2.5: camera_extension frame-larger-than 3072")
+# 11) 6 个热点厂商 .ko 定向 -O3 -mno-global-merge（Batch 4A）
+p = need("scripts/Makefile.lib")
+t = read(p)
+if "op13: hot vendor .ko -O3" not in t:
+    a_cf = "\t\t $(basename_flags) $(modname_flags)\n"
+    if t.count(a_cf) != 1:
+        raise SystemExit("phase2.5: Makefile.lib basename_flags anchor count != 1")
+    ins_cf = ("# op13: hot vendor .ko -O3 -mno-global-merge (Batch 4A)\n"
+              "OP13_HOT_MODS := sched_walt msm_kgsl msm_drm ipam oplus_bsp_hybridswap_zram qca_cld3_peach_v2\n"
+              "c_flags += $(if $(and $(part-of-module),$(filter $(OP13_HOT_MODS),$(call name-fix-token,$(modname)))),-O3 -mno-global-merge)\n")
+    t = t.replace(a_cf, a_cf + ins_cf, 1)
+    write(p, t)
+    print("phase2.5: Makefile.lib hot vendor .ko -O3 (6 modules)")
 print("phase2.5: %d files changed" % len(changed))
 PY6
 
@@ -856,6 +869,40 @@ def patch_phase26_tweaks():
     print("[opt] prep_common.sh: 注入 Phase 2.6 LZ4 NEON 与 3 项小甜点")
     write(rel, s)
 
+def patch_oplus_fix():
+    rel = "scripts/oplus_fix.py"
+    s = read(rel)
+    if "msm/gsi/gsi.c" in s:
+        print("[opt] oplus_fix.py: GSI err_cb 空指针保护已存在，跳过")
+        return
+    anchor = (
+        '    ("nfc/i2c_drv.c",\n'
+        '     "#if 0\\nstatic int nxp_nfc_get_gpio_value(struct device_node *np, int *gpio_value)\\n",\n'
+        '     "#if 1\\t/* op13: OnePlus\' ID-GPIO readers, used again (scripts/oplus_fix.py) */\\n"\n'
+        '     "static int nxp_nfc_get_gpio_value(struct device_node *np, int *gpio_value)\\n"),\n'
+        ']\n'
+    )
+    if s.count(anchor) != 1:
+        raise SystemExit("[opt] oplus_fix.py: EDITS 末尾锚点 count != 1")
+    ins = (
+        '    # GSI err_cb 在未分配的 channel/event 上为 NULL；6.18 回移 9679077 后，\n'
+        '    # gsi_handle_irq() 对该类日志直接丢弃，不再空指针解引用\n'
+        '    ("msm/gsi/gsi.c",\n'
+        '     "\\t\\tch->props.err_cb(&chan_notify);\\n",\n'
+        '     "\\t\\tif (ch->props.err_cb)\\t/* op13: none on a channel not allocated (9679077) */\\n"\n'
+        '     "\\t\\t\\tch->props.err_cb(&chan_notify);\\n"\n'
+        '     "\\t\\telse\\n"\n'
+        '     "\\t\\t\\tGSIERR(\\"ch %u not allocated: error 0x%x ignored\\\\n\\", log->virt_idx, err);\\n"),\n'
+        '    ("msm/gsi/gsi.c",\n'
+        '     "\\t\\tev->props.err_cb(&evt_notify);\\n",\n'
+        '     "\\t\\tif (ev->props.err_cb)\\t/* op13: none on a ring not allocated (9679077) */\\n"\n'
+        '     "\\t\\t\\tev->props.err_cb(&evt_notify);\\n"\n'
+        '     "\\t\\telse\\n"\n'
+        '     "\\t\\t\\tGSIERR(\\"ev %u not allocated: error 0x%x ignored\\\\n\\", log->virt_idx, err);\\n"),\n'
+    )
+    s = s.replace(anchor, anchor[:-2] + ins + "]\n", 1)
+    write(rel, s)
+    print("[opt] oplus_fix.py: 注入上游 9679077 GSI err_cb 空指针保护 (2 edits)")
 def patch_build_vendor():
     rel = "scripts/build_vendor.sh"
     s = read(rel)
@@ -981,6 +1028,7 @@ if __name__ == "__main__":
     patch_phase25_tweaks()
     patch_phase26_thinlto()
     patch_phase26_tweaks()
+    patch_oplus_fix()
     patch_build_vendor()
     patch_build_bootimg()
     print("[opt] apply_inject 完成")

@@ -352,20 +352,20 @@ if "op13: .incbin config_data.gz bypasses ThinLTO cache" not in t:
     t = t.replace(a_cfg, a_cfg + ins_cfg, 1)
     write(p, t)
     print("phase2.5: kernel/Makefile configs.o LTO removed")
-# 10) camera_extension：仅该模块放宽 -Wframe-larger-than 到 3072（EEPROM_*Write 2080B > 2048）
+# 10) camera_extension & qca_cld3_peach_v2：仅这 2 个模块放宽 -Wframe-larger-than 到 3072（均 2080B > 2048 vs 16KiB stack）
 p = need("scripts/Makefile.extrawarn")
 t = read(p)
-if "op13: camera_extension frame-larger-than" not in t:
+if "op13: camera_extension/peach_v2 frame-larger-than" not in t:
     a_fw = "KBUILD_CFLAGS += -Wframe-larger-than=$(CONFIG_FRAME_WARN)\n"
     if t.count(a_fw) != 1:
         raise SystemExit("phase2.5: Makefile.extrawarn frame-larger-than anchor count != 1")
-    ins_fw = ("# op13: camera_extension frame-larger-than (ThinLTO import=300 EEPROM_*Write 2080B vs 16KiB stack)\n"
-              "ifneq ($(findstring camera_extension,$(OPMOD)$(KBUILD_MODNAME)),)\n"
+    ins_fw = ("# op13: camera_extension/peach_v2 frame-larger-than (ThinLTO/-O3 2080B vs 16KiB stack)\n"
+              "ifneq ($(filter camera_extension qca_cld3_peach_v2,$(OPMOD) $(KBUILD_MODNAME)),)\n"
               "KBUILD_CFLAGS += -Wframe-larger-than=3072\n"
               "endif\n")
     t = t.replace(a_fw, a_fw + ins_fw, 1)
     write(p, t)
-    print("phase2.5: camera_extension frame-larger-than 3072")
+    print("phase2.5: camera_extension/qca_cld3_peach_v2 frame-larger-than 3072")
 # 11) 6 个热点厂商 .ko 定向 -O3 -mno-global-merge（Batch 4A）
 p = need("scripts/Makefile.lib")
 t = read(p)

@@ -35,7 +35,6 @@ can
 can_raw
 can_bcm
 can_gw
-tipc
 6lowpan
 nhc_dest
 nhc_fragment

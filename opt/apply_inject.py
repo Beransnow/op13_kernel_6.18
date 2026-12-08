@@ -366,19 +366,19 @@ if "op13: camera_extension/peach_v2 frame-larger-than" not in t:
     t = t.replace(a_fw, a_fw + ins_fw, 1)
     write(p, t)
     print("phase2.5: camera_extension/qca_cld3_peach_v2 frame-larger-than 3072")
-# 11) 6 个热点厂商 .ko 定向 -O3 -mno-global-merge（Batch 4A）
+# 11) 17 个热点厂商 .ko 定向 -O3 -mno-global-merge（Batch 4A+5A）
 p = need("scripts/Makefile.lib")
 t = read(p)
 if "op13: hot vendor .ko -O3" not in t:
     a_cf = "\t\t $(basename_flags) $(modname_flags)\n"
     if t.count(a_cf) != 1:
         raise SystemExit("phase2.5: Makefile.lib basename_flags anchor count != 1")
-    ins_cf = ("# op13: hot vendor .ko -O3 -mno-global-merge (Batch 4A)\n"
-              "OP13_HOT_MODS := sched_walt msm_kgsl msm_drm ipam oplus_bsp_hybridswap_zram qca_cld3_peach_v2\n"
+    ins_cf = ("# op13: hot vendor .ko -O3 -mno-global-merge (Batch 4A+5A)\n"
+              "OP13_HOT_MODS := sched_walt msm_kgsl msm_drm ipam oplus_bsp_hybridswap_zram qca_cld3_peach_v2 rmnet_core rmnet_perf rmnet_shs rmnet_offload gsim ipanetm oplus_bsp_synaptics_tcm2 oplus_locking_strategy oplus_binder_strategy sched_penalty qrtr\n"
               "c_flags += $(if $(and $(part-of-module),$(filter $(OP13_HOT_MODS),$(call name-fix-token,$(modname)))),-O3 -mno-global-merge)\n")
     t = t.replace(a_cf, a_cf + ins_cf, 1)
     write(p, t)
-    print("phase2.5: Makefile.lib hot vendor .ko -O3 (6 modules)")
+    print("phase2.5: Makefile.lib hot vendor .ko -O3 (17 modules)")
 print("phase2.5: %d files changed" % len(changed))
 PY6
 

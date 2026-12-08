@@ -162,28 +162,45 @@ def need(p):
 
 # 注意：LLVM 22 AArch64 在 -O3 下会启用 GlobalMerge，导致 static DEFINE_PER_CPU 发出 DW_OP_plus_uconst，pahole v1.31 丢弃偏移造成 .BTF DATASEC 重叠（BPF: Invalid offset -> bpfloader-failed），必须配 -mno-global-merge
 O3 = [
-    ("block/Makefile", ["CFLAGS_adios.o += -O3 -mno-global-merge"], ["block/adios.c"]),
+    ("block/Makefile", ["CFLAGS_adios.o += -O3 -mno-global-merge", "CFLAGS_blk-cgroup.o += -O3 -mno-global-merge"],
+     ["block/adios.c", "block/blk-cgroup.c"]),
     ("drivers/android/Makefile", ["CFLAGS_binder.o += -O3 -mno-global-merge", "CFLAGS_binder_alloc.o += -O3 -mno-global-merge"],
      ["drivers/android/binder.c", "drivers/android/binder_alloc.c"]),
     ("kernel/sched/Makefile", ["CFLAGS_fair.o += -O3 -mno-global-merge", "CFLAGS_core.o += -O3 -mno-global-merge"],
      ["kernel/sched/fair.c", "kernel/sched/core.c"]),
-    ("mm/Makefile", ["CFLAGS_slub.o += -O3 -mno-global-merge", "CFLAGS_page_alloc.o += -O3 -mno-global-merge", "CFLAGS_memory.o += -O3 -mno-global-merge", "CFLAGS_filemap.o += -O3 -mno-global-merge"],
-     ["mm/slub.c", "mm/page_alloc.c", "mm/memory.c", "mm/filemap.c"]),
+    ("mm/Makefile", ["CFLAGS_slub.o += -O3 -mno-global-merge", "CFLAGS_page_alloc.o += -O3 -mno-global-merge", "CFLAGS_memory.o += -O3 -mno-global-merge", "CFLAGS_filemap.o += -O3 -mno-global-merge", "CFLAGS_memcontrol.o += -O3 -mno-global-merge", "CFLAGS_memcontrol-v1.o += -O3 -mno-global-merge", "CFLAGS_rmap.o += -O3 -mno-global-merge", "CFLAGS_pgtable-generic.o += -O3 -mno-global-merge", "CFLAGS_vmscan.o += -O3 -mno-global-merge", "CFLAGS_vmstat.o += -O3 -mno-global-merge", "CFLAGS_mmap_lock.o += -O3 -mno-global-merge", "CFLAGS_swap.o += -O3 -mno-global-merge", "CFLAGS_vmalloc.o += -O3 -mno-global-merge", "CFLAGS_mprotect.o += -O3 -mno-global-merge"],
+     ["mm/slub.c", "mm/page_alloc.c", "mm/memory.c", "mm/filemap.c", "mm/memcontrol.c", "mm/memcontrol-v1.c", "mm/rmap.c", "mm/pgtable-generic.c", "mm/vmscan.c", "mm/vmstat.c", "mm/mmap_lock.c", "mm/swap.c", "mm/vmalloc.c", "mm/mprotect.c"]),
     ("fs/f2fs/Makefile", ["CFLAGS_data.o += -O3 -mno-global-merge", "CFLAGS_node.o += -O3 -mno-global-merge", "CFLAGS_file.o += -O3 -mno-global-merge", "CFLAGS_compress.o += -O3 -mno-global-merge"],
      ["fs/f2fs/data.c", "fs/f2fs/node.c", "fs/f2fs/file.c", "fs/f2fs/compress.c"]),
-    ("fs/Makefile", ["CFLAGS_dcache.o += -O3 -mno-global-merge", "CFLAGS_namei.o += -O3 -mno-global-merge"],
-     ["fs/dcache.c", "fs/namei.c"]),
+    ("fs/Makefile", ["CFLAGS_dcache.o += -O3 -mno-global-merge", "CFLAGS_namei.o += -O3 -mno-global-merge", "CFLAGS_file.o += -O3 -mno-global-merge", "CFLAGS_seq_file.o += -O3 -mno-global-merge", "CFLAGS_file_table.o += -O3 -mno-global-merge", "CFLAGS_read_write.o += -O3 -mno-global-merge"],
+     ["fs/dcache.c", "fs/namei.c", "fs/file.c", "fs/seq_file.c", "fs/file_table.c", "fs/read_write.c"]),
     ("net/core/Makefile", ["CFLAGS_dev.o += -O3 -mno-global-merge", "CFLAGS_skbuff.o += -O3 -mno-global-merge"],
      ["net/core/dev.c", "net/core/skbuff.c"]),
     ("net/ipv4/Makefile", ["CFLAGS_tcp.o += -O3 -mno-global-merge", "CFLAGS_tcp_input.o += -O3 -mno-global-merge", "CFLAGS_tcp_output.o += -O3 -mno-global-merge", "CFLAGS_tcp_bbr.o += -O3 -mno-global-merge", "CFLAGS_tcp_rate.o += -O3 -mno-global-merge"],
      ["net/ipv4/tcp.c", "net/ipv4/tcp_input.c", "net/ipv4/tcp_output.c", "net/ipv4/tcp_bbr.c", "net/ipv4/tcp_rate.c"]),
-    ("security/selinux/Makefile", ["CFLAGS_avc.o += -O3 -mno-global-merge"],
-     ["security/selinux/avc.c"]),
+    ("security/selinux/Makefile", ["CFLAGS_avc.o += -O3 -mno-global-merge", "CFLAGS_hooks.o += -O3 -mno-global-merge"],
+     ["security/selinux/avc.c", "security/selinux/hooks.c"]),
     ("lib/zstd/Makefile", ["ccflags-y += -O3 -mno-global-merge -mllvm -polly -mllvm -polly-vectorizer=stripmine"], []),
     ("lib/Makefile", ["ccflags-y += -O3 -mno-global-merge"], []),
     ("lib/crc/Makefile", ["ccflags-y += -O3 -mno-global-merge -mllvm -polly -mllvm -polly-vectorizer=stripmine"], []),
     ("lib/crypto/Makefile", ["ccflags-y += -O3 -mno-global-merge -mllvm -polly -mllvm -polly-vectorizer=stripmine"], []),
     ("crypto/Makefile", ["ccflags-y += -O3 -mno-global-merge"], []),
+    ("kernel/locking/Makefile", ["CFLAGS_spinlock.o += -O3 -mno-global-merge", "CFLAGS_qspinlock.o += -O3 -mno-global-merge", "CFLAGS_rwsem.o += -O3 -mno-global-merge", "CFLAGS_mutex.o += -O3 -mno-global-merge"],
+     ["kernel/locking/spinlock.c", "kernel/locking/qspinlock.c", "kernel/locking/rwsem.c", "kernel/locking/mutex.c"]),
+    ("kernel/time/Makefile", ["CFLAGS_sched_clock.o += -O3 -mno-global-merge", "CFLAGS_tick-sched.o += -O3 -mno-global-merge"],
+     ["kernel/time/sched_clock.c", "kernel/time/tick-sched.c"]),
+    ("fs/proc/Makefile", ["CFLAGS_task_mmu.o += -O3 -mno-global-merge"],
+     ["fs/proc/task_mmu.c"]),
+    ("kernel/Makefile", ["CFLAGS_softirq.o += -O3 -mno-global-merge", "CFLAGS_workqueue.o += -O3 -mno-global-merge", "CFLAGS_seccomp.o += -O3 -mno-global-merge"],
+     ["kernel/softirq.c", "kernel/workqueue.c", "kernel/seccomp.c"]),
+    ("kernel/futex/Makefile", ["CFLAGS_core.o += -O3 -mno-global-merge", "CFLAGS_waitwake.o += -O3 -mno-global-merge"],
+     ["kernel/futex/core.c", "kernel/futex/waitwake.c"]),
+    ("arch/arm64/kernel/Makefile", ["CFLAGS_syscall.o += -O3 -mno-global-merge", "CFLAGS_ptrace.o += -O3 -mno-global-merge"],
+     ["arch/arm64/kernel/syscall.c", "arch/arm64/kernel/ptrace.c"]),
+    ("arch/arm64/mm/Makefile", ["CFLAGS_fault.o += -O3 -mno-global-merge"],
+     ["arch/arm64/mm/fault.c"]),
+    ("net/ipv4/netfilter/Makefile", ["CFLAGS_ip_tables.o += -O3 -mno-global-merge"],
+     ["net/ipv4/netfilter/ip_tables.c"]),
 ]
 
 for mk, flags, srcs in O3:
@@ -942,30 +959,47 @@ def patch_build_vendor():
 def patch_build_gki():
     rel = "scripts/build_gki.sh"
     s = read(rel)
-    if "_OP13_WANT_SFX" in s:
-        print("[opt] build_gki.sh: kernel release 校验已动态化，跳过")
-        return
-    lines = s.split("\n")
-    i = None
-    for k, ln in enumerate(lines):
-        if "ShiftPorts$" in ln and "grep -qE" in ln:
-            i = k
-            break
-    if i is None:
-        raise SystemExit("[opt] build_gki.sh: 未找到 kernel release 断言")
-    if "build_gki: kernel release is" not in lines[i + 1]:
-        raise SystemExit("[opt] build_gki.sh: 未找到 kernel release 断言续行")
-    new = [
-        '_OP13_KREL=$(cat "$O/include/config/kernel.release")',
-        '_OP13_WANT_SFX="${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"',
-        'case "$_OP13_KREL" in',
-        '\t6.18.*-"$_OP13_WANT_SFX") ;;',
-        '\t*) echo "build_gki: kernel release is $_OP13_KREL (want 6.18.*-$_OP13_WANT_SFX)"; exit 1 ;;',
-        "esac",
-    ]
-    lines[i:i + 2] = new
-    write(rel, "\n".join(lines))
-    print("[opt] build_gki.sh: kernel release 校验改为 kernel_suffix 动态匹配")
+    changed = False
+    if "_OP13_WANT_SFX" not in s:
+        lines = s.split("\n")
+        i = None
+        for k, ln in enumerate(lines):
+            if "ShiftPorts$" in ln and "grep -qE" in ln:
+                i = k
+                break
+        if i is None:
+            raise SystemExit("[opt] build_gki.sh: 未找到 kernel release 断言")
+        if "build_gki: kernel release is" not in lines[i + 1]:
+            raise SystemExit("[opt] build_gki.sh: 未找到 kernel release 断言续行")
+        new = [
+            '_OP13_KREL=$(cat "$O/include/config/kernel.release")',
+            '_OP13_WANT_SFX="${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"',
+            'case "$_OP13_KREL" in',
+            '\t6.18.*-"$_OP13_WANT_SFX") ;;',
+            '\t*) echo "build_gki: kernel release is $_OP13_KREL (want 6.18.*-$_OP13_WANT_SFX)"; exit 1 ;;',
+            'esac',
+        ]
+        lines[i:i + 2] = new
+        s = "\n".join(lines)
+        changed = True
+        print("[opt] build_gki.sh: kernel release 校验改为 kernel_suffix 动态匹配")
+    if "_OP13_AFDO" not in s:
+        anchor = '{ "${KMAKE[@]}" -j"$J" security/selinux/ && "${KMAKE[@]}" -j"$J" Image modules; } > "$ROOT/out/gki-build.log" 2>&1 || {'
+        if s.count(anchor) != 1:
+            raise SystemExit("[opt] build_gki.sh: 未找到 AutoFDO 注入锚点")
+        ins = (
+            '_OP13_AFDO=()\n'
+            'if [ -s "$ROOT/opt/afdo/kernel-run44.afdo" ]; then\n'
+            '\t_OP13_AFDO=(CLANG_AUTOFDO_PROFILE="$ROOT/opt/afdo/kernel-run44.afdo")\n'
+            '\techo "build_gki: AutoFDO profile=$ROOT/opt/afdo/kernel-run44.afdo ($(stat -c %s "$ROOT/opt/afdo/kernel-run44.afdo") B)"\n'
+            'fi\n'
+            '{ "${KMAKE[@]}" "${_OP13_AFDO[@]}" -j"$J" security/selinux/ && "${KMAKE[@]}" "${_OP13_AFDO[@]}" -j"$J" Image modules; } > "$ROOT/out/gki-build.log" 2>&1 || {'
+        )
+        s = s.replace(anchor, ins, 1)
+        changed = True
+        print("[opt] build_gki.sh: 注入 CLANG_AUTOFDO_PROFILE（Run #44 双场景 FS-AutoFDO）")
+    if changed:
+        write(rel, s)
 
 
 def patch_build_bootimg():
@@ -1016,6 +1050,17 @@ def patch_build_bootimg():
         nl = s.find("\n", i1 + 1) + 1
         s = s[:i0] + PARALLEL_STRIP_BLOCK + s[nl:]
         print("[opt] build_bootimg.sh: strip+sign 改为并发（xargs -P）")
+    if "_OP13_AFDO" not in s:
+        ra = '\t"${KMAKE[@]}" -j"$J" Image > "$B/relink.log" 2>&1 || { tail -30 "$B/relink.log"; exit 1; }'
+        if s.count(ra) != 1:
+            raise SystemExit("[opt] build_bootimg.sh: 未找到 relink Image 锚点")
+        ri = (
+            '\t_OP13_AFDO=()\n'
+            '\t[ -s "$ROOT/opt/afdo/kernel-run44.afdo" ] && _OP13_AFDO=(CLANG_AUTOFDO_PROFILE="$ROOT/opt/afdo/kernel-run44.afdo")\n'
+            '\t"${KMAKE[@]}" "${_OP13_AFDO[@]}" -j"$J" Image > "$B/relink.log" 2>&1 || { tail -30 "$B/relink.log"; exit 1; }'
+        )
+        s = s.replace(ra, ri, 1)
+        print("[opt] build_bootimg.sh: relink 透传 CLANG_AUTOFDO_PROFILE")
     write(rel, s)
 
 if __name__ == "__main__":

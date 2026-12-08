@@ -440,7 +440,7 @@ t = read(p)
 OLD2 = "KBUILD_LDFLAGS += -mllvm -import-instr-limit=5"
 NEW2 = ("KBUILD_LDFLAGS += --thinlto-cache-dir=/home/dev/k618/thinlto-cache "
         "--thinlto-cache-policy=cache_size_bytes=16g --thinlto-jobs=12 "
-        "--lto-CGO3 "
+        "$(if $(KBUILD_EXTMOD),,--lto-CGO3) "
         "-mllvm -import-instr-limit=300 -mllvm -inline-threshold=300 "
         "-mllvm -inlinehint-threshold=500 -mllvm -unroll-threshold=300 "
         "-mllvm -partial-unrolling-threshold=16 "

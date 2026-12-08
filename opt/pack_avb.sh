@@ -29,15 +29,15 @@ if [ ! -s "$KEY" ]; then
     chmod 600 "$KEY"
 fi
 
-# ---- 裸包体积门禁（< 90 MiB）----
+# ---- 裸包体积门禁（< 94 MiB，boot 分区 96 MiB 留 2 MiB AVB 余量）----
 RAW=out/boot/boot-full-flash.img
 OUT=out/boot/boot-full-flash-avb.img
 [ -f "$RAW" ] || { echo "pack_avb: $RAW 不存在（先跑 scripts/build_bootimg.sh）" >&2; exit 1; }
 RAW_SIZE=$(stat -c %s "$RAW")
 RAW_MIB=$(awk "BEGIN{printf \"%.2f\", $RAW_SIZE/1048576}")
 info "裸包 $RAW = $RAW_SIZE B ($RAW_MIB MiB)"
-if [ "$RAW_SIZE" -ge $((90*1024*1024)) ]; then
-    echo "pack_avb: 裸包 $RAW_SIZE B 超过 90 MiB 红线，中止" >&2
+if [ "$RAW_SIZE" -ge $((94*1024*1024)) ]; then
+    echo "pack_avb: 裸包 $RAW_SIZE B 超过 94 MiB 红线，中止" >&2
     exit 1
 fi
 

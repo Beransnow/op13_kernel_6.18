@@ -654,14 +654,16 @@ else
 	mkdir -p "$VPCACHE"
 fi
 vp_key() {
-	local h="" r rev f
+	# v2: 键版本号——v1 缓存保存时 Kbuild 与工作树共享 inode，已被 vendor_kbuild.py 原地改写，换键作废
+	local h="v2" r rev f
 	for r in "$ROOT/src/mods8750" "$ROOT/src/mods8850" "$ROOT/src/touch-drivers" "$ROOT/src/msm8750"; do
 		rev=$(git -C "$r" rev-parse HEAD 2>/dev/null) || return 1
 		h="$h$rev"
 	done
 	for f in "$ROOT/scripts/build_vendor.sh" "$ROOT/scripts/bzl_eval.py" "$ROOT/scripts/vendor_fix618.py" \
 		"$ROOT/scripts/par_fix618.py" "$ROOT/scripts/oplus_fix.py" "$ROOT/scripts/tp_fix.py" \
-		"$REF/k618_fix618.py" "$ROOT/device/op13/oplus-features.config" "$ROOT/out/soc-kconfig/.config"; do
+		"$ROOT/scripts/env.sh" "$REF/k618_fix618.py" "$REF/k618_tp_fix.py" \
+		"$ROOT/device/op13/oplus-features.config" "$ROOT/out/soc-kconfig/.config"; do
 		[ -f "$f" ] || continue
 		h="$h$(sha256sum "$f" | cut -d' ' -f1)"
 	done
@@ -674,9 +676,13 @@ vp_restore() {
 	rm -rf "$P"
 	cp -al "$c" "$P" || return 1
 	rm -f "$P/.ready"
-	# 硬链接解链：vendor_kbuild.py 会 open("Kbuild","w") 原地改写，防止污染缓存
-	find "$P/tree" -type f -name 'Kbuild' -links +1 -exec sh -c 'for kf; do cp -p "$kf" "$kf.op13tmp" && mv -f "$kf.op13tmp" "$kf"; done' _ {} +
+	vp_unlink_kbuild "$P"
 	echo "[opt] vendor-prep-cache HIT $name ($(du -sh "$c" 2>/dev/null | cut -f1))"
+}
+# 硬链接解链：vendor_kbuild.py 会 open("Kbuild","w") 原地改写（同一 inode），
+# 与缓存共享的 Kbuild 必须先换成独立副本，否则缓存被一起改写
+vp_unlink_kbuild() {
+	find "$1/tree" -type f -name 'Kbuild' -links +1 -exec sh -c 'for kf; do cp -p "$kf" "$kf.op13tmp" && mv -f "$kf.op13tmp" "$kf"; done' _ {} +
 }
 vp_save() {
 	local P=$1 name=$2 c="$VPCACHE/$2" old
@@ -686,6 +692,8 @@ vp_save() {
 	touch "$c.tmp.$$/.ready"
 	rm -rf "$c"
 	mv "$c.tmp.$$" "$c"
+	# 保存后紧接着 build 会原地改写工作树的 Kbuild：这次 MISS 运行同样要先解链
+	vp_unlink_kbuild "$P"
 	for old in "$VPCACHE"/"${name%%-*}"-*; do
 		if [ -d "$old" ] && [ "$old" != "$c" ]; then
 			rm -rf "$old"
@@ -1024,13 +1032,21 @@ def patch_build_bootimg():
     s = read(rel)
     if daily:
         lines = s.split("\n")
+        found = False
         for i, ln in enumerate(lines):
             if ln.startswith("CMDLINE=${CMDLINE:-"):
+                found = True
                 ln = ln.replace(" op13_hold_reboot=1", "").replace(" op13_deadline=60", "")
                 ln = ln.replace(" panic=0}", "}")
+                # 上游改写该行时必须报错：静默跳过会让日用包带着调试参数（挂起重启、panic 不重启）出厂
+                for tok in ("op13_hold_reboot=", "op13_deadline=", "panic=0"):
+                    if tok in ln:
+                        raise SystemExit("[opt] build_bootimg.sh: daily_mode 未能清除 CMDLINE 中的 " + tok)
                 lines[i] = ln
                 print("[opt] build_bootimg.sh: daily_mode 清理 CMDLINE")
                 break
+        if not found:
+            raise SystemExit("[opt] build_bootimg.sh: 未找到 CMDLINE=${CMDLINE:- 行（daily_mode）")
         s = "\n".join(lines)
     drop = [ln.strip() for ln in (root / "opt" / "mods-drop.txt").read_text(encoding="utf-8").split("\n")
             if ln.strip() and not ln.strip().startswith("#")]

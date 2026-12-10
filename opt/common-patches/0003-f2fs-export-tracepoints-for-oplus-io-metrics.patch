@@ -1,0 +1,40 @@
+From b76fe321bdca2c7e4bad891714a1f2d0bad1d9fb Mon Sep 17 00:00:00 2001
+From: op13 <op13@localhost>
+Date: Thu, 10 Dec 2026 14:32:23 +0000
+Subject: [PATCH] ANDROID: f2fs: export the tracepoints OnePlus' io_metrics
+ module hooks
+
+oplus_bsp_storage_io_metrics (the OnePlus 13's) registers probes on
+f2fs_issue_discard, f2fs_gc_begin/end, f2fs_write_checkpoint and
+f2fs_sync_file_enter/exit. ACK 6.18 exports none of them, so the module
+fails at modpost and the OnePlus 15's copy without the f2fs metrics is
+used instead.
+---
+ fs/f2fs/super.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/fs/f2fs/super.c b/fs/f2fs/super.c
+index 05f068f90..acf50ba7d 100644
+--- a/fs/f2fs/super.c
++++ b/fs/f2fs/super.c
+@@ -42,6 +42,17 @@
+ #include <trace/events/f2fs.h>
+ 
+ #undef CREATE_TRACE_POINTS
++/*
++ * op13: the OnePlus 13's io_metrics (oplus_bsp_storage_io_metrics) watches these from a module;
++ * ACK 6.18 exports none of them, and without them its own build fails at modpost and the
++ * OnePlus 15's copy, which leaves out the f2fs metrics, is loaded instead.
++ */
++EXPORT_TRACEPOINT_SYMBOL_GPL(f2fs_issue_discard);
++EXPORT_TRACEPOINT_SYMBOL_GPL(f2fs_gc_begin);
++EXPORT_TRACEPOINT_SYMBOL_GPL(f2fs_gc_end);
++EXPORT_TRACEPOINT_SYMBOL_GPL(f2fs_write_checkpoint);
++EXPORT_TRACEPOINT_SYMBOL_GPL(f2fs_sync_file_enter);
++EXPORT_TRACEPOINT_SYMBOL_GPL(f2fs_sync_file_exit);
+ #include <trace/hooks/fs.h>
+ 
+ static struct kmem_cache *f2fs_inode_cachep;
+-- 
+2.50.1
+

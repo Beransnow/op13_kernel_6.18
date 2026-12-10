@@ -975,6 +975,56 @@ def patch_oplus_fix_rmnet_shs():
     s = s.replace(anchor, anchor + ins, 1)
     write(rel, s)
     print("[opt] oplus_fix.py: 注入 op13 rmnet_shs softnet drop_counters 修复")
+
+def patch_oplus_fix_op13_fallbacks():
+    # pass 1 里 OnePlus 13 自己的版本编译/链接失败、被 build_vendor 静默换成 OnePlus 15 版本的模块
+    # （CI run 48069075473），其中换成 op15 会带来负面影响的这几个，改成 op13 原生源码能编过：
+    # - rmnet_perf：其余 11 个 datarmnet 模块都是 op13 的，混一个 op15 的进去，MODVERSIONS=n 时
+    #   与 op13 rmnet_core 的结构体布局差异不会在加载时被发现。6.18 的 inet_lookup_established /
+    #   __inet6_lookup_established 去掉了 hashinfo 参数，op13 混淆源码里两处 &tcp_hashinfo 跨行。
+    # - mm_osvelte：op13 的 zram_opt、uxmem_opt 等链接它的导出符号，换成 op15 等于跨树混用
+    #   （mm-config.h 等布局不同）。6.18 不导出 do_send_sig_info；kill_pid(task_tgid(p), sig, 1)
+    #   走 kill_pid_info → group_send_sig_info → do_send_sig_info(..., PIDTYPE_TGID)，SEND_SIG_PRIV
+    #   不做权限检查，与原调用等价。
+    # - shutdown_detect：op15 版缺少 op13 的 102/103 触发命令、开机恢复上次关机记录的线程、
+    #   高温老化版本跳过 dump 的保护。6.10 起 block_device 没有 bd_inode，改用
+    #   bd_mapping->host（与 op15 的 6.12 分支相同）。
+    # （io_metrics 由 opt/common-patches/0003 导出 f2fs tracepoint 解决；memleak_detect 见 opt/mods-drop.txt；
+    #  kmsg_wb / last_boot_reason / kswapd_opt / proactive_compact 的 op15 版就是 op13 版的 6.12 移植，保留。）
+    rel = "scripts/oplus_fix.py"
+    s = read(rel)
+    marker = "op13: pass-1 fallbacks to op15"
+    if marker in s:
+        print("[opt] oplus_fix.py: op13 回退 op15 模块修复已存在，跳过")
+        return
+    anchor = "EDITS = [\n"
+    if s.count(anchor) != 1:
+        raise SystemExit("[opt] oplus_fix.py: EDITS 起始锚点 count != 1")
+    ins = (
+        '    # ' + marker + ' (opt/apply_inject.py patch_oplus_fix_op13_fallbacks)\n'
+        '    ("datarmnet-ext/perf/rmnet_perf_tcp.c",\n'
+        '     "inet_lookup_established(net,&tcp_hashinfo,DATARMNET3396919a68->\\n",\n'
+        '     "inet_lookup_established(net,DATARMNET3396919a68->\\n"),\n'
+        '    ("datarmnet-ext/perf/rmnet_perf_tcp.c",\n'
+        '     "return __inet6_lookup_established(net,&\\ntcp_hashinfo,&DATARMNET3396919a68->",\n'
+        '     "return __inet6_lookup_established(net,\\n&DATARMNET3396919a68->"),\n'
+        '    ("mm_osvelte/lowmem-dbg.c",\n'
+        '     "\\t\\tdo_send_sig_info(SIGABRT, SEND_SIG_PRIV, bad_process, PIDTYPE_TGID);\\n",\n'
+        '     "\\t\\t/* op13: do_send_sig_info is not exported on 6.18; the same TGID-wide, privileged send */\\n"\n'
+        '     "\\t\\tkill_pid(task_tgid(bad_process), SIGABRT, 1);\\n"),\n'
+        '    ("shutdown_detect/shutdown_detect.c",\n'
+        '     "\\tdev_map_file.f_mapping = bdev->bd_inode->i_mapping;\\n"\n'
+        '     "\\tdev_map_file.f_flags = O_DSYNC | __O_SYNC | O_NOATIME;\\n"\n'
+        '     "\\tdev_map_file.f_inode = bdev->bd_inode;\\n",\n'
+        '     "\\t/* op13: no bd_inode since 6.10 -- the bdev inode is bd_mapping\'s host */\\n"\n'
+        '     "\\tdev_map_file.f_mapping = bdev->bd_mapping->host->i_mapping;\\n"\n'
+        '     "\\tdev_map_file.f_flags = O_DSYNC | __O_SYNC | O_NOATIME;\\n"\n'
+        '     "\\tdev_map_file.f_inode = bdev->bd_mapping->host;\\n",\n'
+        '     "bdev_file_open_by_dev(dev, BLK_OPEN_READ | BLK_OPEN_WRITE | BLK_OPEN_EXCL, THIS_MODULE, NULL)"),\n'
+    )
+    s = s.replace(anchor, anchor + ins, 1)
+    write(rel, s)
+    print("[opt] oplus_fix.py: 注入 op13 回退 op15 模块修复（rmnet_perf / mm_osvelte / shutdown_detect）")
 def patch_build_vendor():
     rel = "scripts/build_vendor.sh"
     s = read(rel)
@@ -1146,6 +1196,7 @@ if __name__ == "__main__":
     patch_phase26_tweaks()
     patch_oplus_fix()
     patch_oplus_fix_rmnet_shs()
+    patch_oplus_fix_op13_fallbacks()
     patch_build_vendor()
     patch_build_bootimg()
     print("[opt] apply_inject 完成")

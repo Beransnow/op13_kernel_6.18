@@ -232,11 +232,17 @@ jobs:
         run: |
           set -euo pipefail
           COMMON_HEAD=$(git -C src/common rev-parse HEAD)
-          HDR_HASH=$(git -C src/common diff -- include/ arch/arm64/include/ | sha256sum | awk '{print $1}')
+          # 头文件指纹（HDR_SCHEME=2）：已跟踪文件的改动 + 未跟踪的新头文件（prep_common/补丁新建的，
+          # 如 include/trace/hooks/creds.h）——git diff 看不到后者，MODVERSIONS=n 时它们同样影响模块 ABI
+          HDR_HASH=$( {
+            git -C src/common diff -- include/ arch/arm64/include/
+            ( cd src/common && git ls-files --others --exclude-standard -z -- include/ arch/arm64/include/ \
+                | sort -z | xargs -0 -r sha256sum -- )
+          } | sha256sum | awk '{print $1}')
           grep -vE '^#define CONFIG_(INITRAMFS_|RD_ZSTD|RD_LZ4|CMDLINE|AUTOFDO_CLANG|CLANG_AUTOFDO|PROPELLER|BUILD_SALT)' \
             out/gki/include/generated/autoconf.h | sort > out/cur-abi.autoconf
           CFG_HASH=$(sha256sum out/cur-abi.autoconf | awk '{print $1}')
-          printf 'COMMON_HEAD=%s\nHDR_HASH=%s\nCFG_HASH=%s\n' "$COMMON_HEAD" "$HDR_HASH" "$CFG_HASH" > out/full-abi.stamp.pending
+          printf 'COMMON_HEAD=%s\nHDR_SCHEME=2\nHDR_HASH=%s\nCFG_HASH=%s\n' "$COMMON_HEAD" "$HDR_HASH" "$CFG_HASH" > out/full-abi.stamp.pending
           if [ "${{ inputs.mode }}" = "full" ]; then
             echo "ABI 指纹已暂存（full 全绿后将在 Collect 落盘）: head=${COMMON_HEAD:0:12} hdr=${HDR_HASH:0:12} cfg=${CFG_HASH:0:12}"
             exit 0
@@ -257,7 +263,9 @@ jobs:
             echo "::error::MODVERSIONS=n 且 src/common HEAD 变化 ($OLD_HEAD -> $COMMON_HEAD)，严禁 gki_only 复用旧模块，请改跑 mode=full"
             bad=1
           fi
-          if [ "$HDR_HASH" != "$OLD_HDR" ]; then
+          if [ "$(sed -n 's/^HDR_SCHEME=//p' out/full-abi.stamp)" != 2 ]; then
+            echo "::warning::out/full-abi.stamp 的头文件指纹是旧算法（不含未跟踪头文件），本次跳过头文件比对；下次 full 全绿后自动更新"
+          elif [ "$HDR_HASH" != "$OLD_HDR" ]; then
             echo "::error::MODVERSIONS=n 且 include/ 或 arch/arm64/include/ 相对上次 full 构建已变化 ($OLD_HDR -> $HDR_HASH)，请改跑 mode=full"
             bad=1
           fi
@@ -378,8 +386,13 @@ jobs:
           git diff --stat -- scripts/ tools/
 
       - name: Collect
+        id: collect
         if: always()
         run: |
+          # artifact 名取实际构建出的 kernel.release（随 src/common 版本与 kernel_suffix 变化）
+          REL=$(cat out/gki/include/config/kernel.release 2>/dev/null || true)
+          printf '%s' "$REL" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._+-]{0,80}$' || REL="6.18-unknown-${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
+          echo "rel=$REL" >> "$GITHUB_OUTPUT"
           ccache -s || true
           mkdir -p dist/gki dist/logs
           cp out/gki/arch/arm64/boot/Image out/gki/.config out/gki/Module.symvers \
@@ -399,7 +412,7 @@ jobs:
           [ "${{ steps.qemu.outcome }}" = success ] || OUTLATEST_OK=
           [ "${{ steps.avb.outcome }}" = success ] || OUTLATEST_OK=
           if [ "${{ inputs.mode }}" = "full" ]; then
-            for o in "${{ steps.gki.outcome }}" "${{ steps.soc.outcome }}" "${{ steps.tp.outcome }}" "${{ steps.oplus.outcome }}" "${{ steps.extra.outcome }}" "${{ steps.vendor.outcome }}" "${{ steps.display.outcome }}"; do
+            for o in "${{ steps.gki.outcome }}" "${{ steps.soc.outcome }}" "${{ steps.tp.outcome }}" "${{ steps.oplus.outcome }}" "${{ steps.extra.outcome }}" "${{ steps.vendor.outcome }}" "${{ steps.fallback.outcome }}" "${{ steps.display.outcome }}"; do
               [ "$o" = success ] || OUTLATEST_OK=
             done
           elif [ "${{ inputs.mode }}" = "gki_only" ]; then
@@ -439,7 +452,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: android17-6.18.32-${{ inputs.kernel_suffix || 'oneplus13-4k-aosp17' }}
+          name: android17-${{ steps.collect.outputs.rel }}
           path: |
             dist/boot-full-flash-avb.img
             dist/logs/

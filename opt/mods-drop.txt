@@ -47,3 +47,8 @@ ieee802154_6lowpan
 ieee802154
 ieee802154_socket
 mac802154
+# 内存泄漏调试模块：op13 版在 6.18 编不过（引用 mm/slab.h 内部结构），op15 版自带一份 6.12 的
+# slub 内部结构副本（enum stat_item、kmem_cache_cpu、kmem_cache_node），与 6.18 的 sheaves/barn
+# 布局不符；默认 kmalloc_debug=1 加载即挂 kmalloc_slab 钩子，一旦被写 proc 打开就按 6.12 语义操作
+# 6.18 的 slab。纯调试功能，不加载以排除内存损坏风险。
+oplus_bsp_memleak_detect

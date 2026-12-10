@@ -426,12 +426,34 @@ jobs:
             sha256sum out/boot/boot-full-flash-avb.img 2>/dev/null || true
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      # artifact 只放 AVB 直刷包（boot-full.img 加填充与 AVB 尾部，fastboot boot 同样可用），不再重复放
+      # boot-full.img：zstd 驱动层几乎压不动，两份一起让上传量翻倍。完整产物在编译机 /home/dev/k618/out-latest/
+      - name: Upload artifact
+        id: upload
         if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
         with:
           name: android17-${{ steps.collect.outputs.rel }}
           path: |
-            dist/boot-full.img
+            dist/boot-full-flash-avb.img
+            dist/op13-hmbird-off.zip
+            dist/logs/
+            dist/gki/.config
+            dist/gki/kernel.release
+          retention-days: 14
+          if-no-files-found: warn
+
+      # 自托管 runner 到 GitHub 的上传偶尔卡住（"Upload progress stalled"）：再传一次，覆盖半截的同名 artifact
+      - name: Upload artifact (retry)
+        id: upload_retry
+        if: always() && steps.upload.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: android17-${{ steps.collect.outputs.rel }}
+          overwrite: true
+          path: |
             dist/boot-full-flash-avb.img
             dist/op13-hmbird-off.zip
             dist/logs/
@@ -470,5 +492,8 @@ jobs:
           fi
           grep -qE 'VBMeta size:[[:space:]]+[1-9][0-9]* bytes' out/boot/boot-full-flash-avb.info 2>/dev/null \
             || { echo "::error::AVB info 缺少合法的 VBMeta size"; fail=1; }
+          if [ "${{ steps.upload.outcome }}" = failure ] && [ "${{ steps.upload_retry.outcome }}" != success ]; then
+            echo "::warning::artifact 两次上传都失败（构建本身不受影响）：镜像在编译机 /home/dev/k618/out-latest/"
+          fi
           [ -z "$fail" ] && echo "every step built; 96 MiB AVB 直刷镜像就绪"
           [ -z "$fail" ]

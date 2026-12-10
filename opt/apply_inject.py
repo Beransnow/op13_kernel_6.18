@@ -712,6 +712,31 @@ VENDOR_CACHE_TAIL = r'''	if [ -n "$VK1" ]; then
 		vp_save "$P1" "op13-$VK1"
 	fi
 fi
+# ---- op13: opt 修复检查（opt/apply.sh 注入）----
+# opt/apply_inject.py 往 scripts/oplus_fix.py 注入的修复，oplus_fix.py 找不到原文时会静默跳过：
+# 模块要么悄悄回退成 op15 版，要么（GSI）照样编过但少了修复。prepare（或缓存恢复）之后逐条核对，
+# 没落到 op13 树里就中止。每行：<树内路径>|<必须包含的文本>，文本以 ! 开头表示必须不包含。
+op13_fix_ok=1
+while IFS='|' read -r _rel _want; do
+	[ -n "$_rel" ] || continue
+	_f=$P1/tree/$_rel
+	if [ ! -f "$_f" ]; then
+		echo "build_vendor: opt 修复检查：op13 树里没有 $_rel"; op13_fix_ok=; continue
+	fi
+	case $_want in
+	!*) ! grep -qF -- "${_want#!}" "$_f" || { echo "build_vendor: opt 修复未生效：$_rel 仍含 '${_want#!}'"; op13_fix_ok=; } ;;
+	*) grep -qF -- "$_want" "$_f" || { echo "build_vendor: opt 修复未生效：$_rel 缺 '$_want'"; op13_fix_ok=; } ;;
+	esac
+done <<'OP13FIX'
+vendor/qcom/opensource/datarmnet-ext/shs/rmnet_shs_main.c|numa_drop_add(&DATARMNETe95ad852b4->
+vendor/qcom/opensource/datarmnet-ext/perf/rmnet_perf_tcp.c|!tcp_hashinfo
+vendor/oplus/kernel/mm/mm_osvelte/lowmem-dbg.c|kill_pid(task_tgid(bad_process), SIGABRT, 1);
+vendor/oplus/kernel/dfr/common/shutdown_detect/shutdown_detect.c|!bdev->bd_inode
+vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ch->props.err_cb)
+vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ev->props.err_cb)
+OP13FIX
+[ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
+echo "build_vendor: opt 修复检查通过（op13 树）"
 if ! grep -qx "qca_cld3_peach_v2" "$ROOT/opt/mods-drop.txt" 2>/dev/null; then
 	: > "$HAVE/qca_cld3_peach_v2.ko"
 	OP13_PEACH_SKIP=1

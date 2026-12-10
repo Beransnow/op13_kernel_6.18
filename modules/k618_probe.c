@@ -20,6 +20,7 @@
 #include <linux/limits.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/namei.h>
 #include <linux/notifier.h>
 #include <linux/panic_notifier.h>
@@ -48,6 +49,8 @@
 #define BLK 4096
 /* room kept at the front of the buffer for the copy's own header line */
 #define HEAD 160
+/* the least log_buf_kb that leaves room for HEAD + "K618END\n" + one BLK of padding */
+#define LOG_BUF_KB_MIN 8
 #include <linux/workqueue.h>
 #include <asm/syscall.h>
 #include <asm/unistd.h>
@@ -220,6 +223,8 @@ static unsigned int pid1_class(void)
 static struct file *log_file;
 static unsigned int log_seq;
 static char *log_text;
+/* write_log runs from the log work, the LSM notifier and the bdev-open hooks: one at a time */
+static DEFINE_MUTEX(log_lock);
 /* what the look reports when the log cannot be read back: did this work, and if not, why */
 static unsigned int log_writes;
 static int log_err = -EAGAIN;
@@ -398,10 +403,17 @@ static void write_log(void)
 	loff_t pos;
 	int n;
 
+	/*
+	 * Another caller is writing a copy right now: let that one stand instead of waiting. A
+	 * writer can hang in the flush (that is what log_stall_ms watches for), and a caller
+	 * blocked behind it would never reach the panic it is about to raise.
+	 */
+	if (!mutex_trylock(&log_lock))
+		return;
 	if (!log_file)
 		log_file = open_log_dev();
 	if (!log_file || !log_text)
-		return;
+		goto unlock;
 	/* where the writer is, for the stall watch (log_stall_ms) */
 	WRITE_ONCE(log_worker, task_pid_nr(current));
 	WRITE_ONCE(log_phase, 1);
@@ -440,6 +452,8 @@ static void write_log(void)
 out:
 	WRITE_ONCE(log_phase, 0);
 	pr_emerg("k618_probe: log seq %u: %zu bytes of log, to %llu\n", log_seq, len, pos);
+unlock:
+	mutex_unlock(&log_lock);
 }
 
 static void k618_log_work(struct work_struct *w);
@@ -2069,6 +2083,7 @@ struct k618_rw {
 	struct kretprobe krp;
 	char name[48];
 	u8 kind;		/* 0 plain, 1 drm_atomic_set_property, 2 drm_mode_atomic_ioctl */
+	bool on;		/* registered: k618_probe_exit takes it out again */
 };
 static struct k618_rw k618_rws[K618_RW_MAX];
 static atomic_t rw_logged = ATOMIC_INIT(0), rw_refused = ATOMIC_INIT(0);
@@ -2172,6 +2187,7 @@ static void k618_rw_work(struct work_struct *w)
 				pr_emerg("k618_ret: no kretprobe on %s (%d)\n", rw->name, e);
 			else
 				ok++;
+			rw->on = !e;
 			n++;
 		}
 		p += l;
@@ -2272,6 +2288,22 @@ static int __init k618_probe_init(void)
 	pr_info("k618_probe: look at %u ms, force_code %u, log '%s%s' from %u ms every %u ms (poll %u), %u KB slots at +%u KB\n",
 		probe_ms, force_code, log_part, log_path, log_start_ms, log_every_ms, log_poll_ms,
 		log_slot_kb, log_offset_kb);
+	if (*log_part || *log_path) {
+		/* room for the header, the end mark and the block padding (write_log, log_stall_copy) */
+		if (log_buf_kb < LOG_BUF_KB_MIN) {
+			pr_emerg("k618_probe: log_buf_kb %u too small, using %u\n", log_buf_kb,
+				 LOG_BUF_KB_MIN);
+			log_buf_kb = LOG_BUF_KB_MIN;
+		}
+		/*
+		 * the buffer for the log comes first, while asking for memory is still safe: failing
+		 * here, before any probe, notifier or work is set up, leaves nothing behind that
+		 * would run in this module's memory once the failed load frees it
+		 */
+		log_text = vmalloc((size_t)log_buf_kb * 1024);
+		if (!log_text)
+			return -ENOMEM;
+	}
 	in_recovery = recovery_boot();
 	if (in_recovery) {
 		pr_emerg("k618_probe: recovery boot (/system/bin/recovery, no force_normal_boot)%s\n",
@@ -2342,10 +2374,6 @@ static int __init k618_probe_init(void)
 	pr_emerg("k618_probe: suspend attempts %s%s\n", pm_nb_on ? "watched" : "NOT watched",
 		 suspend_veto ? " and refused" : "");
 	if (*log_part || *log_path) {
-		/* the buffer for the log comes now, while asking for memory is still safe */
-		log_text = vmalloc((size_t)log_buf_kb * 1024);
-		if (!log_text)
-			return -ENOMEM;
 		queue_delayed_work(system_unbound_wq, &k618_log_dw, delay_until(log_start_ms));
 		if (log_ring_kb && log_ring_ms) {
 			/* a page, not vmalloc: a direct write takes the page behind the address */
@@ -2396,6 +2424,15 @@ module_init(k618_probe_init);
 
 static void __exit k618_probe_exit(void)
 {
+	unsigned int i;
+
+	/* the ret_watch work first, so it cannot register a probe after the loop has looked */
+	cancel_delayed_work_sync(&k618_rw_dw);
+	for (i = 0; i < K618_RW_MAX; i++)
+		if (k618_rws[i].on)
+			unregister_kretprobe(&k618_rws[i].krp);
+	/* it queues itself again until the last dump time, and kicks the log work */
+	cancel_delayed_work_sync(&k618_dump_dw);
 	if (writev_on)
 		unregister_kprobe(&k618_writev_kp);
 	if (watch_on) {
@@ -2426,7 +2463,8 @@ static void __exit k618_probe_exit(void)
 	if (log_ring_buf)
 		free_page((unsigned long)log_ring_buf);
 	cancel_delayed_work_sync(&k618_ptest_dw);
-	if (log_oops_irq_test)
+	/* k618_probe_init only sets the timer up when there is a log to write */
+	if (log_oops_irq_test && (*log_part || *log_path))
 		timer_delete_sync(&k618_otest_timer);
 	cancel_delayed_work_sync(&k618_probe_dw);
 	cancel_delayed_work_sync(&k618_stacks_dw);

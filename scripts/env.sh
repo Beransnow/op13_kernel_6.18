@@ -6,6 +6,11 @@ S=$ROOT/src/soc			# Qualcomm/OnePlus SoC modules (sm8850 tree, built for sun)
 REF=$ROOT/ref_8550/kernel-6.18	# the reference port's helpers
 J=${JOBS:-$(nproc)}
 
+# one collation everywhere (CI's C.UTF-8): the module and symbol lists are compared with sort and
+# comm, and a host locale that collates differently could drop names from them -- modules then left
+# out without an error (walunt236/op13_kernel_6.18, 2ee7f34)
+export LC_ALL=C.UTF-8
+
 # the compiler: Google's clang-r584948c (22.0.1) when scripts/get_clang.sh fetched it, else LLVM 22
 # from apt.llvm.org (what CI installs), else whatever clang is on PATH
 for CLANG_DIR in "$ROOT/toolchain/clang-r584948c/bin" /usr/lib/llvm-22/bin; do
@@ -26,6 +31,12 @@ export KBUILD_BUILD_TIMESTAMP="Sat Nov 21 00:00:00 UTC 2026"
 # (Kleaf's COMMON_KCFLAGS; the SoC repo's build.config.common): vendor code chooses its Android
 # paths by it -- qcacld's IOMMU setup, cnss, ... (KCPPFLAGS, not KCFLAGS: scripts set KCFLAGS)
 KMAKE=(make -C "$C" O="$O" ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION= KCPPFLAGS=-D__ANDROID_COMMON_KERNEL__)
+# the performance tuning's AutoFDO profile (perf/kernel.afdo, OP13_PERF=1; tools/perf_tune.py): for
+# the kernel's own build and its relink (build_gki.sh, build_bootimg.sh) only -- functions it has no
+# samples for count as cold, so modules built outside the tree do without it. The relink must pass it
+# too, or every object is rebuilt without it
+AFDO=()
+if [ "${OP13_PERF:-1}" = 1 ]; then AFDO=(CLANG_AUTOFDO_PROFILE="$ROOT/perf/kernel.afdo"); fi
 
 # soc_autoconf OUT: the vendor configuration as code built outside the SoC tree must see it -- the SoC
 # build's evaluated options (src/soc/gen/autoconf_vendor.h; the kernel's own autoconf.h has none of

@@ -72,6 +72,37 @@ EDITS = [
      "\t\t\t\twait_for_completion(wq);\n\t\t\t\tfill_wq_resume_args(smc, smc_call_ctx);\n",
      "\t\t\t\twait_for_completion_state(wq, TASK_IDLE);\t/* op13 (scripts/soc_fix.py) */\n"
      "\t\t\t\tfill_wq_resume_args(smc, smc_call_ctx);\n"),
+    # DMOF's per-CPU threads (cpudmof/N) wait for a request from its sysfs file, which may never
+    # come, in TASK_KILLABLE: uninterruptible, so all eight sat in D, looked hung in every task dump
+    # and kept the load average 8 higher (test-71). A kernel thread gets no SIGKILL, so TASK_IDLE
+    # is the same wait without either
+    ("drivers/soc/qcom/qti_dmof_scmi.c",
+     "\t\twait_event_killable(fds->waitq[cpu], per_cpu(need_ack, cpu));\n",
+     "\t\twait_event_idle(fds->waitq[cpu], per_cpu(need_ack, cpu));\t/* op13 (scripts/soc_fix.py) */\n"),
+    # 6.18 LTS moved the Michael MIC (TKIP) from mac80211 into cfg80211: net/mac80211/michael.[ch]
+    # are gone, net/wireless/michael-mic.c exports michael_mic() (include/linux/ieee80211.h), as the
+    # kernel's own Makefiles build it. The SoC repo's lists of the two modules' sources follow (its
+    # copies of the kernel files, and the modules' sources): "No rule to make target
+    # 'net/mac80211/michael.o'" stopped every SoC module (test-72's first build)
+    ("common_sources.bzl", '    "net/mac80211/michael.c",\n    "net/mac80211/michael.h",\n', ""),
+    ("common_sources.bzl", '    "net/wireless/pmsr.c",\n',
+     '    "net/wireless/michael-mic.c",\n    "net/wireless/pmsr.c",\n'),
+    ("net/mac80211/modules.bzl",
+     '            "net/mac80211/michael.c",\n            "net/mac80211/michael.h",\n', ""),
+    ("net/wireless/modules.bzl", '            "net/wireless/pmsr.c",\n',
+     '            "net/wireless/michael-mic.c",\n            "net/wireless/pmsr.c",\n'),
+    # 6.18 LTS calls a domain's iotlb_sync only when the unmap's gather holds a range
+    # (iommu_iotlb_sync(): iotlb_gather->start < end). Qualcomm's SMMU never adds one -- its page
+    # tables clear the PTEs and leave the whole TLB flush to iotlb_sync -- so after 6.18.65 no unmap
+    # was flushed: a reused IOVA still translated to its old page. IPA's mobile-data ring was read
+    # through such a stale entry, its first TRE invalid, the channel in error as it started (test-72,
+    # test-73: panic 12.6 s into boot). The unmapped range goes into the gather, and the flush runs
+    # after every unmap again, as before 6.18.65
+    ("drivers/iommu/arm/arm-smmu/arm-smmu.c",
+     "\tret = ops->unmap_pages(ops, iova, pgsize, pgcount, gather);\n\tif (ret)\n",
+     "\tret = ops->unmap_pages(ops, iova, pgsize, pgcount, gather);\n"
+     "\tif (ret && gather)\t/* op13: so iommu_iotlb_sync() flushes (scripts/soc_fix.py) */\n"
+     "\t\tiommu_iotlb_gather_add_range(gather, iova, ret);\n\tif (ret)\n"),
     # 6.18's blk-crypto calls the standard key type RAW
     ("drivers/mmc/host/cqhci-crypto.c", "profile->key_types_supported = BLK_CRYPTO_KEY_TYPE_STANDARD;",
      "profile->key_types_supported = BLK_CRYPTO_KEY_TYPE_RAW;"),
@@ -93,12 +124,13 @@ def main(argv):
     for rel, old, new in EDITS:
         path = os.path.join(soc, rel)
         text = open(path, encoding="utf-8", errors="surrogateescape").read()
-        if new in text:
+        # (made already: the new text is there; for a removal, the old text is gone)
+        if new and new in text:
             continue
         if old in text:
             open(path, "w", encoding="utf-8", errors="surrogateescape", newline="").write(text.replace(old, new))
             n += 1
-        elif new not in text:
+        elif new:
             print(f"soc_fix: {rel}: text to change not found", file=sys.stderr)
             return 1
     # the generic 6.18 API rules, on the files that need them only

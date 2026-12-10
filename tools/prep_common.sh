@@ -6,6 +6,18 @@ set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 C=$ROOT/src/common
 REF=$ROOT/ref_8550/kernel-6.18
+# The bring-up logger -- the RAM log in the stock kernel's ramoops place (op13_ramoops=, its pinned
+# start), the failed-BPF-load report, the boot deadline's task dump and the held restarts
+# (op13_hold_reboot) -- only with OP13_LOGGER=1 (the workflow's "logger" input): it kept a failed
+# boot's log for the next one, and with test-75 booting it is not built in by default. Without it
+# restarts and panics restart the phone as on the stock kernel (scripts/build_bootimg.sh).
+LOGGER=${OP13_LOGGER:-0}
+echo "logger: $([ "$LOGGER" = 1 ] && echo "built in (OP13_LOGGER=1)" || echo "off")"
+# The performance tuning (tools/perf_tune.py, perf/; from walunt236/op13_kernel_6.18): ADIOS, BBRv3,
+# the Oryon code generation, -O3 on the hot paths, ThinLTO, AutoFDO, LZ4 with NEON, f2fs and
+# scheduler tunables -- with OP13_PERF=1, the default (the workflow's "perf" input)
+PERF=${OP13_PERF:-1}
+echo "performance tuning: $([ "$PERF" = 1 ] && echo "on (OP13_PERF=1)" || echo "off")"
 
 # display driver needs the DP/HDCP/HDMI helpers and the bridge connector built in
 KG=$C/init/Kconfig.gki
@@ -31,9 +43,13 @@ if ! grep -q 'k618: the old netlink checks' $SE; then
 	echo "netlink extended permissions off"
 fi
 
-# vendor SMMU fault handlers on domains that already carry the DMA API's cookie
+# vendor SMMU fault handlers on domains that already carry the DMA API's cookie. Only where the
+# handler shares the cookie's union (IOMMU_COOKIE_FAULT_HANDLER): android17-6.18-lts keeps it in
+# fields of its own and report_iommu_fault() calls it whenever one is set -- nothing to do there
 IO=$C/drivers/iommu/iommu.c
-if ! grep -q 'k618: the handler of a domain' $IO; then
+if ! grep -q 'IOMMU_COOKIE_FAULT_HANDLER' $IO; then
+	echo "iommu: the fault handler has its own fields here: nothing to change"
+elif ! grep -q 'k618: the handler of a domain' $IO; then
 	perl -0pi -e 's#\tif \(WARN_ON\(!domain \|\| domain->cookie_type != IOMMU_COOKIE_NONE\)\)\n\t\treturn;\n\n\tdomain->cookie_type = IOMMU_COOKIE_FAULT_HANDLER;#\tif (WARN_ON(!domain))\n\t\treturn;\n\n\t/*\n\t * k618: the handler of a domain that already carries a cookie (the DMA API\x27s, for every\n\t * vendor driver that asks for its device\x27s domain) goes into the Android vendor data;\n\t * report_iommu_fault() looks there too\n\t */\n\tif (domain->cookie_type != IOMMU_COOKIE_NONE) {\n\t\tdomain->android_vendor_data1[0] = (u64)(uintptr_t)handler;\n\t\tdomain->android_vendor_data1[1] = (u64)(uintptr_t)token;\n\t\treturn;\n\t}\n\n\tdomain->cookie_type = IOMMU_COOKIE_FAULT_HANDLER;#' $IO
 	perl -0pi -e 's#(static void iommu_domain_init\(struct iommu_domain \*domain, unsigned int type,\n\t\t\t      const struct iommu_ops \*ops\)\n\{\n)#$1\tandroid_init_vendor_data(domain, 1);\t/* k618: no stale fault handler in a new domain */\n#' $IO
 	perl -0pi -e 's#\tif \(domain->cookie_type == IOMMU_COOKIE_FAULT_HANDLER &&\n\t    domain->handler\)\n\t\tret = domain->handler\(domain, dev, iova, flags,\n\t\t\t\t\t\tdomain->handler_token\);\n#\tif (domain->cookie_type == IOMMU_COOKIE_FAULT_HANDLER &&\n\t    domain->handler)\n\t\tret = domain->handler(domain, dev, iova, flags,\n\t\t\t\t\t\tdomain->handler_token);\n\telse if (domain->android_vendor_data1[0])\t/* k618, see iommu_set_fault_handler() */\n\t\tret = ((iommu_fault_handler_t)(uintptr_t)domain->android_vendor_data1[0])(\n\t\t\tdomain, dev, iova, flags,\n\t\t\t(void *)(uintptr_t)domain->android_vendor_data1[1]);\n#' $IO
@@ -85,6 +101,7 @@ PY
 	echo "foreign module message capped"
 fi
 
+# (logger, OP13_LOGGER=1 only)
 # op13_ramoops=<size>@<address>: that RAM kept out of the kernel's hands from the start, for the
 # built-in ramoops (ramoops.mem_address= etc. on the command line). The stock 6.6 kernel's ramoops
 # region is allocated at boot (ramoops-region in the DT has no fixed address) and lands at
@@ -92,7 +109,7 @@ fi
 # for the stock kernel to show in /sys/fs/pstore after the next boot -- from the first printk on,
 # not only once the first-stage modules load.
 RO=$C/fs/pstore/ram.c
-if ! grep -q 'op13_ramoops' $RO; then
+if [ "$LOGGER" = 1 ] && ! grep -q 'op13_ramoops' $RO; then
 	perl -0pi -e 's|(#include <linux/module.h>\n)|$1#include <linux/memblock.h>\n|' $RO
 	cat >> $RO <<'EOF'
 
@@ -118,6 +135,7 @@ EOF
 	echo "op13_ramoops= reservation added"
 fi
 
+# (logger, OP13_LOGGER=1 only)
 # ramoops.console_pin=<bytes>: the console zone's first <bytes> are kept, the rest is the ring. With
 # nothing filtered, the 256 KB the stock layout gives the console held only the last ~80 s and lost
 # the boot's start (test-40's log began at 2.35 s). Once the zone is full, a write wraps to <bytes>
@@ -125,7 +143,7 @@ fi
 # the stock kernel shows it as before -- ring (older part), the pinned start, ring (newest part).
 RC=$C/fs/pstore/ram_core.c
 RI=$C/fs/pstore/ram_internal.h
-if ! grep -q 'op13: pinned start' $RC; then
+if [ "$LOGGER" = 1 ] && ! grep -q 'op13: pinned start' $RC; then
 	python3 -I - "$RC" "$RI" "$RO" <<'PY'
 import sys
 rc, ri, ro = sys.argv[1:4]
@@ -174,13 +192,14 @@ if grep -q 'pr_info("%pfwf: Fixed dependency cycle(s) with %pfwf' $DC; then
 	echo "fw_devlink cycle note: debug"
 fi
 
+# (logger, OP13_LOGGER=1 only)
 # A BPF program that fails to load: its name, type and error, and the end of the verifier's answer,
 # in the kernel log (pstore). Android's loaders log the answer only to logd, which a boot that never
 # finishes does not keep: test-43 stopped at the boot animation because OnePlus' oplus-netd.o did not
 # load (NetBpfLoad: "non-optional program failed to load") and netd waited for it for ever -- and
 # said nothing more. The first 16 failures get the verifier's text, the rest one line each.
 BS=$C/kernel/bpf/syscall.c
-if ! grep -q 'op13: failed program loads' $BS; then
+if [ "$LOGGER" = 1 ] && ! grep -q 'op13: failed program loads' $BS; then
 	python3 -I - "$BS" <<'PY'
 import sys
 p = sys.argv[1]
@@ -380,11 +399,12 @@ PY
 	echo "remoteproc auto-boot retry added"
 fi
 
+# (logger, OP13_LOGGER=1 only)
 # op13_deadline=<seconds>: a boot that has not started zygote by then logs where every blocked task
 # waits and every CPU's stack, for the ramoops log a Power+VolUp reset keeps. Once zygote has run,
 # it does nothing. It repeats every 60 s (5 more times), so the newest dump is at the ring's end.
 PA=$C/kernel/panic.c
-if ! grep -q 'op13_deadline' $PA; then
+if [ "$LOGGER" = 1 ] && ! grep -q 'op13_deadline' $PA; then
 	cat >> $PA <<'EOF'
 
 /* op13: see tools/prep_common.sh */
@@ -395,6 +415,9 @@ if ! grep -q 'op13_deadline' $PA; then
 static unsigned int op13_deadline;
 core_param(op13_deadline, op13_deadline, uint, 0444);
 
+/* zygote, or the system_server it forks: ART names zygote's main thread "main" once it starts, so
+ * by the deadline zygote's comm is no longer "zygote64" (test-71: a boot that reached the home
+ * screen at ~12 s dumped "no zygote" at 60, 120 and 180 s); system_server keeps its name */
 static bool op13_zygote_seen(void)
 {
 	struct task_struct *p;
@@ -402,7 +425,7 @@ static bool op13_zygote_seen(void)
 
 	rcu_read_lock();
 	for_each_process(p) {
-		if (!strncmp(p->comm, "zygote", 6)) {
+		if (!strncmp(p->comm, "zygote", 6) || !strcmp(p->comm, "system_server")) {
 			seen = true;
 			break;
 		}
@@ -512,13 +535,14 @@ EOF
 	echo "op13_deadline= boot deadline added"
 fi
 
+# (logger, OP13_LOGGER=1 only)
 # op13_hold_reboot=1: a restart is held -- logged, and the task that asked sleeps for good -- instead of done. The
 # phone's own restart is a cold one that loses the RAM log, a Power+VolUp reset keeps it (test-15),
 # and a bring-up boot that gives up restarts on its own (test-23: into recovery after ~15 s): held,
 # its log is still in ramoops after the button reset. What userspace asked for (a recovery boot, its
 # reason in misc) is already written by then and still happens.
 RB=$C/kernel/reboot.c
-if ! grep -q 'op13_hold_reboot' $RB; then
+if [ "$LOGGER" = 1 ] && ! grep -q 'op13_hold_reboot' $RB; then
 	python3 -I - "$RB" <<'PY'
 import sys
 p = sys.argv[1]
@@ -669,17 +693,17 @@ fi
 OB=$C/drivers/of/base.c
 if ! grep -q 'op13: the stock SM8750 DT' $OB; then
 	python3 -I - "$OB" <<'PY2'
-import sys
+import re, sys
 p = sys.argv[1]
 t = open(p).read()
-old = ("	IS_ENABLED(CONFIG_SPARC) || \\\n"
-       "	of_find_compatible_node(NULL, NULL, \"coreboot\") \\\n)\n")
-new = ("	IS_ENABLED(CONFIG_SPARC) || \\\n"
-       "	of_find_compatible_node(NULL, NULL, \"coreboot\") || \\\n"
-       "	/* op13: the stock SM8750 DT (tools/prep_common.sh) */ \\\n"
-       "	of_machine_is_compatible(\"qcom,sun\") \\\n)\n")
-assert t.count(old) == 1, "EXCLUDED_DEFAULT_CELLS_PLATFORMS"
-open(p, "w").write(t.replace(old, new, 1))
+# the list's last condition (6.18.32: of_find_compatible_node(... "coreboot"); the LTS:
+# of_coreboot_present()) gets the SM8750 after it
+rx = re.compile(r"(#define EXCLUDED_DEFAULT_CELLS_PLATFORMS \( \\\n(?:\t[^\n]*\\\n)*?)(\t[^\n]*?) \\\n\)\n")
+new = (r"\1\2 || \\\n\t/* op13: the stock SM8750 DT (tools/prep_common.sh) */ \\\n"
+       r'\tof_machine_is_compatible("qcom,sun") \\\n)\n')
+t, n = rx.subn(new, t, count=1)
+assert n == 1, "EXCLUDED_DEFAULT_CELLS_PLATFORMS"
+open(p, "w").write(t)
 PY2
 	grep -q 'op13: the stock SM8750 DT' $OB || { echo "of cells: edit failed"; exit 1; }
 	echo "of cells: the SM8750 on the excluded list"
@@ -722,6 +746,67 @@ open(ph, "w").write(t.replace(old1, new1, 1).replace(old2, new2, 1))
 PY2
 	grep -q 'op13_proc_mkdir_shared' $PG || { echo "op13_proc_mkdir_shared: edit failed"; exit 1; }
 	echo "op13_proc_mkdir_shared: shared top-level /proc directories"
+fi
+
+# A sysctl table ends at its first entry without a procname, as 6.6 read it: 6.6's vendor code ends
+# every table with a { } sentinel, and register_sysctl() is register_sysctl_sz(ARRAY_SIZE) since
+# 6.6 too, but 6.11 dropped the "&& entry->procname" stop from list_for_each_table_entry, so the
+# sentinel became an entry of its own and sysctl_check_table() refuses the whole table ("procname
+# is null", "No proc_handler"). test-71: 9 tables -- fbg, game_frame_sync, sched-penalty's
+# walt/sched_auto_penalty and 6 net/oplus_* -- were never created, and oplus_network_game_first did
+# not load at all (its init returns -ENOMEM without its table). Entries past the first unnamed one
+# were never read on 6.6 either. register_net_sysctl_sz() comes through here as well.
+PS=$C/fs/proc/proc_sysctl.c
+if ! grep -q 'op13: a table ends at its first' $PS; then
+	python3 -I - "$PS" <<'PY2'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = ("\tstruct ctl_dir *dir;\n\tstruct ctl_node *node;\n\n"
+       "\theader = kzalloc(sizeof(struct ctl_table_header) +\n")
+new = ("\tstruct ctl_dir *dir;\n\tstruct ctl_node *node;\n\n"
+       "\t/* op13: a table ends at its first entry without a procname, its { } sentinel, as 6.6\n"
+       "\t * read it (tools/prep_common.sh) */\n"
+       "\tfor (size_t i = 0; i < table_size; i++) {\n"
+       "\t\tif (!table[i].procname) {\n\t\t\ttable_size = i;\n\t\t\tbreak;\n\t\t}\n\t}\n\n"
+       "\theader = kzalloc(sizeof(struct ctl_table_header) +\n")
+assert t.count(old) == 1, "__register_sysctl_table"
+open(p, "w").write(t.replace(old, new, 1))
+PY2
+	grep -q 'op13: a table ends at its first' $PS || { echo "sysctl sentinel: edit failed"; exit 1; }
+	echo "sysctl: tables end at their { } sentinel, as in 6.6"
+fi
+
+# shmem_file() exported: 6.18 LTS made it a function of mm/shmem.c (it was inline in shmem_fs.h),
+# and arm64's arch_calc_vm_flag_bits() -- inline in <asm/mman.h>, the MTE check every module that
+# includes <linux/mman.h> may reach -- calls it. Unexported, those modules no longer link
+# (test-72's first build: qcom-hv-haptics, "shmem_file" undefined). Kernels with the inline one
+# have nothing to export.
+SM=$C/mm/shmem.c
+if grep -q '^bool shmem_file(struct file \*file)$' $SM && ! grep -q 'EXPORT_SYMBOL_GPL(shmem_file);' $SM; then
+	python3 -I - "$SM" <<'PY2'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = ("\treturn file && file_inode(file)->i_fop == &shmem_file_operations;\n}\n")
+new = old + "EXPORT_SYMBOL_GPL(shmem_file);\t/* op13: tools/prep_common.sh */\n"
+assert t.count(old) == 1, "shmem_file"
+open(p, "w").write(t.replace(old, new, 1))
+PY2
+	grep -q 'EXPORT_SYMBOL_GPL(shmem_file);' $SM || { echo "shmem_file export: edit failed"; exit 1; }
+	echo "shmem_file: exported"
+fi
+
+# The interconnect test client's src_node/dst_node debugfs files read-only: 6.18 LTS made
+# debugfs_create_str() refuse a writable mode with a WARN, and the client asks for 0600 -- two
+# backtraces at every boot (test-72) and no files. Read-only, they are created again, as all a
+# writable one now gets.
+IC=$C/drivers/interconnect/debugfs-client.c
+if grep -q 'does not support writable files' $C/fs/debugfs/file.c && grep -q 'debugfs_create_str("src_node", 0600' $IC; then
+	sed -i -e 's/debugfs_create_str("src_node", 0600,/debugfs_create_str("src_node", 0400,/' \
+		-e 's/debugfs_create_str("dst_node", 0600,/debugfs_create_str("dst_node", 0400,/' $IC
+	! grep -q 'debugfs_create_str("[sd][rs][ct]_node", 0600' $IC || { echo "icc debugfs: edit failed"; exit 1; }
+	echo "interconnect debugfs client: its node names read-only"
 fi
 
 # A NAPI context that was never added (napi->dev NULL) is deleted or disabled as in 6.6: nothing to
@@ -798,21 +883,27 @@ if ! grep -q 'COMMAND_LINE_SIZE	4096' $CL; then
 	echo "command line size 4096"
 fi
 
-# KernelSU built in: BakaSU (src/KernelSU, scripts/fetch.sh pins it) as drivers/kernelsu, wired the
-# way its kernel/setup.sh does (a link, its Makefile line, its Kconfig in the drivers menu).
-# Tracepoint syscall hooks (its default for GKI 2.0 kernels), so no kernel source hooks; the
-# option itself in tools/config_gki.sh. The link keeps BakaSU's own git tree, which its Kbuild
-# reads its version from.
-KSU_SRC=$ROOT/src/KernelSU/kernel
-[ -f "$KSU_SRC/Kbuild" ] || { echo "KernelSU: $KSU_SRC missing (scripts/fetch.sh)"; exit 1; }
-ln -sfn ../../KernelSU/kernel "$C/drivers/kernelsu"
-[ -f "$C/drivers/kernelsu/Kbuild" ] || { echo "KernelSU: drivers/kernelsu link broken"; exit 1; }
-grep -q 'kernelsu/' "$C/drivers/Makefile" || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$C/drivers/Makefile"
-grep -q 'source "drivers/kernelsu/Kconfig"' "$C/drivers/Kconfig" \
-	|| sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' "$C/drivers/Kconfig"
-[ "$(grep -c 'source "drivers/kernelsu/Kconfig"' "$C/drivers/Kconfig")" = 1 ] \
-	|| { echo "KernelSU: Kconfig edit failed"; exit 1; }
-echo "KernelSU: BakaSU $(git -C "$ROOT/src/KernelSU" rev-parse --short HEAD) as drivers/kernelsu"
+# KernelSU is not built in: the official one is a loadable module (scripts/build_ksu_lkm.sh)
+
+# f2fs: the tracepoints the OnePlus 13's io_metrics (oplus_bsp_storage_io_metrics) probes, exported --
+# ACK 6.18 exports none, its build failed at modpost and the OnePlus 15's copy, without the f2fs
+# metrics, was shipped (walunt236/op13_kernel_6.18, f522388)
+FS=$C/fs/f2fs/super.c
+if ! grep -q 'op13: io_metrics' $FS; then
+	python3 -I - "$FS" <<'PY2'
+import sys
+p = sys.argv[1]; t = open(p).read()
+a = "#undef CREATE_TRACE_POINTS\n"
+assert t.count(a) == 1, "f2fs super.c: anchor"
+open(p, "w").write(t.replace(a, a + "/* op13: io_metrics probes these from a module (tools/prep_common.sh) */\n" + "".join(
+    f"EXPORT_TRACEPOINT_SYMBOL_GPL({n});\n" for n in ("f2fs_issue_discard", "f2fs_gc_begin", "f2fs_gc_end",
+    "f2fs_write_checkpoint", "f2fs_sync_file_enter", "f2fs_sync_file_exit"))))
+PY2
+	echo "f2fs: io_metrics' tracepoints exported"
+fi
+
+# the performance tuning (above)
+[ "$PERF" = 1 ] && python3 -I "$ROOT/tools/perf_tune.py" "$C" "$ROOT/perf"
 
 # built-in initramfs (our module layer) unpacked after the bootloader's ramdisks, so it wins
 python3 -I - "$REF" "$C" <<'PY'

@@ -2,38 +2,39 @@
 
 A port of Google's Android Common Kernel **6.18** to the **OnePlus 13** (Snapdragon 8 Elite, SM8750 / `sun`), with all of the phone's vendor drivers rebuilt for 6.18.
 
-**Status:** boots to ColorOS 16 and 17 with everything tested working. Latest build: **test-71** (2026-11-30), with no bugs reported on either. Builds are test releases.
+**Status:** boots to ColorOS 16 and 17 with everything tested working. Latest build: **test-78** (2026-12-10) on 6.18.67, with the official KernelSU; one known issue (below). It can be flashed as well as run with `fastboot boot`. Builds are test releases.
 
 | | |
 |:--|:--|
 | **Device** | OnePlus 13 (SM8750) |
 | **Tested ROMs** | ColorOS 16.0.10 CN (stock kernel `6.6.118-android15-8`) and ColorOS 17 |
-| **Kernel** | ACK `android17-6.18` at 6.18.32, built with LLVM 22 |
-| **Root** | KernelSU ([BakaSU](https://github.com/Baka-SU/BakaSU)) built in |
+| **Kernel** | ACK `android17-6.18-lts` at 6.18.67, built with LLVM 22 |
+| **Root** | Official [KernelSU](https://github.com/tiann/KernelSU) as a loadable module (LKM) |
 | **Downloads** | [Releases](https://github.com/palazik/op13_kernel_6.18/releases) |
 
 ## Features
 
-Everything below works on test-71, on ColorOS 16 and 17.
+Everything below works on test-78, on ColorOS 16 and 17.
 
 - **Display and touch** — the OnePlus 13's own display driver with OnePlus' display extension: brightness, AOD and full-screen AOD
 - **GPU** — Adreno 830, the OnePlus 13's GPU configuration, with GPU frequency scaling (`msm-adreno-tz`); screenshots and screen effects work
 - **Video** — hardware encoding and decoding: screen recording, camera recording, video playback, Dolby Vision
 - **Camera** — photos, video, flashlight, face unlock
-- **Connectivity** — Wi-Fi, adb over USB
+- **Connectivity** — Wi-Fi, mobile data, adb over USB
 - **Fingerprint** — under-display fingerprint (FOD)
 - **Scheduler** — Qualcomm's WALT scheduler and `walt` CPU governor, with OnePlus' scheduler modules (`sched_assist` and its group) and CPU close loop
 - **GEAS** — OnePlus' frame-aware performance controller for games, with its DDR and LLCC voting in the SoC's `bwmon` and `memlat` and its tuning files in `/proc/sys/geas`
 - **Memory** — OnePlus' hybridswap and zram tuning, and the UX memory pool (`uxmem_opt`) ColorOS 17 uses
 - **Battery and heat** — the phone suspends normally; testers report good standby drain and no overheating
-- **Root** — KernelSU built into the kernel; no `init_boot` patching needed
+- **Performance tuning** (from test-79 on) — the ADIOS I/O scheduler, BBRv3, code tuned for the Oryon cores with ThinLTO and AutoFDO, faster LZ4, and f2fs, memory and scheduler tunables ([below](#performance-tuning))
+- **Meta modules** (from test-79 on) — tmpfs has extended attributes and ACLs, which KernelSU meta modules build their overlays on
+- **Root** — official KernelSU, as a module built for this kernel (`android17-6.18_kernelsu.ko` in each release); KernelSU modules work as on any GKI kernel
 
 ## Known issues
 
-- No bugs reported on test-71.
-- A few OnePlus tuning files aren't created (`sysctl table check failed` in dmesg): frame boost (`/proc/sys/fbg`), game frame sync, WALT's `sched_auto_penalty` and six `net/oplus_*` network tables. OnePlus' game network priority module (`oplus_network_game_first`) doesn't load because of it. Fixed for the next build.
-- Restarts are held on purpose so a crash log survives: `adb reboot`, a kernel panic or a restart that Android asks for leave the phone on its current screen instead of rebooting. Hold **Power + Volume Up** for 10–15 seconds to restart.
-- KernelSU modules built for the stock 6.6 kernel (LKM mode) can't load on 6.18. Use the built-in KernelSU instead.
+- **Mobile network can drop after about a day:** after more than about 24 hours powered on, the SIM sometimes loses its network until the phone restarts (reported on ColorOS 17, test-78 and earlier). The stock 6.6 kernel doesn't do this, so it's this kernel's. The cause isn't known yet: if it happens to you, save the logs from [Reporting problems](#reporting-problems) **before** restarting (a restart clears them) and open an issue.
+- **Mobile data sometimes doesn't connect after boot** ([#3](https://github.com/palazik/op13_kernel_6.18/issues/3), test-78): every data call is refused at once on the phone (`ERROR_UNSPECIFIED`), until a restart. test-78 shipped the OnePlus 15's `rmnet_shs` and `rmnet_perf`; test-79 has the OnePlus 13's own. If it still happens, save `logcat -b radio -b main` and `dmesg` before restarting.
+- **ColorOS' HMBird manager crash loop:** `oplusHmbirdBpfManager` starts only on 6.18 kernels and the OnePlus 13's ROM lacks its plugin, so it restarts hundreds of times a boot; install `op13-hmbird-off.zip` in KernelSU ([Root](#root-kernelsu)).
 
 Each release's notes list what changed and anything known to be broken in that build.
 
@@ -48,7 +49,27 @@ fastboot boot boot-full-testNN.img
 
 Using `fastboot boot` is recommended: it runs the kernel once from RAM, and your installed kernel is back after the next restart.
 
-For root, install the BakaSU manager app from its [releases](https://github.com/Baka-SU/BakaSU/releases), using the version named in the release notes.
+From test-75 on, `boot-full` fits the 96 MB `boot` partition, so it can also be flashed. Back up your stock `boot` first, try the image with `fastboot boot`, and flash only a build without the bring-up logger (test-76 on), which restarts normally:
+
+```bash
+fastboot flash boot boot-full-testNN.img
+```
+
+To go back, flash your stock `boot`.
+
+### Root (KernelSU)
+
+From test-78 on, the kernel has no root built in. Root comes from the official KernelSU, loaded as a module by a patched `init_boot`. Up to test-76, KernelSU ([BakaSU](https://github.com/Baka-SU/BakaSU)) is built into the kernel instead, with its own manager app. You set this up once per ROM version:
+
+1. Install the KernelSU manager app from its [releases](https://github.com/tiann/KernelSU/releases).
+2. Get your ROM's stock `init_boot.img`, either from your ROM's OTA package or with [`tools/remote_payload.py`](tools/remote_payload.py).
+3. Download `android17-6.18_kernelsu.ko` from the same release as the kernel image.
+4. In the manager: **Install** → **Select a file** → pick `init_boot.img`, then **Select LKM** → pick `android17-6.18_kernelsu.ko`. The patched image lands in `Download`.
+5. Flash it: `fastboot flash init_boot kernelsu_patched_*.img`, then boot the 6.18 kernel as above.
+
+ColorOS starts its HMBird manager (`oplusHmbirdBpfManager`) on any 6.18 kernel, but the OnePlus 13's ROM lacks the plugin it needs there: it crashes every few seconds, and each round resets Android's server-pushed feature flags. The KernelSU module `op13-hmbird-off.zip` ([`tools/ksu-hmbird-off`](tools/ksu-hmbird-off), in each build's artifacts) stops it after boot; OnePlus' scheduler module itself runs as on the stock kernel.
+
+Use the `.ko` from the same release as the kernel: it's built for that exact kernel. The patched `init_boot` also boots your stock 6.6 kernel normally, just without root, because KernelSU skips a module that doesn't load. To remove root, flash your stock `init_boot`.
 
 ## Reporting problems
 
@@ -59,13 +80,13 @@ adb shell "su -c 'logcat -b all -d -v threadtime'" > logcat.txt
 adb shell "su -c 'dmesg'" > dmesg.txt
 ```
 
-If the phone hangs or never finishes booting, wait at least 70 seconds, restart it with Power + Volume Up, and boot your normal kernel. The 6.18 kernel's log survives the restart in RAM:
+If the phone hangs or never finishes booting, restart it with Power + Volume Up and boot your normal kernel, then save the 6.18 kernel's log if it survived the restart:
 
 ```bash
 adb shell "su -c 'cat /sys/fs/pstore/console-ramoops*'" > log.txt
 ```
 
-In that log, `op13:` lines show where the boot got stuck, and `k618_load:` lines show which driver was loading.
+For boot problems the regular image can't log, the bring-up logger can be built in: run the workflow with `logger` checked (`gh workflow run build.yml -f logger=true`). It keeps the whole boot's log in RAM across a Power + Volume Up restart, dumps the stuck tasks if Android hasn't started after 60 seconds, and holds restarts and panics on the current screen so the log isn't lost. In that log, `op13:` lines show where the boot got stuck, and `k618_load:` lines show which driver was loading.
 
 ## How it works
 
@@ -79,6 +100,21 @@ Drivers built for a 6.6 kernel can't load on 6.18, so most of the work is rebuil
 
 The phone's stock device tree (in `vendor_boot`) stays in use, so every driver has to match OnePlus' SM8750 device tree.
 
+### Performance tuning
+
+From test-79 on, the kernel is built with the performance tuning from [walunt236's fork](https://github.com/walunt236/op13_kernel_6.18) ([`perf/`](perf), [`tools/perf_tune.py`](tools/perf_tune.py)). It's on by default; the workflow's `perf` input turns it off (`gh workflow run build.yml -f perf=false`).
+
+| Area | What changes |
+|:--|:--|
+| Code generation | Tuned for the Oryon cores (`-mtune=oryon-1`, ARMv8.6), `-O3` on the kernel's hot paths (scheduler, memory, f2fs, networking, binder, locking) and on 17 vendor drivers (WALT, GPU, display, mobile data, Wi-Fi, touch), ThinLTO, AutoFDO with a profile recorded on a OnePlus 13, 16-byte function alignment |
+| Storage | [ADIOS](https://github.com/firelzrd/adios) as the default I/O scheduler; f2fs with ATGC, merged background GC and shorter urgent-GC sleeps; LZ4 decompression with NEON (EROFS, zram) |
+| Network | BBRv3 with `fq` as the default TCP congestion control |
+| Memory | zram with lz4 (lz4hc for recompression), DAMON reclaim, a lower dentry-cache pressure |
+| Scheduling | 6.18's lazy preemption, `NEXT_BUDDY` and `LB_MIN`, lazy RCU callbacks off the busy CPUs, power-efficient workqueues |
+| Overhead | Debug and hardening options with a cost on hot paths off (UBSAN, `FORTIFY_SOURCE`, list hardening, KFENCE sampling, `init_on_alloc`, page shuffling, the usercopy checks), a larger SELinux access cache, other CPUs' errata, and subsystems nothing on the phone loads |
+
+Left out from the fork: lazy IOMMU flushing (the stock kernel flushes strictly, and mobile data runs through the SMMU), NoMount, the LZ4-compressed driver layer (zstd keeps `boot-full` well inside the 96 MB partition), its removal of ~40 drivers the stock kernel loads (Wi-Fi and mobile data failed with it, [#2](https://github.com/palazik/op13_kernel_6.18/issues/2)), and its build and CI changes. Its ADIOS and BBRv3 patches are rebased onto 6.18.67. tmpfs extended attributes aren't part of the tuning: every build has them.
+
 ### Notable fixes
 
 | Area | Problem on 6.18 | Fix |
@@ -89,11 +125,15 @@ The phone's stock device tree (in `vendor_boot`) stays in use, so every driver h
 | Scheduler | OnePlus' scheduler modules didn't handle 6.18's delayed dequeue of sleeping tasks | Ported (test-64) |
 | Memory | OnePlus' own zsmalloc copy predates the 6.17 rework | Hybridswap runs on the kernel's zsmalloc, loaded before the kernel's `zram` (test-67) |
 | Memory (ColorOS 17) | OnePlus' UX memory pool (`uxmem_opt`) handed slab pages that still held a reference, and its allocation hook stopped UX threads' large allocations from falling back to vmalloc. GPU buffers failed in app render threads: graphics glitches, Vulkan errors, black screenshots | Pool pages handed out frozen; the hook leaves the allocation flags alone, as the OnePlus 15's version does (test-70) |
+| Mobile data | 6.18.65 flushes the IOMMU's TLB only when an unmap reports its range; Qualcomm's SMMU driver never did, so stale translations stayed. The mobile-data ring was read through one, its channel failed to start and the kernel panicked 12 s into the boot | The SMMU driver reports each unmapped range, so every unmap is flushed again (test-75) |
+| Boot image | `boot-full` was larger than the 96 MB `boot` partition: it ran with `fastboot boot` but couldn't be flashed | The driver layer is zstd-compressed (~84 MB), and GKI's own kernel command line is kept; from [JlANBA's fork](https://github.com/JlANBA/op13_kernel_6.18) (test-75) |
+| Mobile data (rmnet) | The OnePlus 13's own `rmnet_shs` and `rmnet_perf` didn't compile on 6.18 (a softnet counter and two socket lookups changed), so the OnePlus 15's were shipped: its `rmnet_shs` lacks the `/proc/shs` files the stock `shsusrd` maps, which reconnected forever | Fixed in the OnePlus 13's sources (test-79; `rmnet_shs` from [walunt236's fork](https://github.com/walunt236/op13_kernel_6.18)) |
+| OnePlus drivers | Five more of the OnePlus 13's own drivers failed on 6.18 and the OnePlus 15's were shipped: `mm_osvelte` (which the OnePlus 13's `zram_opt` and `uxmem_opt` link against), `shutdown_detect`, `io_metrics` (without its f2fs metrics); and the OnePlus 15's `memleak_detect` carries 6.12 copies of the slab structures and hooks the allocator | The OnePlus 13's build again; `memleak_detect` (debug only) left out; a build now fails when a driver falls back to the OnePlus 15's without review (test-79, from [walunt236's fork](https://github.com/walunt236/op13_kernel_6.18)) |
 | GPU frequency | The SoC's own copies of the GPU governors registered `msm-adreno-tz` before the GPU driver, whose built-in one then failed: the GPU stayed at its boot frequency | The SoC's copies left out; the GPU driver's governor scales the GPU (test-71) |
 
 ## Building
 
-Every push to `main` builds in [GitHub Actions](https://github.com/palazik/op13_kernel_6.18/actions) (about 35 minutes with a warm cache); pushes that only change docs are skipped. To build locally on an x86_64 or arm64 Linux host with LLVM 22:
+Builds run in [GitHub Actions](https://github.com/palazik/op13_kernel_6.18/actions), started by hand (`gh workflow run build.yml --ref dev`); about 35 minutes with a warm cache. To build locally on an x86_64 or arm64 Linux host with LLVM 22:
 
 ```bash
 bash scripts/fetch.sh         # all sources at pinned revisions
@@ -106,6 +146,7 @@ bash scripts/build_extra.sh   # touch drivers
 bash scripts/build_vendor.sh  # all other OnePlus drivers, and WALT
 bash scripts/build_display.sh # the OnePlus 13's display driver
 bash scripts/build_bootimg.sh # boot images
+bash scripts/build_ksu_lkm.sh # the KernelSU module for this kernel
 ```
 
 Each CI run produces three images in its artifacts. Only `boot-full` is released; the other two are for narrowing problems down:
@@ -126,9 +167,13 @@ Each CI run produces three images in its artifacts. Only `boot-full` is released
 - **[JiaqiLi404/android_kernel_618_for_sm8550](https://github.com/JiaqiLi404/android_kernel_618_for_sm8550)** — the Xiaomi 13 Pro (SM8550) 6.18 port this project is based on: its SoC adaptation, driver build approach, kernel changes and boot-image method.
 - **[OnePlusOSS](https://github.com/OnePlusOSS)** — [android_kernel_oneplus_sm8850](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850), [android_kernel_modules_and_devicetree_oneplus_sm8850](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850) and [android_kernel_modules_and_devicetree_oneplus_sm8750](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750).
 - **[LineageOS/android_kernel_oneplus_sm8650-modules](https://github.com/LineageOS/android_kernel_oneplus_sm8650-modules)** — OnePlus' display extension for the OnePlus 12, used as a reference for the brightness interface.
-- **[Baka-SU/BakaSU](https://github.com/Baka-SU/BakaSU)** — the KernelSU built into the kernel.
+- **[tiann/KernelSU](https://github.com/tiann/KernelSU)** — KernelSU, built as a module for this kernel.
+- **[Baka-SU/BakaSU](https://github.com/Baka-SU/BakaSU)** — the KernelSU built into the kernel up to test-76.
 - **Qualcomm** — the SoC and techpack drivers.
 - **Google** — [Android Common Kernel](https://android.googlesource.com/kernel/common), [clang](https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86) and [mkbootimg](https://android.googlesource.com/platform/system/tools/mkbootimg).
+- **[JlANBA/op13_kernel_6.18](https://github.com/JlANBA/op13_kernel_6.18)** — the fix that makes `boot-full.img` flashable (a zstd-compressed driver layer that fits the 96 MB boot partition, and GKI's own kernel command line kept), and the official KernelSU module build (`scripts/build_ksu_lkm.sh`).
+- **[walunt236/op13_kernel_6.18](https://github.com/walunt236/op13_kernel_6.18)** — the performance tuning ([`perf/`](perf), [`tools/perf_tune.py`](tools/perf_tune.py)): its configuration, source changes, AutoFDO profile and NEON LZ4; the OnePlus 13's own `rmnet_shs`, `mm_osvelte`, `shutdown_detect` and `io_metrics` building again, and the check for OnePlus 15 fallbacks; `k618_load` fixes (a stack over-read, a leak); and the fixed build locale (`LC_ALL` in `scripts/env.sh`).
+- **[firelzrd/adios](https://github.com/firelzrd/adios)** (Masahito Suzuki) — the ADIOS I/O scheduler; **[google/bbr](https://github.com/google/bbr)** — BBRv3.
 - **[palazik/android_kernel_common_oneplus_sm8750](https://github.com/palazik/android_kernel_common_oneplus_sm8750)** — the OnePlus 13 6.6 kernel this port starts from.
 
 ## License

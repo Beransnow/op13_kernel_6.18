@@ -682,6 +682,14 @@ EDITS = [
      "\t\tcnss_pr_err(\"Failed to request device SOL IRQ, err = %d\\n\", ret);\n\t\tgoto free_gpio;\n\t}\n\n"
      "\t/* op13: on already: armed as cnss_power_on_device() would have (scripts/oplus_fix.py) */\n"
      "\tif (plat_priv->powered_on)\n\t\tcnss_enable_dev_sol_irq(plat_priv);\n\n\treturn 0;\n"),
+    # mm_osvelte keeps its own per-task flags in free PF_ bits. 6.18 LTS took 0x00800000 for
+    # PF_NO_NOTIFY_SIGNAL (no_notify_signal_save()), so PF__HOLE__00800000 is gone (test-72's first
+    # build: mm_osvelte and the four modules that need it did not build) -- and sharing the bit
+    # would set and clear the kernel's flag. Its boost flag moves to 0x40000000, the one free bit
+    # left: 0x01000000 and 0x02000000 are its other two (PF_SHRINK_ANON shared with hybridswap)
+    ("mm_osvelte/common.h",
+     "#define PF_MEMALLOC_BOOST\tPF__HOLE__00800000\n",
+     "#define PF_MEMALLOC_BOOST\tPF__HOLE__40000000\t/* op13: 0x00800000 is the kernel's in 6.18 LTS (scripts/oplus_fix.py) */\n"),
     # osml_monitor's polling thread idles in an uninterruptible sleep while monitoring is off: the
     # hung task detector reported it every 2 minutes and it counted in the load average (test-70).
     # Interruptible, as OnePlus' later copy of the same loop (oplus_slc/osml.c) idles; a kthread gets
@@ -861,6 +869,59 @@ EDITS = [
      "#if 0\nstatic int nxp_nfc_get_gpio_value(struct device_node *np, int *gpio_value)\n",
      "#if 1\t/* op13: OnePlus' ID-GPIO readers, used again (scripts/oplus_fix.py) */\n"
      "static int nxp_nfc_get_gpio_value(struct device_node *np, int *gpio_value)\n"),
+    # GSI (IPA's DMA engine): an error the hardware logs against a channel or event ring goes to the
+    # error callback of the one allocated there -- with none allocated, a call through NULL. test-72
+    # panicked so at 12.7 s, as the modem's data pipes came up: "err_type=2 ee=0 idx=0 code=1"
+    # (an invalid TRE on channel 0, USB_PROD on IPA 5.5, which nothing had opened), then
+    # gsi_handle_glob_err jumped to its empty err_cb. The error is logged and left there
+    ("msm/gsi/gsi.c",
+     "\t\tch->props.err_cb(&chan_notify);\n",
+     "\t\tif (ch->props.err_cb)\t/* op13: none on a channel not allocated (scripts/oplus_fix.py) */\n"
+     "\t\t\tch->props.err_cb(&chan_notify);\n"
+     "\t\telse\n\t\t\tGSIERR(\"ch %u not allocated: error 0x%x ignored\\n\", log->virt_idx, err);\n"),
+    ("msm/gsi/gsi.c",
+     "\t\tev->props.err_cb(&evt_notify);\n",
+     "\t\tif (ev->props.err_cb)\t/* op13: none on a ring not allocated (scripts/oplus_fix.py) */\n"
+     "\t\t\tev->props.err_cb(&evt_notify);\n"
+     "\t\telse\n\t\t\tGSIERR(\"ev %u not allocated: error 0x%x ignored\\n\", log->virt_idx, err);\n"),
+    # datarmnet-ext, the OnePlus 13's own copy (obfuscated; the reference's rules in k618_tp_fix.py
+    # only match the OnePlus 15's plain source): rmnet_shs and rmnet_perf failed to build and the
+    # OnePlus 15's were shipped instead (every build up to test-78) -- an rmnet_shs whose /proc/shs has
+    # only rmnet_shs_global, while the stock shsusrd maps rmnet_shs_caps/flows/fflows/netdev and so
+    # reconnected for ever. Line breaks kept. From walunt236/op13_kernel_6.18 (a4b0ea7, rmnet_shs)
+    # softnet_data's atomic_t dropped is struct numa_drop_counters drop_counters since 6.18, written
+    # through numa_drop_add() as net/core/dev.c does
+    ("datarmnet-ext/shs/rmnet_shs_main.c",
+     "rps_input_queue_head_incr(DATARMNETe95ad852b4);atomic_inc(&DATARMNETe95ad852b4->\ndropped);",
+     "rps_input_queue_head_incr(DATARMNETe95ad852b4);numa_drop_add(&DATARMNETe95ad852b4->\ndrop_counters,1);"),
+    # the established-socket lookups lost their hashinfo argument in 6.18: the netns carries the table
+    ("datarmnet-ext/perf/rmnet_perf_tcp.c",
+     "inet_lookup_established(net,&tcp_hashinfo,DATARMNET3396919a68->",
+     "inet_lookup_established(net,DATARMNET3396919a68->"),
+    ("datarmnet-ext/perf/rmnet_perf_tcp.c",
+     "__inet6_lookup_established(net,&\ntcp_hashinfo,&DATARMNET3396919a68->",
+     "__inet6_lookup_established(net,\n&DATARMNET3396919a68->"),
+    # more of the OnePlus 13's own that failed on 6.18 and were replaced by the OnePlus 15's
+    # (walunt236/op13_kernel_6.18, f522388):
+    # mm_osvelte: do_send_sig_info is not exported on 6.18 -- and the OnePlus 13's zram_opt, uxmem_opt
+    # and others link against this mm_osvelte, so the OnePlus 15's mixed the two trees. kill_pid() on
+    # the thread group with priv=1 reaches do_send_sig_info(..., PIDTYPE_TGID) the same way
+    ("mm_osvelte/lowmem-dbg.c",
+     "\t\tdo_send_sig_info(SIGABRT, SEND_SIG_PRIV, bad_process, PIDTYPE_TGID);\n",
+     "\t\t/* op13: do_send_sig_info is not exported on 6.18; the same TGID-wide, privileged send */\n"
+     "\t\tkill_pid(task_tgid(bad_process), SIGABRT, 1);\n"),
+    # shutdown_detect: the OnePlus 15's lacks the 102/103 trigger commands, the restore of the last
+    # shutdown record and the high-temperature-aging guard. No bd_inode since 6.10: bd_mapping's host
+    # is the block device's inode (as the OnePlus 15's 6.12 copy has it, which is left alone)
+    ("shutdown_detect/shutdown_detect.c",
+     "\tdev_map_file.f_mapping = bdev->bd_inode->i_mapping;\n"
+     "\tdev_map_file.f_flags = O_DSYNC | __O_SYNC | O_NOATIME;\n"
+     "\tdev_map_file.f_inode = bdev->bd_inode;\n",
+     "\t/* op13: no bd_inode since 6.10 -- the bdev inode is bd_mapping's host */\n"
+     "\tdev_map_file.f_mapping = bdev->bd_mapping->host->i_mapping;\n"
+     "\tdev_map_file.f_flags = O_DSYNC | __O_SYNC | O_NOATIME;\n"
+     "\tdev_map_file.f_inode = bdev->bd_mapping->host;\n",
+     "bdev_file_open_by_dev(dev, BLK_OPEN_READ | BLK_OPEN_WRITE | BLK_OPEN_EXCL, THIS_MODULE, NULL)"),
 ]
 
 

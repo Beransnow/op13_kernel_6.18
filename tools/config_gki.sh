@@ -32,16 +32,49 @@ for c in $GKI_MODS; do args="$args -m $c"; done
 # (init/Kconfig), and with Rust go ashmem -- Android's, in Rust since 6.12 -- and the Rust binder
 # module; genksyms here had turned all three off (olddefconfig, silently). SHA-256 module
 # signatures: hosts with a strict crypto policy (RHEL 9) refuse to make SHA-1 ones.
-# KernelSU (BakaSU, tools/prep_common.sh) built in, with its tracepoint syscall hooks.
+# KernelSU is not built in (scripts/build_ksu_lkm.sh builds the official one as a module).
+# tmpfs with extended attributes and ACLs: KernelSU's meta modules build their overlays on tmpfs (both off in gki_defconfig and on the stock kernel).
+# CMDLINE_EXTEND: gki_defconfig's own command line (kvm-arm.mode=protected, bootconfig, ...) stays,
+# with the boot image's and the bootloader's after it; otherwise the bootloader's replaced it, and a
+# flashed image lost it (JlANBA/op13_kernel_6.18, 5bfd0de).
+# HWMON and CORESIGHT off, PID_IN_CONTEXTIDR on, as 6.18.32's gki_defconfig had them and the
+# stock 6.6 kernel does: the hardware-monitoring core and Qualcomm's CoreSight drivers are SoC
+# modules here (hwmon.ko, coresight*.ko: the phone's vendor_dlkm list loads them, scripts/soc_fix.py
+# builds hwmon.c). android17-6.18-lts' gki_defconfig builds HWMON in and the kernel's CoreSight as
+# modules: duplicate exports for the SoC's hwmon and two coresight.ko.
 $C/scripts/config --file "$O/.config" $args -d STATIC_USERMODEHELPER \
 	-e DEBUG_INFO_BTF -e MODULE_ALLOW_BTF_MISMATCH -e MEMCG_V1 \
 	-e RUST -e GENDWARFKSYMS -d MODULE_SIG_SHA1 -e MODULE_SIG_SHA256 --set-val LOG_BUF_SHIFT 18 \
-	-e KSU -e KSU_TRACEPOINT_HOOK \
+	-d HWMON -d CORESIGHT -e PID_IN_CONTEXTIDR -e CMDLINE_EXTEND -e TMPFS_XATTR -e TMPFS_POSIX_ACL \
 	--set-str LOCALVERSION "$KNAME" -d LOCALVERSION_AUTO
+# The performance tuning's configuration (perf/gki.conf, OP13_PERF=1, the default): ThinLTO among
+# it, and with it MODVERSIONS off (GENDWARFKSYMS reads DWARF from objects LTO leaves as bitcode) and
+# module BTF off -- so neither GENDWARFKSYMS nor MODULE_ALLOW_BTF_MISMATCH is checked then
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+PERF=${OP13_PERF:-1}
+PERF_SW=
+[ "$PERF" = 1 ] && PERF_SW=$(grep -vE '^[[:space:]]*(#|$)' "$ROOT/perf/gki.conf" | tr '\n' ' ')
+[ -n "$PERF_SW" ] && $C/scripts/config --file "$O/.config" $PERF_SW
 $M olddefconfig >> "$O/../gki-config.log" 2>&1
-for c in MEMCG_V1 RUST ASHMEM GENDWARFKSYMS DEBUG_INFO_DWARF5 DEBUG_INFO_BTF MODULE_ALLOW_BTF_MISMATCH MODULE_SIG_SHA256 KSU KSU_TRACEPOINT_HOOK; do
+CHECK="MEMCG_V1 RUST ASHMEM GENDWARFKSYMS DEBUG_INFO_DWARF5 DEBUG_INFO_BTF MODULE_ALLOW_BTF_MISMATCH MODULE_SIG_SHA256 CMDLINE_EXTEND TMPFS_XATTR TMPFS_POSIX_ACL"
+[ "$PERF" = 1 ] && CHECK=$(echo " $CHECK " | sed -e 's/ GENDWARFKSYMS / /' -e 's/ MODULE_ALLOW_BTF_MISMATCH / /')
+for c in $CHECK; do
 	grep -q "^CONFIG_$c=y" "$O/.config" || { echo "config_gki: CONFIG_$c did not take"; exit 1; }
 done
+if [ "$PERF" = 1 ]; then
+	# every switch that did not take, then stop
+	bad=$(grep -vE '^[[:space:]]*(#|$)' "$ROOT/perf/gki.conf" | while read -r op name val; do
+		case "$op" in
+		-e) grep -q "^CONFIG_$name=y" "$O/.config" ;;
+		-d) ! grep -qE "^CONFIG_$name=[ym]" "$O/.config" ;;
+		--set-val) grep -qx "CONFIG_$name=$val" "$O/.config" ;;
+		--set-str) grep -qx "CONFIG_$name=\"$val\"" "$O/.config" ;;
+		esac || echo "$op $name $val ($(grep -E "^(# )?CONFIG_$name[= ]" "$O/.config" || echo "not in .config"))"
+	done)
+	[ -z "$bad" ] || { echo "config_gki: perf/gki.conf: did not take:"; echo "$bad"; exit 1; }
+fi
+grep -q '^CONFIG_CMDLINE=".*kvm-arm.mode=protected.*bootconfig' "$O/.config" \
+	|| { echo "config_gki: gki_defconfig's command line is gone: $(grep '^CONFIG_CMDLINE=' "$O/.config")"; exit 1; }
 for c in $GKI_MODS; do
 	grep -q "^CONFIG_$c=m" "$O/.config" || { echo "config_gki: CONFIG_$c did not take"; exit 1; }
 done
@@ -49,4 +82,8 @@ for c in $GKI_SELECTED; do
 	grep -qE "^CONFIG_$c=[ym]" "$O/.config" || { echo "config_gki: CONFIG_$c did not take"; exit 1; }
 done
 grep -q '^# CONFIG_STATIC_USERMODEHELPER is not set' "$O/.config" || { echo "config_gki: STATIC_USERMODEHELPER still on"; exit 1; }
-echo "config_gki: ok ($(grep '^CONFIG_MODULE_SIG_HASH' "$O/.config"))"
+for c in HWMON CORESIGHT; do
+	grep -q "^# CONFIG_$c is not set" "$O/.config" || { echo "config_gki: CONFIG_$c still on"; exit 1; }
+done
+grep -q '^CONFIG_PID_IN_CONTEXTIDR=y' "$O/.config" || { echo "config_gki: CONFIG_PID_IN_CONTEXTIDR did not take"; exit 1; }
+echo "config_gki: ok ($(grep '^CONFIG_MODULE_SIG_HASH' "$O/.config")$([ "$PERF" = 1 ] && echo ", perf/gki.conf: $(grep -cvE '^[[:space:]]*(#|$)' "$ROOT/perf/gki.conf") switches"))"

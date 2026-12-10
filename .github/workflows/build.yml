@@ -1,18 +1,19 @@
 name: build
 
+# Started by hand only (gh workflow run build.yml --ref <branch>): every build is tested from dev,
+# and main only gets what was already built and tested there, so a push to main building it again
+# was a second, identical build at every release merge
 on:
-  push:
-    branches: [main]
-    # files the build does not read: docs, repo settings and the phone-side helpers (a push that
-    # changes only these builds nothing; one that also changes anything else builds as usual)
-    paths-ignore:
-      - '**.md'
-      - 'LICENSE'
-      - '.gitignore'
-      - '.gitattributes'
-      - 'tools/heat.sh'
-      - 'tools/remote_payload.py'
   workflow_dispatch:
+    inputs:
+      logger:
+        description: Bring-up logger (RAM log, boot deadline, held restarts; tools/prep_common.sh)
+        type: boolean
+        default: false
+      perf:
+        description: Performance tuning (perf/, tools/perf_tune.py; from walunt236/op13_kernel_6.18)
+        type: boolean
+        default: true
 
 concurrency:
   group: build-${{ github.ref }}
@@ -26,6 +27,9 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 9G
       CCACHE_COMPRESS: 'true'
+      OP13_LOGGER: ${{ inputs.logger && '1' || '0' }}
+      OP13_PERF: ${{ inputs.perf && '1' || '0' }}
+      OP13_LTO_JOBS: '2'
     steps:
       - uses: actions/checkout@v4
 
@@ -36,6 +40,16 @@ jobs:
           sudo docker image prune -af > /dev/null || true
           df -h /
 
+      # ThinLTO's link of the whole kernel (perf/gki.conf) outgrew the runner's 16 GB: it was killed
+      # ("lost communication", test-79's first full build). 16 GB of swap, and the link's parallel
+      # jobs capped (OP13_LTO_JOBS, tools/perf_tune.py)
+      - name: Swap
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 16G /mnt/op13.swap && sudo chmod 600 /mnt/op13.swap
+          sudo mkswap -q /mnt/op13.swap && sudo swapon /mnt/op13.swap
+          free -h
+
       - name: Restore host tools (pahole, bindgen)
         uses: actions/cache@v4
         with:
@@ -44,8 +58,9 @@ jobs:
 
       - name: Host packages
         run: |
-          # LLVM 22 from apt.llvm.org: the major Android builds android17-6.18 with (its pinned
-          # clang-r584948c is 22.0.1, build.config.constants); Ubuntu 24.04 only has up to 19, and
+          # LLVM 22 from apt.llvm.org: the major Android built android17-6.18 with (its pinned
+          # clang-r584948c is 22.0.1; the LTS branch moved to r596125, build.config.constants -- the
+          # kernel builds with either, and every module is ours); Ubuntu 24.04 only has up to 19, and
           # googlesource serves the r584948c archive too slowly for every run (a54c64a)
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list > /dev/null
@@ -132,6 +147,13 @@ jobs:
         continue-on-error: true
         run: bash scripts/build_bootimg.sh
 
+      # the official KernelSU as a module for this kernel (scripts/build_ksu_lkm.sh), released with
+      # the image
+      - name: KernelSU module
+        id: ksulkm
+        continue-on-error: true
+        run: bash scripts/build_ksu_lkm.sh
+
       - name: Save ccache
         if: always()
         uses: actions/cache/save@v4
@@ -144,6 +166,8 @@ jobs:
         run: |
           ccache -s || true
           mkdir -p dist/gki dist/soc dist/logs
+          # the KernelSU module that stops ColorOS' HMBird manager (tools/ksu-hmbird-off)
+          (cd tools/ksu-hmbird-off && zip -qr ../../dist/op13-hmbird-off.zip .) || true
           cp out/gki/arch/arm64/boot/Image out/gki/.config out/gki/Module.symvers \
             out/gki/include/config/kernel.release dist/gki/ 2>/dev/null || true
           [ -d out/gki-staging ] && cp -r out/gki-staging dist/gki/ || true
@@ -165,6 +189,8 @@ jobs:
           cp out/*.log out/*.txt dist/logs/ 2>/dev/null || true
           cp out/soc-kconfig/.config dist/logs/soc.config 2>/dev/null || true
           cp out/boot/*.img dist/ 2>/dev/null || true
+          cp out/ksu-lkm/android17-6.18_kernelsu.ko dist/ 2>/dev/null || true
+          cp out/ksu-lkm/*.log dist/logs/ 2>/dev/null || true
           cp out/boot/*.txt out/boot/*.log out/boot/depmod.err dist/logs/ 2>/dev/null || true
           cp -r out/boot/stage/rd/lib/modules dist/layer-modules 2>/dev/null && rm -f dist/layer-modules/*.ko || true
           echo "soc modules: $(ls dist/soc/*.ko 2>/dev/null | wc -l), techpack modules: $(ls dist/tp/*.ko 2>/dev/null | wc -l)"
@@ -176,3 +202,25 @@ jobs:
           name: op13-618-${{ github.run_number }}
           path: dist/
           retention-days: 14
+
+      # The build steps above go on after a failure (continue-on-error), so the rest still builds and
+      # the logs are uploaded -- which alone marks the run green whatever failed (run 46434057203:
+      # no SoC module and no image, "success"). The run fails here if any of them failed, or if
+      # there is no boot-full.img. (A good build has no failed step: modules that do not build are
+      # dropped inside the steps.)
+      - name: Result
+        if: always()
+        run: |
+          fail=
+          for s in "SoC modules=${{ steps.soc.outcome }}" "techpack modules=${{ steps.tp.outcome }}" \
+              "OnePlus boot modules=${{ steps.oplus.outcome }}" "OnePlus extra modules=${{ steps.extra.outcome }}" \
+              "OnePlus drivers and WALT=${{ steps.vendor.outcome }}" "display driver=${{ steps.display.outcome }}" \
+              "boot image=${{ steps.bootimg.outcome }}" "KernelSU module=${{ steps.ksulkm.outcome }}"; do
+            [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
+          done
+          [ -f dist/boot-full.img ] || { echo "::error::no boot-full.img"; fail=1; }
+          [ -f dist/android17-6.18_kernelsu.ko ] || { echo "::error::no android17-6.18_kernelsu.ko"; fail=1; }
+          # no OnePlus driver silently from the OnePlus 15 tree unless reviewed (scripts/check_op15_fallback.sh)
+          bash scripts/check_op15_fallback.sh || fail=1
+          [ -z "$fail" ] && echo "every step built; boot-full.img is there"
+          [ -z "$fail" ]

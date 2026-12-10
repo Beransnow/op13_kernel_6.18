@@ -299,6 +299,13 @@ jobs:
         continue-on-error: true
         run: bash scripts/build_vendor.sh
 
+      # pass 1 里 op13 版编译失败、被 pass 2 静默换成 op15 版的模块：未核对的回退在 Result 里判失败
+      - name: op13 → op15 回退检查
+        id: fallback
+        if: inputs.mode == 'full'
+        continue-on-error: true
+        run: bash opt/check_op15_fallback.sh out/vendor-log/summary.txt
+
       - name: Display driver (the OnePlus 13's, with OnePlus' extension)
         id: display
         if: inputs.mode == 'full'
@@ -447,7 +454,7 @@ jobs:
         run: |
           set +e
           fail=
-          require_all=("GKI kernel=${{ steps.gki.outcome }}" "SoC modules=${{ steps.soc.outcome }}" "techpack modules=${{ steps.tp.outcome }}" "OnePlus boot modules=${{ steps.oplus.outcome }}" "OnePlus extra modules=${{ steps.extra.outcome }}" "OnePlus drivers and WALT=${{ steps.vendor.outcome }}" "display driver=${{ steps.display.outcome }}")
+          require_all=("GKI kernel=${{ steps.gki.outcome }}" "SoC modules=${{ steps.soc.outcome }}" "techpack modules=${{ steps.tp.outcome }}" "OnePlus boot modules=${{ steps.oplus.outcome }}" "OnePlus extra modules=${{ steps.extra.outcome }}" "OnePlus drivers and WALT=${{ steps.vendor.outcome }}" "op13 → op15 fallback check=${{ steps.fallback.outcome }}" "display driver=${{ steps.display.outcome }}")
           require_gki=("GKI kernel=${{ steps.gki.outcome }}")
           case "${{ inputs.mode }}" in
             full)

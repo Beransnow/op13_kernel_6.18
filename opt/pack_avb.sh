@@ -21,12 +21,17 @@ AVBTOOL=$TOOLS/avbtool.py
 KEY=$TOOLS/testkey_rsa4096.pem
 if [ ! -s "$AVBTOOL" ]; then
     info "下载 AOSP avbtool.py ..."
-    curl -fsSL "https://android.googlesource.com/platform/external/avb/+/refs/heads/main/avbtool.py?format=TEXT" | base64 -d > "$AVBTOOL"
+    # 先落临时文件并做语法校验再改名：下载/解码中断时不留下半截 avbtool.py（-s 判定会一直信任它）
+    curl -fsSL "https://android.googlesource.com/platform/external/avb/+/refs/heads/main/avbtool.py?format=TEXT" \
+        | base64 -d > "$AVBTOOL.tmp"
+    python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$AVBTOOL.tmp" || { rm -f "$AVBTOOL.tmp"; echo "pack_avb: avbtool.py 下载内容无效" >&2; exit 1; }
+    mv -f "$AVBTOOL.tmp" "$AVBTOOL"
 fi
 if [ ! -s "$KEY" ]; then
     info "生成一次性 RSA4096 测试私钥 ..."
-    openssl genrsa -out "$KEY" 4096 2>/dev/null
-    chmod 600 "$KEY"
+    # umask 077：私钥从创建起就只对本用户可读；同样先写临时文件，避免半截私钥
+    ( umask 077 && openssl genrsa -out "$KEY.tmp" 4096 2>/dev/null )
+    mv -f "$KEY.tmp" "$KEY"
 fi
 
 # ---- 裸包体积门禁（< 94 MiB，boot 分区 96 MiB 留 2 MiB AVB 余量）----

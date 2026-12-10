@@ -17,14 +17,19 @@ CONF=$ROOT/opt/avb-props.conf
 # ---- avbtool / 测试密钥 ----
 TOOLS=${AVB_TOOLS:-/home/dev/k618/avb_pack}
 mkdir -p "$TOOLS"
-AVBTOOL=$TOOLS/avbtool.py
+# avbtool 锁定到 platform/external/avb 的固定提交并校验 SHA256（avbtool 1.3.0），文件名带提交号：
+# 换版本时改这两行即可，旧缓存不会被误用
+AVB_REV=761178607206f4cb2af79ed9eec52d8cbd814adb
+AVB_SHA256=e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b
+AVBTOOL=$TOOLS/avbtool-${AVB_REV:0:12}.py
 KEY=$TOOLS/testkey_rsa4096.pem
-if [ ! -s "$AVBTOOL" ]; then
-    info "下载 AOSP avbtool.py ..."
-    # 先落临时文件并做语法校验再改名：下载/解码中断时不留下半截 avbtool.py（-s 判定会一直信任它）
-    curl -fsSL "https://android.googlesource.com/platform/external/avb/+/refs/heads/main/avbtool.py?format=TEXT" \
+if [ ! -s "$AVBTOOL" ] || [ "$(sha256sum "$AVBTOOL" | cut -d' ' -f1)" != "$AVB_SHA256" ]; then
+    info "下载 AOSP avbtool.py（avb@${AVB_REV:0:12}）..."
+    # 先落临时文件、校验 SHA256 再改名：下载/解码中断或内容被替换时不会留下可用的坏文件
+    curl -fsSL "https://android.googlesource.com/platform/external/avb/+/$AVB_REV/avbtool.py?format=TEXT" \
         | base64 -d > "$AVBTOOL.tmp"
-    python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$AVBTOOL.tmp" || { rm -f "$AVBTOOL.tmp"; echo "pack_avb: avbtool.py 下载内容无效" >&2; exit 1; }
+    [ "$(sha256sum "$AVBTOOL.tmp" | cut -d' ' -f1)" = "$AVB_SHA256" ] \
+        || { rm -f "$AVBTOOL.tmp"; echo "pack_avb: avbtool.py SHA256 不符（avb@$AVB_REV）" >&2; exit 1; }
     mv -f "$AVBTOOL.tmp" "$AVBTOOL"
 fi
 if [ ! -s "$KEY" ]; then

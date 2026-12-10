@@ -1,6 +1,7 @@
-# OnePlus 13 · Linux 6.18 · kbuild-618 本地专属编译（手动触发；不参与上游 CI）
-# Phase 0.5：所有构建期改动由 opt/apply.sh 注入，上游 scripts/ tools/ 在 if: always() 步骤还原，
-# 保证与 upstream/main 零差异；96 MiB AVB 直刷镜像由 opt/pack_avb.sh 产出。
+# OnePlus 13 · Linux 6.18 · kbuild-618 本地专属编译（手动触发；自托管 runner）
+# 以上游 palazik/op13_kernel_6.18 为基础：性能层 perf/（OP13_PERF=1）、zstd 驱动层、op13 驱动修复都来自上游。
+# fork 专属部分（内置 KernelSU、NoMount、模块裁剪、kernel_suffix、构建提速、修复落地检查）由 opt/apply.sh
+# 在构建期注入，上游 scripts/ tools/ 在 if: always() 步骤还原；96 MiB AVB 直刷镜像由 opt/pack_avb.sh 产出。
 name: OnePlus 13 6.18 本地编译
 
 on:
@@ -47,6 +48,11 @@ jobs:
       JOBS: ${{ inputs.jobs }}
       LC_ALL: C.UTF-8
       DAILY_MODE: ${{ inputs.daily_mode }}
+      # 上游开关：性能层常开；daily_mode=false 等于上游的 bring-up logger（挂起重启、开机期限、panic=0）
+      OP13_PERF: '1'
+      OP13_LOGGER: ${{ inputs.daily_mode && '0' || '1' }}
+      # ThinLTO 后端并发上限（tools/perf_tune.py）；与之前 opt/ 的 12 线程一致
+      OP13_LTO_JOBS: '12'
       KERNEL_SUFFIX: ${{ inputs.kernel_suffix || 'oneplus13-4k-aosp17' }}
     steps:
       # clean: false —— 保留热工作区里的 src/、ref_8550/ 与 out/
@@ -118,9 +124,9 @@ jobs:
             cp -a "$FROZEN/gki/dot-config" out/gki/.config 2>/dev/null || true
           fi
           [ -d out/vendormods ] || { echo "::error::gki_only 需要先跑一次 full 或提供 /home/dev/k618/frozen-mods-61832：缺少 out/vendormods"; exit 1; }
-          [ "$(git -C src/KernelSU remote get-url origin 2>/dev/null || true)" = "https://github.com/tiann/KernelSU.git" ] \
-            || { echo "::error::gki_only 需要先跑一次 full：src/KernelSU 不是官方 tiann/KernelSU"; exit 1; }
-          echo "gki_only 预检通过：src/common、src/nomount、out/vendormods、官方 KernelSU 均在位"
+          [ -f src/KernelSU-LKM/kernel/Kbuild ] \
+            || { echo "::error::gki_only 需要先跑一次 full：缺少 src/KernelSU-LKM（scripts/fetch.sh）"; exit 1; }
+          echo "gki_only 预检通过：src/common、src/nomount、out/vendormods、src/KernelSU-LKM 均在位"
       - name: 拉取锁死源码 + Rust 门禁
         if: inputs.mode == 'full'
         run: |
@@ -142,18 +148,7 @@ jobs:
             rm -rf out dist
             git -C src/soc clean -fdq 2>/dev/null || true
           fi
-          # 上次 full 留下的是 tiann/KernelSU：fetch.sh 会在它里面 checkout BakaSU 专有提交而失败
-          # （scripts/ 须与上游零差异，不能改 fetch.sh）。先挪开，fetch.sh 跑完再放回，
-          # 下一步“官方 tiann/KernelSU 切换步骤”只需增量 fetch。
-          KSU_TIANN=https://github.com/tiann/KernelSU.git
-          if [ ! -d src/KernelSU.tiann ] && [ "$(git -C src/KernelSU remote get-url origin 2>/dev/null || true)" = "$KSU_TIANN" ]; then
-            mv src/KernelSU src/KernelSU.tiann
-          fi
           bash scripts/fetch.sh
-          if [ -d src/KernelSU.tiann ]; then
-            rm -rf src/KernelSU
-            mv src/KernelSU.tiann src/KernelSU
-          fi
 
           # NoMount 内置 VFS 路径重定向源码（幂等拉取，锁死 commit；opt/apply.sh 注入 fs/nomount 链接）
           NOMOUNT_URL=https://github.com/maxsteeel/nomount.git
@@ -170,40 +165,22 @@ jobs:
           PATH="/usr/lib/llvm-22/bin:$PATH" LIBCLANG_PATH=/usr/lib/llvm-22/lib \
             make -C src/common ARCH=arm64 LLVM=1 LLVM_IAS=1 rustavailable
 
-      # 官方原版 tiann/KernelSU（杜绝 BakaSU 混入；origin/HEAD 硬断言 + GITHUB_STEP_SUMMARY 留证）
-      - name: 官方 tiann/KernelSU 切换步骤
-        if: inputs.mode == 'full'
+      # 内置 KernelSU：源码是上游 scripts/fetch.sh 锁定的 tiann/KernelSU（src/KernelSU-LKM），opt/apply.sh 接入 drivers/kernelsu
+      - name: 内置 KernelSU 版本记录
+        if: inputs.mode == 'full' || inputs.mode == 'gki_only'
         run: |
           set -euo pipefail
-          KSU_ORIGIN=https://github.com/tiann/KernelSU.git
-          cur=$(git -C src/KernelSU remote get-url origin 2>/dev/null || true)
-          if [ -d src/KernelSU/.git ] && [ "$cur" != "$KSU_ORIGIN" ]; then
-            echo "现有 src/KernelSU origin 非 tiann/KernelSU（$cur），删除重建"
-            rm -rf src/KernelSU
-          fi
-          if [ ! -d src/KernelSU/.git ]; then
-            git clone --filter=blob:none "$KSU_ORIGIN" src/KernelSU
-          else
-            git -C src/KernelSU remote set-url origin "$KSU_ORIGIN" 2>/dev/null || true
-            git -C src/KernelSU fetch --tags --unshallow origin main 2>/dev/null \
-              || git -C src/KernelSU fetch --tags origin main
-            git -C src/KernelSU reset --hard FETCH_HEAD
-          fi
-          # 硬断言：origin 必须是 tiann/KernelSU，且 HEAD 提交信息非空
-          [ "$(git -C src/KernelSU remote get-url origin)" = "$KSU_ORIGIN" ] \
-            || { echo "::error::src/KernelSU origin 不是 tiann/KernelSU"; exit 1; }
-          [ -n "$(git -C src/KernelSU log -1 --format=%s)" ] \
-            || { echo "::error::src/KernelSU HEAD 提交信息为空"; exit 1; }
-          KSU_COMMIT=$(git -C src/KernelSU rev-parse --short HEAD)
-          KSU_TAG=$(git -C src/KernelSU describe --tags --abbrev=0 2>/dev/null || echo '(none)')
-          KSU_COUNT=$(git -C src/KernelSU rev-list --count HEAD)
-          KSU_VERSION=$((30000 + KSU_COUNT))
-          echo "原版 KernelSU: commit=$KSU_COMMIT tag=$KSU_TAG rev-list-count=$KSU_COUNT KSU_VERSION=$KSU_VERSION"
+          [ "$(git -C src/KernelSU-LKM remote get-url origin)" = "https://github.com/tiann/KernelSU.git" ] \
+            || { echo "::error::src/KernelSU-LKM origin 不是 tiann/KernelSU"; exit 1; }
+          KSU_COMMIT=$(git -C src/KernelSU-LKM rev-parse --short HEAD)
+          KSU_TAG=$(git -C src/KernelSU-LKM describe --tags --abbrev=0 2>/dev/null || echo '(none)')
+          KSU_VERSION=$((30000 + $(git -C src/KernelSU-LKM rev-list --count HEAD)))
+          echo "内置 KernelSU: tiann $KSU_COMMIT（tag $KSU_TAG，KSU_VERSION=$KSU_VERSION）"
           {
             echo '### 内置 KernelSU'
-            echo "- 官方 tiann/KernelSU: $KSU_COMMIT（最新 tag $KSU_TAG，KSU_VERSION=$KSU_VERSION）"
+            echo "- tiann/KernelSU $KSU_COMMIT（tag $KSU_TAG，KSU_VERSION=$KSU_VERSION），编进内核（drivers/kernelsu）"
           } >> "$GITHUB_STEP_SUMMARY"
-      # 纯净源码树：保证 prep_common.sh（本仓 opt 补丁注入的 3042e1b）每次幂等应用，不影响 ccache 命中
+
       - name: src/common 纯净工作树（mode=full||gki_only）
         if: inputs.mode == 'full' || inputs.mode == 'gki_only'
         run: |
@@ -213,7 +190,7 @@ jobs:
             git -C src/common clean -fdq
           fi
 
-      # 所有构建期注入集中在这里：opt/patches/*.patch、env.sh 时间戳、config_gki.sh（KSU+CMDLINE+opt/gki.conf）、
+      # fork 专属的构建期注入集中在这里（opt/apply.sh → opt/apply_inject.py）：config_gki.sh（opt/gki.conf：KSU、NOMOUNT）、
       # build_bootimg.sh（daily CMDLINE / 死模块裁剪 / ZSTD / 直刷裸包）。always() 步骤 git checkout -- scripts/ tools/ 还原。
       - name: 构建期注入 opt/apply.sh
         run: |
@@ -312,7 +289,7 @@ jobs:
         id: fallback
         if: inputs.mode == 'full'
         continue-on-error: true
-        run: bash opt/check_op15_fallback.sh out/vendor-log/summary.txt
+        run: bash scripts/check_op15_fallback.sh out/vendor-log/summary.txt
 
       - name: Display driver (the OnePlus 13's, with OnePlus' extension)
         id: display
@@ -320,13 +297,13 @@ jobs:
         continue-on-error: true
         run: bash scripts/build_display.sh
 
-      # 两种模式都执行：Boot image（含 boot-full.img 与空 header cmdline 的 boot-full-flash.img）
+      # 两种模式都执行：Boot image（boot-full.img：zstd 驱动层，header 带 cmdline；AVB 直刷包以它为输入）
       - name: Boot image
         id: bootimg
         run: |
           set -euo pipefail
           bash scripts/build_bootimg.sh
-          ls -l out/boot/boot-full.img out/boot/boot-full-flash.img
+          ls -l out/boot/boot-full.img
 
       # QEMU 12 秒虚拟开机预检：只校对极早期崩溃与 initramfs 挂根，不依赖真机
       - name: QEMU 虚拟开机预检
@@ -399,7 +376,8 @@ jobs:
             out/gki/include/config/kernel.release dist/gki/ 2>/dev/null || true
           [ -d out/gki-staging ] && cp -r out/gki-staging dist/gki/ || true
           cp -f out/boot/boot-full.img dist/ 2>/dev/null || true
-          cp -f out/boot/boot-full-flash.img dist/ 2>/dev/null || true
+          # 上游的 KernelSU 模块：ColorOS 的 HMBird 管理器在 6.18 上反复崩溃，此模块让它停下（KernelSU 管理器里安装）
+          (cd tools/ksu-hmbird-off && zip -qr ../../dist/op13-hmbird-off.zip .) || true
           cp -f out/boot/boot-full-flash-avb.img dist/ 2>/dev/null || true
           cp -f out/boot/*.txt out/boot/*.log out/boot/*.info out/boot/*.sha256 dist/logs/ 2>/dev/null || true
           cp -r out/boot/full dist/logs/full-lists 2>/dev/null || true
@@ -423,7 +401,6 @@ jobs:
           else
             mkdir -p /home/dev/k618/out-latest
             cp -f out/boot/boot-full.img /home/dev/k618/out-latest/ 2>/dev/null || true
-            cp -f out/boot/boot-full-flash.img /home/dev/k618/out-latest/ 2>/dev/null || true
             cp -f out/boot/boot-full-flash-avb.img /home/dev/k618/out-latest/ 2>/dev/null || true
             cp -f out/gki/.config /home/dev/k618/out-latest/gki.config 2>/dev/null || true
             if [ "${{ inputs.mode }}" = "full" ] && [ -f out/full-abi.stamp.pending ]; then
@@ -443,7 +420,7 @@ jobs:
             echo "mode: ${{ inputs.mode }}  daily_mode: ${{ inputs.daily_mode }}"
             echo "kernel_suffix: ${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
             echo '### 体积与 SHA256'
-            for f in out/boot/boot-full.img out/boot/boot-full-flash.img out/boot/boot-full-flash-avb.img; do
+            for f in out/boot/boot-full.img out/boot/boot-full-flash-avb.img; do
               [ -f "$f" ] && awk -v f="$f" -v s="$(stat -c %s "$f")" 'BEGIN{printf "%s: %d B (%.2f MiB)\n", f, s, s/1048576}'
             done
             sha256sum out/boot/boot-full-flash-avb.img 2>/dev/null || true
@@ -454,7 +431,9 @@ jobs:
         with:
           name: android17-${{ steps.collect.outputs.rel }}
           path: |
+            dist/boot-full.img
             dist/boot-full-flash-avb.img
+            dist/op13-hmbird-off.zip
             dist/logs/
             dist/gki/.config
             dist/gki/kernel.release

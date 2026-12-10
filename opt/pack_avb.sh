@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # opt/pack_avb.sh —— 96 MiB boot 分区永久直刷 AVB Hash Footer 封装（读取 opt/avb-props.conf）
-# 输入：out/boot/boot-full-flash.img（mkbootimg --cmdline "" 的裸包）
+# 输入：out/boot/boot-full.img（上游 scripts/build_bootimg.sh 的产物：zstd 驱动层，header 里带 cmdline）
 # 输出：out/boot/boot-full-flash-avb.img（100663296 B）+ .info + .sha256
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -40,7 +40,7 @@ if [ ! -s "$KEY" ]; then
 fi
 
 # ---- 裸包体积门禁（< 94 MiB，boot 分区 96 MiB 留 2 MiB AVB 余量）----
-RAW=out/boot/boot-full-flash.img
+RAW=out/boot/boot-full.img
 OUT=out/boot/boot-full-flash-avb.img
 [ -f "$RAW" ] || { echo "pack_avb: $RAW 不存在（先跑 scripts/build_bootimg.sh）" >&2; exit 1; }
 RAW_SIZE=$(stat -c %s "$RAW")

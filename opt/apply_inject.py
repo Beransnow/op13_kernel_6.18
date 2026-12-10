@@ -1052,6 +1052,14 @@ def patch_build_bootimg():
     if old_relink in s:
         s = s.replace(old_relink, "# [opt] skipped unused boot.img relink (~55s saved)", 1)
         print("[opt] build_bootimg.sh: 跳过 boot.img 的二次 relink（省 ~55 s）")
+    # 末尾的大小/哈希报告仍指向已不生成的 boot.img（只打印 No such file）：改报 boot-full.img
+    old_report = ('ls -la "$B/boot.img" | awk \'{print "build_bootimg: boot.img", $5, "bytes"}\'\n'
+                  'sha256sum "$B/boot.img" | cut -c1-16\n')
+    if old_report in s:
+        s = s.replace(old_report,
+                      'ls -la "$B/boot-full.img" | awk \'{print "build_bootimg: boot-full.img", $5, "bytes"}\'\n'
+                      'sha256sum "$B/boot-full.img" | cut -c1-16\n', 1)
+        print("[opt] build_bootimg.sh: 末尾报告改为 boot-full.img")
 
     if "boot-full-flash.img" not in s:
         anchor = 'relink "$B/initramfs-full.cpio" "$B/boot-full.img"'

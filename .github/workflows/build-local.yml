@@ -142,7 +142,18 @@ jobs:
             rm -rf out dist
             git -C src/soc clean -fdq 2>/dev/null || true
           fi
+          # 上次 full 留下的是 tiann/KernelSU：fetch.sh 会在它里面 checkout BakaSU 专有提交而失败
+          # （scripts/ 须与上游零差异，不能改 fetch.sh）。先挪开，fetch.sh 跑完再放回，
+          # 下一步“官方 tiann/KernelSU 切换步骤”只需增量 fetch。
+          KSU_TIANN=https://github.com/tiann/KernelSU.git
+          if [ ! -d src/KernelSU.tiann ] && [ "$(git -C src/KernelSU remote get-url origin 2>/dev/null || true)" = "$KSU_TIANN" ]; then
+            mv src/KernelSU src/KernelSU.tiann
+          fi
           bash scripts/fetch.sh
+          if [ -d src/KernelSU.tiann ]; then
+            rm -rf src/KernelSU
+            mv src/KernelSU.tiann src/KernelSU
+          fi
 
           # NoMount 内置 VFS 路径重定向源码（幂等拉取，锁死 commit；opt/apply.sh 注入 fs/nomount 链接）
           NOMOUNT_URL=https://github.com/maxsteeel/nomount.git

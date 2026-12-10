@@ -115,7 +115,8 @@ static char *params_for(const char *name)
 			char line[256];
 			size_t l = strcspn(p, "\n");
 
-			if (l >= sizeof(line))
+			/* too long, or too short to be an "options " line: the loop below starts at +8 */
+			if (l >= sizeof(line) || l < 8)
 				continue;
 			memcpy(line, p, l);
 			line[l] = '\0';
@@ -166,6 +167,7 @@ static void load_one(const char *name, unsigned int n, unsigned int total)
 
 	if (!path) {
 		pr_emerg("k618_load: %u/%u %s: no memory\n", n, total, name);
+		kfree(args);
 		return;
 	}
 	pr_emerg("k618_load: %u/%u %s: trying%s%s\n", n, total, name, args ? " with " : "",

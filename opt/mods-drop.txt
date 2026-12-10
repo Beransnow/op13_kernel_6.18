@@ -23,6 +23,9 @@ pinctrl-tuna
 qnoc-kera
 qnoc-tuna
 videocc-tuna
+# tuna 的 TCSR 时钟（原厂 first_stage.load 里有，一加 13 是 sun，用 tcsrcc-sun）；op13 源码在 6.18 上
+# 每次都编不过（TCSR_PCIE_1_CLKREF_EN 未定义），只留下一条 FAILED
+tcsrcc-tuna
 # Phase B: 集成 WiFi 驱动（一加 13 用 PCIe cnss2 + qca_cld3_peach_v2，实机未加载）
 icnss2
 # Phase B-1: 主动禁用的 GKI 模块（避免 build_vendor.sh 报 not built 假红）

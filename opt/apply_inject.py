@@ -946,6 +946,35 @@ def patch_oplus_fix():
     s = s.replace(anchor, anchor[:-2] + ins + "]\n", 1)
     write(rel, s)
     print("[opt] oplus_fix.py: 注入上游 9679077 GSI err_cb 空指针保护 (2 edits)")
+
+def patch_oplus_fix_rmnet_shs():
+    # OnePlus 13 的 datarmnet-ext/shs 是混淆源码，softnet_data 的 dropped 计数在
+    # "atomic_inc(&X->\ndropped);" 处跨行；参考仓库 k618_tp_fix.py 的规则只认 OnePlus 15 的明文写法，
+    # 漏掉后 op13 rmnet_shs 编译失败，build_vendor 静默改用 OnePlus 15 的 rmnet_shs.ko——其
+    # /proc/shs 只有 rmnet_shs_global，原厂 shsusrd 需要的 rmnet_shs_caps/flows/fflows/netdev
+    # 全部缺失，mmap 失败后无限重连。6.18 起该字段是 struct numa_drop_counters drop_counters，
+    # 写法与 net/core/dev.c 相同：numa_drop_add(&sd->drop_counters, 1)。保留换行，行号不变。
+    rel = "scripts/oplus_fix.py"
+    s = read(rel)
+    marker = "op13: rmnet_shs softnet drop_counters"
+    if marker in s:
+        print("[opt] oplus_fix.py: rmnet_shs drop_counters 修复已存在，跳过")
+        return
+    anchor = "EDITS = [\n"
+    if s.count(anchor) != 1:
+        raise SystemExit("[opt] oplus_fix.py: EDITS 起始锚点 count != 1")
+    ins = (
+        '    # ' + marker + ' (opt/apply_inject.py): 6.18 softnet_data.dropped -> drop_counters,\n'
+        '    # OnePlus 13 混淆源码里跨行，参考仓库的规则匹配不到（OnePlus 15 明文版由 tp_fix.py 处理）\n'
+        '    ("datarmnet-ext/shs/rmnet_shs_main.c",\n'
+        '     "rps_input_queue_head_incr(DATARMNETe95ad852b4);atomic_inc(&DATARMNETe95ad852b4->\\n"\n'
+        '     "dropped);",\n'
+        '     "rps_input_queue_head_incr(DATARMNETe95ad852b4);numa_drop_add(&DATARMNETe95ad852b4->\\n"\n'
+        '     "drop_counters,1);"),\n'
+    )
+    s = s.replace(anchor, anchor + ins, 1)
+    write(rel, s)
+    print("[opt] oplus_fix.py: 注入 op13 rmnet_shs softnet drop_counters 修复")
 def patch_build_vendor():
     rel = "scripts/build_vendor.sh"
     s = read(rel)
@@ -1116,6 +1145,7 @@ if __name__ == "__main__":
     patch_phase26_thinlto()
     patch_phase26_tweaks()
     patch_oplus_fix()
+    patch_oplus_fix_rmnet_shs()
     patch_build_vendor()
     patch_build_bootimg()
     print("[opt] apply_inject 完成")

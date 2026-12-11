@@ -36,4 +36,4 @@ if t.count(ANCHOR) != 1:
     sys.exit(f"ksu_rc: {F}: boot-completed anchor found {t.count(ANCHOR)} times")
 with open(F, "w", encoding="utf-8", newline="") as f:
     f.write(t.replace(ANCHOR, ANCHOR + BLOCK, 1))
-print("ksu_rc: KERNEL_SU_RC turns the HMBird manager off when its plugin is missing")
+print("ksu_rc: KERNEL_SU_RC keeps the HMBird manager off (sys.oplus.hmbird.manager.enable back to 0)")

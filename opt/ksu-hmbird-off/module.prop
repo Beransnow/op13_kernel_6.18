@@ -1,6 +1,0 @@
-id=op13_hmbird_off
-name=HMBird manager off (OnePlus 13 6.18 kernel)
-version=v1
-versionCode=1
-author=palazik/op13_kernel_6.18
-description=Stops ColorOS' oplusHmbirdBpfManager, which ColorOS starts on any 6.18 kernel but whose plugin (libhmbirdm.so) the OnePlus 13's ROM does not ship: it crashed every few seconds and kept resetting Android's server-pushed feature flags.

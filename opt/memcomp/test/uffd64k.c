@@ -87,6 +87,11 @@ static int run(int apart, size_t shift, int pageout)
 		madvise(src, LEN, MADV_PAGEOUT);
 	for (size_t o = 0; o < LEN; o += PG)
 		tokens += kind(src + o) == 'T';
+	if (pageout && tokens != LEN / PG) {
+		printf("  MADV_PAGEOUT left %d of %d pages outside memcomp\n", (int)(LEN / PG) - tokens,
+		       (int)(LEN / PG));
+		fails++;
+	}
 	{
 		int busy = 0;
 
@@ -125,28 +130,46 @@ static int run(int apart, size_t shift, int pageout)
 	map[LEN / PG] = 0;
 	/* read every destination byte in a child: a never-filled page blocks in the userfault */
 	pid_t pid = fork();
+	int st = 0, t = 0;
+	pid_t w;
 
+	if (pid < 0) {
+		perror("fork");
+		fails++;
+		goto out;
+	}
 	if (!pid) {
 		for (size_t i = 0; i < LEN; i++)
 			if (dst[i] != pat(i))
 				_exit(2);
 		_exit(0);
 	}
-	int st = 0;
-
-	for (int t = 0; t < 50 && waitpid(pid, &st, WNOHANG) == 0; t++)
+	/* the child is reaped here and nowhere else, and its status is only read after a successful
+	 * wait: a wait that fails is a failure, never a pass (st = 0 would read as "exited 0") */
+	while (t < 50 && !(w = waitpid(pid, &st, WNOHANG))) {
 		usleep(100000);
-	if (waitpid(pid, &st, WNOHANG) == 0) {
+		t++;
+	}
+	if (!w) {
 		kill(pid, SIGKILL);
 		waitpid(pid, &st, 0);
 		printf("  read-back: BLOCKED (a destination page was never filled)\n");
 		fails++;
+	} else if (w < 0) {
+		printf("  read-back: WAIT FAILED (%s)\n", strerror(errno));
+		kill(pid, SIGKILL);	/* a reader stuck in the userfault must not outlive the test */
+		waitpid(pid, NULL, 0);
+		fails++;
 	} else if (WIFEXITED(st) && !WEXITSTATUS(st)) {
 		printf("  read-back: every byte correct\n");
+	} else if (WIFSIGNALED(st)) {
+		printf("  read-back: reader killed by signal %d\n", WTERMSIG(st));
+		fails++;
 	} else {
 		printf("  read-back: WRONG DATA\n");
 		fails++;
 	}
+out:
 	if (fails)
 		printf("  dst after the moves: %s\n", map);
 	printf("  result: %s (%d chunk/read failures)\n", fails ? "FAIL" : "PASS", fails);

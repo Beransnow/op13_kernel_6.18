@@ -1,0 +1,8 @@
+# 原厂 boot 的 AVB 属性：手机当前槽位 vbmeta_b 的哈希描述符（opt/pack_avb.sh 读取；取法见 opt/avb-props.conf）
+# ROM CPH2653_17.0.1.202(EX01)，系统补丁 2026-11-01，取于 2026-12-11
+com.android.build.boot.os_version
+15
+com.android.build.boot.security_patch
+2026-11-01
+com.android.build.boot.security_patch
+2026-11-01

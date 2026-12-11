@@ -31,29 +31,22 @@ for i, l in enumerate(lines):
     if m:
         props.setdefault(m[1], m[2])
         continue
-    # 手机上 strings -n 2 | grep -A1：键一行，值在下一行
-    s = l.strip()
-    if re.fullmatch(r"com\.android\.build\.[\w.]+", s) and i + 1 < len(lines):
-        props.setdefault(s, lines[i + 1].strip())
-# 同一个 ROM 版本的分区版本号、补丁级别相同；init_boot 不被本 fork 改动，最可靠。boot 只认原厂镜像的记录，
-# vendor_boot 的是 vendor 补丁级别，放最后
-order = ("init_boot", "boot", "vendor_boot")
+    # 手机上 strings -n 2 | grep -A1：键一行，值在下一行（键前可能粘着一个长度字节，如 ">com.android..."）
+    m = re.fullmatch(r".?(com\.android\.build\.[\w.]+)", l.strip())
+    if m and i + 1 < len(lines):
+        props.setdefault(m[1], lines[i + 1].strip())
+# 只认 boot 自己的属性：其他分区的值不同（CPH2653_17.0.1.202 实机：boot 的 os_version 是 15，init_boot 是 17）
 want = {"os_version": "PROP_OS_VERSION", "security_patch": "PROP_SECURITY_PATCH", "fingerprint": "PROP_FINGERPRINT"}
 fmt = {"os_version": r"\d+(\.\d+){0,2}", "security_patch": r"\d{4}-\d{2}-\d{2}", "fingerprint": r"\S+/\S+:\S+"}
-src = set()
 for k, var in want.items():
-    for part in order:
-        v = props.get(f"com.android.build.{part}.{k}")
-        if v:
-            if not re.fullmatch(fmt[k], v):
-                sys.exit(f"pack_avb: {sys.argv[1]}: {part}.{k} = {v!r} 格式不对")
-            print(f"{var}={shlex.quote(v)}")
-            src.add(part)
-            break
-    else:
-        if k != "fingerprint":
-            sys.exit(f"pack_avb: {sys.argv[1]}: 缺少 {k}（init_boot、boot、vendor_boot 都没有）")
-print("STOCK_PARTS=" + shlex.quote("+".join(p for p in order if p in src)))
+    v = props.get(f"com.android.build.boot.{k}")
+    if v:
+        if not re.fullmatch(fmt[k], v):
+            sys.exit(f"pack_avb: {sys.argv[1]}: boot.{k} = {v!r} 格式不对")
+        print(f"{var}={shlex.quote(v)}")
+    elif k != "fingerprint":
+        sys.exit(f"pack_avb: {sys.argv[1]}: 缺少 com.android.build.boot.{k}")
+print("STOCK_PARTS=boot")
 PY
     ) || { echo "pack_avb: 原厂记录 $STOCK 解析失败" >&2; exit 1; }
     CONF_OS=$PROP_OS_VERSION CONF_SP=$PROP_SECURITY_PATCH

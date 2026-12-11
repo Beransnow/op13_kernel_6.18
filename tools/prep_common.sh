@@ -14,7 +14,7 @@ REF=$ROOT/ref_8550/kernel-6.18
 LOGGER=${OP13_LOGGER:-0}
 echo "logger: $([ "$LOGGER" = 1 ] && echo "built in (OP13_LOGGER=1)" || echo "off")"
 # The performance tuning (tools/perf_tune.py, perf/; from walunt236/op13_kernel_6.18): ADIOS, BBRv3,
-# the Oryon code generation, -O3 on the hot paths, ThinLTO, AutoFDO, LZ4 with NEON, f2fs and
+# the Oryon code generation, -O3 on the hot paths, AutoFDO, LZ4 with NEON, f2fs and
 # scheduler tunables -- with OP13_PERF=1, the default (the workflow's "perf" input)
 PERF=${OP13_PERF:-1}
 echo "performance tuning: $([ "$PERF" = 1 ] && echo "on (OP13_PERF=1)" || echo "off")"

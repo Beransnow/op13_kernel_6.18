@@ -5,7 +5,8 @@ From walunt236/op13_kernel_6.18 (opt/apply_inject.py), on 6.18.67:
 
 - ADIOS (I/O scheduler) and BBRv3 (TCP congestion control), perf/patches
 - code generation for the OnePlus 13's Oryon cores (-mtune=oryon-1, armv8.6-a), -O3 on the hot
-  paths of the kernel and of 17 vendor modules, ThinLTO, 16-byte function alignment
+  paths of the kernel and of 17 vendor modules, 16-byte function alignment, AutoFDO without
+  machine-function splitting (not the fork's ThinLTO: GitHub's runner ran out of memory linking it)
 - LZ4 decompression with NEON (EROFS, zram), perf/lz4armv8.S
 - f2fs (background GC merged, ATGC, urgent GC every 50 ms, fsync threshold), dentry cache pressure,
   DAMON reclaim age, NEXT_BUDDY/LB_MIN, a larger SELinux AVC cache
@@ -140,7 +141,7 @@ def codegen():
          f"OP13_HOT_MODS := {hot}\n"
          f"c_flags += $(if $(and $(part-of-module),$(filter $(OP13_HOT_MODS),$(call name-fix-token,$(modname)))),{O3})\n",
          done="# op13 perf: hot vendor modules")
-    # inlining at -O3 and under LTO grows some vendor functions' frames past 2 KB (camera_extension,
+    # inlining at -O3 grows some vendor functions' frames past 2 KB (camera_extension,
     # qca_cld3_peach_v2): 3 KB for modules built outside the tree (16 KB stacks); the kernel's stays
     edit("scripts/Makefile.extrawarn", "KBUILD_CFLAGS += -Wframe-larger-than=$(CONFIG_FRAME_WARN)\n",
          "KBUILD_CFLAGS += -Wframe-larger-than=$(CONFIG_FRAME_WARN)\n"
@@ -158,28 +159,7 @@ def codegen():
     edit("arch/arm64/lib/clear_page.S", "SYM_FUNC_START(__pi_clear_page)", "\t.p2align 4\nSYM_FUNC_START(__pi_clear_page)")
 
 
-def thinlto():
-    # Rust with BTF under LTO: pahole excludes the Rust units by language
-    edit("init/Kconfig", "depends on !DEBUG_INFO_BTF || (PAHOLE_HAS_LANG_EXCLUDE && !LTO)",
-         "depends on !DEBUG_INFO_BTF || PAHOLE_HAS_LANG_EXCLUDE")
-    # the ThinLTO backend: its cache in the object tree, its parallel jobs capped when OP13_LTO_JOBS
-    # is set (CI: the runner's memory), -O3 code generation for the kernel (not for
-    # external modules: qca_cld3_peach_v2's stack), the Oryon tuning's inlining
-    edit("Makefile", "KBUILD_LDFLAGS += -mllvm -import-instr-limit=5\n",
-         "# op13 perf: the ThinLTO backend (tools/perf_tune.py)\n"
-         "KBUILD_LDFLAGS += --thinlto-cache-dir=$(objtree)/.thinlto-cache --thinlto-cache-policy=cache_size_bytes=8g "
-         "$(if $(OP13_LTO_JOBS),--thinlto-jobs=$(OP13_LTO_JOBS)) "
-         "$(if $(KBUILD_EXTMOD),,--lto-CGO3) "
-         "-mllvm -import-instr-limit=300 -mllvm -inline-threshold=300 -mllvm -inlinehint-threshold=500 "
-         "-mllvm -unroll-threshold=300 -mllvm -partial-unrolling-threshold=16 "
-         "-mllvm -enable-ext-tsp-block-placement=1 -mllvm -align-all-nofallthru-blocks=5 "
-         "-mllvm -enable-misched=true -mllvm -misched-postra=true -mllvm -enable-aarch64-lsr-cost-opt "
-         "-mllvm -enable-aarch64-or-like-select -mllvm -enable-loop-distribute -mllvm -vectorizer-min-trip-count=2 "
-         "-mllvm -enable-global-merge=false -mllvm -aarch64-enable-global-merge=false\n",
-         done="# op13 perf: the ThinLTO backend")
-    # config_data.gz is .incbin'd: under LTO the cache kept an old one
-    edit("kernel/Makefile", "obj-$(CONFIG_IKCONFIG) += configs.o\n",
-         "obj-$(CONFIG_IKCONFIG) += configs.o\nCFLAGS_REMOVE_configs.o += $(CC_FLAGS_LTO)\t# op13 perf\n")
+def autofdo():
     # AutoFDO (perf/kernel.afdo, scripts/build_gki.sh): no machine-function splitting -- LLVM 22 jumps
     # into the split-off cold parts without a BTI landing pad
     for old in ("  CFLAGS_AUTOFDO_CLANG += -fsplit-machine-functions\n",
@@ -277,7 +257,7 @@ def main(argv):
     C, PERF = os.path.abspath(argv[1]), os.path.abspath(argv[2])
     patches()
     codegen()
-    thinlto()
+    autofdo()
     lz4()
     tunables()
     print(f"perf_tune: {len(changed)} changes" + (f" ({', '.join(sorted(set(changed)))})" if changed else ""))

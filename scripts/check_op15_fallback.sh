@@ -2,8 +2,8 @@
 # check_op15_fallback.sh [summary.txt]: the OnePlus drivers whose own (OnePlus 13) build failed in
 # build_vendor.sh's first pass and that were then built from the OnePlus 15's 6.12 tree instead. That
 # fallback does not fail the build, but a OnePlus 15 driver can disagree with the OnePlus 13's
-# userspace (rmnet_shs' /proc/shs, test-78) or with the OnePlus 13's other drivers, and without
-# MODVERSIONS (perf/gki.conf) nothing catches a structure that differs at load. The ones below were
+# userspace (rmnet_shs' /proc/shs, test-78) or with the OnePlus 13's other drivers, and MODVERSIONS
+# catches only the exported symbols' types, not a structure the two share otherwise. The ones below were
 # compared one by one and are accepted; any other is an error. From walunt236/op13_kernel_6.18
 # (ccc2731).
 set -euo pipefail

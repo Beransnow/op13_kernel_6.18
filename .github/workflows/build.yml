@@ -29,7 +29,6 @@ jobs:
       CCACHE_COMPRESS: 'true'
       OP13_LOGGER: ${{ inputs.logger && '1' || '0' }}
       OP13_PERF: ${{ inputs.perf && '1' || '0' }}
-      OP13_LTO_JOBS: '2'
     steps:
       - uses: actions/checkout@v4
 
@@ -40,15 +39,17 @@ jobs:
           sudo docker image prune -af > /dev/null || true
           df -h /
 
-      # ThinLTO's link of the whole kernel (perf/gki.conf) outgrew the runner's 16 GB: it was killed
-      # ("lost communication", test-79's first full build). 16 GB of swap, and the link's parallel
-      # jobs capped (OP13_LTO_JOBS, tools/perf_tune.py)
+      # 32 GB of swap on /mnt (never less than 16): the runner has 16 GB, and lost communication when
+      # a link ran out of it (ThinLTO, test-79)
       - name: Swap
         run: |
           sudo swapoff -a || true
-          sudo fallocate -l 16G /mnt/op13.swap && sudo chmod 600 /mnt/op13.swap
+          avail=$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)
+          size=$(( avail - 8 < 32 ? avail - 8 : 32 ))
+          [ "$size" -ge 16 ] || { echo "::error::only ${avail}G free on /mnt, no room for 16G of swap"; exit 1; }
+          sudo fallocate -l "${size}G" /mnt/op13.swap && sudo chmod 600 /mnt/op13.swap
           sudo mkswap -q /mnt/op13.swap && sudo swapon /mnt/op13.swap
-          free -h
+          free -h; df -h /mnt
 
       - name: Restore host tools (pahole, bindgen)
         uses: actions/cache@v4
@@ -142,10 +143,24 @@ jobs:
         continue-on-error: true
         run: bash scripts/build_display.sh
 
+      # saved before the boot image: a runner lost in its relink (ThinLTO, test-79) took every
+      # compile of the run with it
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-${{ github.run_id }}
+
+      # memory printed every two minutes, so a lost runner's log still says whether it was memory
       - name: Boot image
         id: bootimg
         continue-on-error: true
-        run: bash scripts/build_bootimg.sh
+        run: |
+          (while sleep 120; do echo "mem: $(free -m | awk '/^Mem/{print "used " $3 "M avail " $7 "M"} /^Swap/{print "swap " $3 "M"}' | paste -sd' ')" \
+            "top: $(ps -eo rss=,comm= --sort=-rss | head -2 | awk '{printf "%s %dM; ", $2, $1/1024}')"; done) &
+          trap "kill $! 2>/dev/null" EXIT
+          bash scripts/build_bootimg.sh
 
       # the official KernelSU as a module for this kernel (scripts/build_ksu_lkm.sh), released with
       # the image
@@ -154,20 +169,11 @@ jobs:
         continue-on-error: true
         run: bash scripts/build_ksu_lkm.sh
 
-      - name: Save ccache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: .ccache
-          key: ccache-${{ github.run_id }}
-
       - name: Collect
         if: always()
         run: |
           ccache -s || true
           mkdir -p dist/gki dist/soc dist/logs
-          # the KernelSU module that stops ColorOS' HMBird manager (tools/ksu-hmbird-off)
-          (cd tools/ksu-hmbird-off && zip -qr ../../dist/op13-hmbird-off.zip .) || true
           cp out/gki/arch/arm64/boot/Image out/gki/.config out/gki/Module.symvers \
             out/gki/include/config/kernel.release dist/gki/ 2>/dev/null || true
           [ -d out/gki-staging ] && cp -r out/gki-staging dist/gki/ || true

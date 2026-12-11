@@ -55,6 +55,20 @@ FIXES = [
         "op13 fork: kern_path",
     ),
 
+    # Wi-Fi 平台驱动 cnss2（op13 树编）回调 Wi-Fi 驱动 qca_cld3_peach_v2（op15 树编）的 update_status。两棵树的
+    # cnss2.h 里这个函数指针第二个参数类型不同：op13 是 uint32_t，op15（qcacld 的 pld_pcie_uevent 照它写）是
+    # enum cnss_driver_status。参数宽度一样，但 kCFI 的类型哈希不同（0x88c0ad96 对 0xba009050），cnss2 一调就
+    # CFI 失败、整机 panic：每次重启（cnss_reboot_notifier 发 CNSS_FW_DOWN）都以 "kernel crash" 结束、写一份
+    # 256MB 的 minidump，Wi-Fi 固件崩溃恢复（CNSS_RECOVERY）也走这条路。照 op15 的写法改 op13 的头文件，
+    # cnss2 就按 enum 的哈希检查。op13 树自己的 qcacld 不编（pass 1 跳过 peach，见 opt/apply_inject.py）
+    (
+        "vendor/qcom/opensource/wlan/platform/inc/cnss2.h",
+        "\tvoid (*update_status)(struct pci_dev *pdev, uint32_t status);\n",
+        "\tvoid (*update_status)(struct pci_dev *pdev,\t/* op13 fork: the type qcacld (op15 tree) uses, for kCFI (opt/vendor_fix.py) */\n"
+        "\t\t\t      enum cnss_driver_status status);\n",
+        "op13 fork: the type qcacld (op15 tree) uses",
+    ),
+
     # 显示驱动 sde_crtc：每次点亮 CRTC 都调 drm_crtc_set_max_vblank_count(crtc, INT_MAX)。DRM 要求它在 vblank 关闭
     # 期间（inmodeset）调用，亮屏的一些路径不先关 vblank，于是每次亮屏 drm_WARN_ON(!inmodeset) 一次（带调用栈和
     # 全部模块列表）。写进去的永远是同一个 INT_MAX，别处也不改它：已经是 INT_MAX 就不再调，行为不变

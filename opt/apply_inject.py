@@ -233,6 +233,7 @@ vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_display_bl.c|op13 fork
 vendor/oplus/secure/biometrics/fingerprints/bsp/uff/driver/fp_driver.c|op13 fork: rate-limited
 vendor/oplus/kernel/charger/v2/include/oplus_chg.h|RATELIMIT_STATE_INIT_FLAGS(k618_chg_rs
 vendor/oplus/kernel/charger/bazel/v2/include/oplus_chg.h|RATELIMIT_STATE_INIT_FLAGS(k618_chg_rs
+vendor/qcom/opensource/wlan/platform/inc/cnss2.h|op13 fork: the type qcacld (op15 tree) uses
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"
@@ -259,6 +260,10 @@ else
 fi
 grep -q 'op13 fork: rate-limited' "$P2/tree/vendor/qcom/opensource/wlan/qcacld-3.0/components/pmo/core/src/wlan_pmo_suspend_resume.c" \
 	|| { echo "build_vendor: opt 修复未生效：op15 树的 qcacld pmo"; exit 1; }
+# op13 树的 cnss2.h 照 op15 qcacld 的回调类型改了（opt/vendor_fix.py，kCFI）：op15 的写法变了就得跟着改
+grep -A1 '^static void pld_pcie_uevent(struct pci_dev \*pdev,' "$P2/tree/vendor/qcom/opensource/wlan/qcacld-3.0/core/pld/src/pld_pcie.c" \
+	| grep -q 'enum cnss_driver_status status)' \
+	|| { echo "build_vendor: op15 树 qcacld 的 pld_pcie_uevent 不再是 enum cnss_driver_status：opt/vendor_fix.py 的 cnss2.h 修复要跟着改"; exit 1; }
 '''
 
 DROPPED_BLOCK = '''# ---- op13 fork: opt/mods-drop.txt 模块裁剪（opt/apply.sh 注入；并入上游的 DROP 列表）----

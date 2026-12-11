@@ -10,8 +10,9 @@ sys.boot_completed=1 且 ro.kernel.version 为 6.12 或 6.18 时启动 oplusHmbi
 ro.kernel.version 不匹配，它从不启动。
 
 KernelSU 读 /system/etc/init/hw/init.rc 时把 KERNEL_SU_RC 接在末尾（kernel/runtime/ksud_integration.c）。这里
-在其中加一条：开关被置 1 时，插件两处都不在就把它置回 0——boot_completed 时条件不成立，管理器不再启动。
-ROM 将来带上插件，则什么都不做。exec 用 KernelSU 自己的 ksu 域（init -> ksu 在其 SELinux 规则里放行）。
+在其中加一条：开关一被置 1 就由 init 置回 0（原厂 rc 自己就由 init setprop 这个属性），boot_completed 时
+条件不成立，管理器永不启动。HMBird 在本 fork 整体关闭：内核侧的 oplus_bsp_sched_ext（只有 /proc/hmbird_sched
+参数节点，无导出、无依赖、实机无人读写）由 opt/mods-drop.txt 去掉。
 """
 import os
 import sys
@@ -20,12 +21,10 @@ F = os.path.join(sys.argv[1], "kernel", "runtime", "ksud_integration.c")
 MARK = "// op13 fork: HMBird manager off"
 ANCHOR = '    "    exec u:r:" KERNEL_SU_DOMAIN ":s0 root -- " KSUD_PATH " boot-completed\\n"\n'
 BLOCK = (
-    "    " + MARK + " (opt/ksu_rc.py): its plugin libhmbirdm.so is not in the OnePlus 13's ROM\n"
+    "    " + MARK + " (opt/ksu_rc.py): no HMBird on the OnePlus 13 (no plugin, kernel side dropped)\n"
     '    "\\n"\n'
-    '    "on property:sys.oplus.hmbird.manager.enable=1 && property:ro.kernel.version=6.18\\n"\n'
-    '    "    exec u:r:" KERNEL_SU_DOMAIN ":s0 root -- /system/bin/sh -c '
-    '\\"[ -e /apex/vendor.oplus.hmbird/lib64/libhmbirdm.so ] || [ -e /system_ext/lib64/libhmbirdm.so ] '
-    '|| setprop sys.oplus.hmbird.manager.enable 0\\"\\n"\n'
+    '    "on property:sys.oplus.hmbird.manager.enable=1\\n"\n'
+    '    "    setprop sys.oplus.hmbird.manager.enable 0\\n"\n'
 )
 
 with open(F, encoding="utf-8", newline="") as f:

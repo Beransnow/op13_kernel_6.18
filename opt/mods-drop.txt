@@ -55,3 +55,6 @@ mac802154
 # 布局不符；默认 kmalloc_debug=1 加载即挂 kmalloc_slab 钩子，一旦被写 proc 打开就按 6.12 语义操作
 # 6.18 的 slab。纯调试功能，不加载以排除内存损坏风险。
 oplus_bsp_memleak_detect
+# HMBird（一加 15 的 sched_ext 调度）内核侧：只建 /proc/hmbird_sched 参数节点，无导出、无模块依赖；一加 13 的 ROM
+# 没有它的用户态插件与 HAL，实机 scx_enable=0、无进程读写。用户态管理器由内置 KernelSU 的 init.rc 片段关掉（opt/ksu_rc.py）
+oplus_bsp_sched_ext

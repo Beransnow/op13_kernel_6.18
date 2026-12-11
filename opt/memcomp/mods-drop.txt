@@ -1,0 +1,10 @@
+# OP13_MEMCOMP=1 时并入 opt/mods-drop.txt 的模块：一加的 zram 和依赖它的三个模块。
+# hybridswap_zram 是一加自己的 zram（不能与 memcomp 同时做匿名页的后备）；没有它，ColorOS 的
+# init.kernel.post_boot-memory.sh 找不到 /sys/block/zram0/disksize，就不 mkswap、不 swapon。
+# zram_opt 在用的三项（kswapd/直接回收分开的 swappiness、zram 快满时停回收匿名页、RT/UX 任务
+# 直接回收不节流）由 memcomp 的回收策略接替（opt/memcomp 的 reclaim policy 补丁）；
+# exit_mm_optimize 与 fg_protect 在 CPH2653_17.0.1.202 上本就关着（enable=0）
+oplus_bsp_hybridswap_zram
+oplus_bsp_zram_opt
+oplus_exit_mm_optimize
+oplus_bsp_fg_protect

@@ -1,0 +1,154 @@
+From a75f1c6dc28c30549edc0c5f16142aa9d588c0e0 Mon Sep 17 00:00:00 2001
+From: nakixii <nakixii@gmail.com>
+Date: Thu, 5 Nov 2026 20:11:00 +0800
+Subject: [PATCH 04/14] mm: userfaultfd: let UFFDIO_MOVE move memcomp entries
+
+UFFDIO_MOVE rejects memcomp entries as unsupported non-swap entries.
+Support moving them without requiring the memory-cgroup, shmem,
+writeback or asynchronous-compression paths.
+
+Move nonresident tokens like swap entries while keeping a lookup
+reference across PTE revalidation. The reference prevents token reuse
+from changing the backing whose resident state was checked. Return
+-EAGAIN for a busy entry or a stale token rather than moving it without
+a stable handle. Keep zero-token movement neutral to zero ownership.
+
+A resident pending token still names a folio whose anonymous rmap points
+to the source address. Restore that folio there, then retry through the
+present-PTE move path instead of moving the resident token directly.
+Drop both RCU PTE mappings before the token-lock lookup and preserve the
+existing PTE and exclusivity checks.
+
+Rollback of memcomp entries makes partially unmapped large folios more
+common. The per-page exclusivity check also covers that state without
+treating the first page's flag as the flag of every mapped subpage.
+
+Signed-off-by: nakixii <nakixii@gmail.com>
+(cherry picked from commit 2c24a8b6ebc0792029e66d3d4898d29e95a85043)
+---
+ mm/userfaultfd.c | 81 +++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 80 insertions(+), 1 deletion(-)
+
+diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
+index 0999932b0..4dbeb0759 100644
+--- a/mm/userfaultfd.c
++++ b/mm/userfaultfd.c
+@@ -15,6 +15,7 @@
+ #include <linux/mmu_notifier.h>
+ #include <linux/hugetlb.h>
+ #include <linux/shmem_fs.h>
++#include <linux/memcomp.h>
+ #include <asm/tlbflush.h>
+ #include <asm/tlb.h>
+ #include "internal.h"
+@@ -1160,7 +1161,7 @@ static int move_swap_pte(struct mm_struct *mm, struct vm_area_struct *dst_vma,
+ 	if (src_folio) {
+ 		folio_move_anon_rmap(src_folio, dst_vma);
+ 		src_folio->index = linear_page_index(dst_vma, dst_addr);
+-	} else {
++	} else if (si) {	/* no si: a memcomp token, which has no swap cache */
+ 		/*
+ 		 * Check if the swap entry is cached after acquiring the src_pte
+ 		 * lock. Otherwise, we might miss a newly loaded swap cache folio.
+@@ -1242,6 +1243,9 @@ static long move_pages_ptes(struct mm_struct *mm, pmd_t *dst_pmd, pmd_t *src_pmd
+ 	struct folio *src_folio = NULL;
+ 	struct mmu_notifier_range range;
+ 	long ret = 0;
++	swp_entry_t memcomp_checked_entry = { };
++	bool memcomp_token_checked = false;
++	struct memcomp_ref memcomp_checked_ref = { };
+ 
+ 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm,
+ 				src_addr, src_addr + len);
+@@ -1425,6 +1429,79 @@ static long move_pages_ptes(struct mm_struct *mm, pmd_t *dst_pmd, pmd_t *src_pmd
+ 		struct folio *folio = NULL;
+ 
+ 		entry = pte_to_swp_entry(orig_src_pte);
++		if (is_memcomp_entry(entry)) {
++			int resident;
++
++			if (!pte_swp_exclusive(orig_src_pte)) {
++				ret = -EBUSY;
++				goto out;
++			}
++			/*
++			 * A resident token must be faulted back where its
++			 * folio's rmap expects it; the present-pte path then
++			 * moves the folio.  Any other token carries no
++			 * address and moves like a swap entry.
++			 *
++			 * pte_offset_map_nolock() leaves us in an RCU read-side
++			 * section.  Drop both mappings before querying the token:
++			 * memcomp_entry_resident_get() may take the token mutex when
++			 * it wins its trylock, and lockdep quite correctly rejects
++			 * even that conditional mutex acquisition in this context.
++			 * The PTEs are revalidated by retry before either move path.
++			 */
++			/* Zero is a pure value: MOVE keeps its logical owner count. */
++			if (!swp_offset(entry)) {
++				ret = move_swap_pte(mm, dst_vma, dst_addr, src_addr,
++						    dst_pte, src_pte, orig_dst_pte,
++						    orig_src_pte, dst_pmd, dst_pmdval,
++						    dst_ptl, src_ptl, NULL, NULL, entry);
++				goto out;
++			}
++			if (!memcomp_token_checked ||
++			    memcomp_checked_entry.val != entry.val) {
++				if (memcomp_checked_ref.slot)
++					memcomp_entry_resident_put(&memcomp_checked_ref);
++				pte_unmap(src_pte);
++				pte_unmap(dst_pte);
++				dst_pte = NULL;
++				src_pte = NULL;
++				resident = memcomp_entry_resident_get(swp_offset(entry),
++								      &memcomp_checked_ref);
++				if (resident < 0) {
++					ret = resident;
++					goto out;
++				}
++				if (resident) {
++					struct vm_fault vmf = {
++						.vma = src_vma,
++						.address = src_addr,
++						.pgoff = linear_page_index(src_vma, src_addr),
++						.pmd = src_pmd,
++						.orig_pte = orig_src_pte,
++					};
++
++					ret = memcomp_restore_resident(&vmf,
++								       &memcomp_checked_ref);
++					memcomp_token_checked = false;
++					if (!ret)
++						goto retry;
++					goto out;
++				}
++				if (!memcomp_checked_ref.slot) {
++					/* Do not move a stale token without a stable entry. */
++					ret = -EAGAIN;
++					goto out;
++				}
++				memcomp_checked_entry = entry;
++				memcomp_token_checked = true;
++				goto retry;
++			}
++			ret = move_swap_pte(mm, dst_vma, dst_addr, src_addr,
++					    dst_pte, src_pte, orig_dst_pte,
++					    orig_src_pte, dst_pmd, dst_pmdval,
++					    dst_ptl, src_ptl, NULL, NULL, entry);
++			goto out;
++		}
+ 		if (non_swap_entry(entry)) {
+ 			if (is_migration_entry(entry)) {
+ 				pte_unmap(src_pte);
+@@ -1486,6 +1563,8 @@ static long move_pages_ptes(struct mm_struct *mm, pmd_t *dst_pmd, pmd_t *src_pmd
+ 	}
+ 
+ out:
++	if (memcomp_checked_ref.slot)
++		memcomp_entry_resident_put(&memcomp_checked_ref);
+ 	if (src_folio) {
+ 		folio_unlock(src_folio);
+ 		folio_put(src_folio);
+-- 
+2.50.1
+

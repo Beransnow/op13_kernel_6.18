@@ -16,6 +16,7 @@ op13 驱动修复（rmnet_shs/perf、mm_osvelte、shutdown_detect、io_metrics�
   关闭 MODVERSIONS/GENDWARFKSYMS，tools/config_gki.sh 的必开检查随之去掉 GENDWARFKSYMS
 CI 的 if: always() 步骤用 git checkout -- scripts/ tools/ 还原。
 """
+import os
 import pathlib
 import sys
 
@@ -84,7 +85,10 @@ echo "KernelSU: tiann $(git -C "$ROOT/src/KernelSU-LKM" rev-parse --short HEAD) 
 
 CONFIG_FORK = r'''# ---- op13 fork: opt/gki.conf 开关（opt/apply.sh 注入；olddefconfig 之后在文件末尾逐条核对）----
 OP13_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-OP13_FORK_SW=$(grep -vE '^[[:space:]]*(#|$)' "$OP13_ROOT/opt/gki.conf" | tr '\n' ' ')
+# memcomp（workflow 的 memcomp 输入）：opt/memcomp/gki.conf 一起生效、一起核对
+OP13_FORK_CONF=("$OP13_ROOT/opt/gki.conf")
+[ "${OP13_MEMCOMP:-0}" = 1 ] && OP13_FORK_CONF+=("$OP13_ROOT/opt/memcomp/gki.conf")
+OP13_FORK_SW=$(cat "${OP13_FORK_CONF[@]}" | grep -vE '^[[:space:]]*(#|$)' | tr '\n' ' ')
 [ -n "$OP13_FORK_SW" ] && $C/scripts/config --file "$O/.config" $OP13_FORK_SW
 '''
 
@@ -95,6 +99,15 @@ grep -qx -- '-d GENDWARFKSYMS' "$OP13_ROOT/opt/gki.conf" && CHECK=$(echo " $CHEC
 THINLTO_BLOCK = r'''# ---- op13 fork: ThinLTO 链接参数（opt/apply.sh 注入；上游 093bbed 去掉了，本 fork 保留；开关在 opt/gki.conf）----
 if grep -qx -- '-e LTO_CLANG_THIN' "$ROOT/opt/gki.conf"; then
 	python3 -I "$ROOT/opt/thinlto.py" "$C"
+fi
+# ---- op13 fork: memcomp（workflow 的 memcomp 输入，OP13_MEMCOMP=1；opt/memcomp/*.patch，不含写回 swap）----
+# src/common 每次构建前都还原成干净的工作树，这里按序打一遍；有一个打不上就中止
+if [ "${OP13_MEMCOMP:-0}" = 1 ]; then
+	for p in "$ROOT"/opt/memcomp/*.patch; do
+		git -C "$C" apply "$p" || { echo "memcomp: $(basename "$p") does not apply"; exit 1; }
+	done
+	grep -q '^config MEMCOMP$' "$C/mm/Kconfig" || { echo "memcomp: mm/Kconfig has no MEMCOMP"; exit 1; }
+	echo "memcomp: $(ls "$ROOT"/opt/memcomp/*.patch | wc -l) patches applied to src/common"
 fi
 # ---- op13 fork: 对 GKI 源码的小修改（opt/common_fix.py）----
 python3 -I "$ROOT/opt/common_fix.py" "$C"
@@ -112,8 +125,8 @@ while read -r _op _name _val; do
         --set-val) grep -q "^CONFIG_${_name}=${_val}$" "$O/.config" || { echo "config_gki: CONFIG_${_name}=${_val} (opt/gki.conf) did not take"; exit 1; } ;;
         --set-str) grep -q "^CONFIG_${_name}=\"${_val}\"$" "$O/.config" || { echo "config_gki: CONFIG_${_name}=\"${_val}\" (opt/gki.conf) did not take"; exit 1; } ;;
     esac
-done < <(grep -vE '^[[:space:]]*(#|$)' "$OP13_ROOT/opt/gki.conf")
-echo "config_gki: opt/gki.conf: $(grep -cvE '^[[:space:]]*(#|$)' "$OP13_ROOT/opt/gki.conf") fork switches ok"
+done < <(cat "${OP13_FORK_CONF[@]}" | grep -vE '^[[:space:]]*(#|$)')
+echo "config_gki: ${OP13_FORK_CONF[*]##*/opt/}: $(cat "${OP13_FORK_CONF[@]}" | grep -cvE '^[[:space:]]*(#|$)') fork switches ok"
 '''
 
 VENDOR_BLOCK = r'''# ---- Phase 0.5: 提前标记 opt/mods-drop.txt 死模块为已存在，避免白编（opt/apply.sh 注入）----
@@ -291,7 +304,11 @@ def write(rel, text):
 
 
 def mods_drop():
-    return [ln.strip() for ln in (root / "opt" / "mods-drop.txt").read_text(encoding="utf-8").split("\n")
+    files = [root / "opt" / "mods-drop.txt"]
+    # memcomp（OP13_MEMCOMP=1）：一加的 zram 与依赖它的模块一起去掉（opt/memcomp/mods-drop.txt）
+    if os.environ.get("OP13_MEMCOMP", "0") == "1":
+        files.append(root / "opt" / "memcomp" / "mods-drop.txt")
+    return [ln.strip() for f in files for ln in f.read_text(encoding="utf-8").split("\n")
             if ln.strip() and not ln.strip().startswith("#")]
 
 
@@ -398,8 +415,7 @@ def patch_prep_common():
 def patch_build_vendor():
     rel = "scripts/build_vendor.sh"
     s = read(rel)
-    drop = [ln.strip() for ln in (root / "opt" / "mods-drop.txt").read_text(encoding="utf-8").split("\n")
-            if ln.strip() and not ln.strip().startswith("#")]
+    drop = mods_drop()
     if "opt 跳过死模块编译" not in s and drop:
         anchor = 'SYMS="$S/Module.symvers'
         if anchor not in s:

@@ -1,0 +1,360 @@
+From 09240b2a5b90bffe2f714168d967eedf46a00c3e Mon Sep 17 00:00:00 2001
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:51:10 +0000
+Subject: [PATCH 11/14] mm: memcomp: build on 6.18
+
+What the series, written for 6.12, needs on 6.18 once its conflicts are
+resolved (in the commits above):
+
+- The legacy crypto_comp interface is gone: the compressor is a
+  synchronous acomp tfm (CRYPTO_ALG_ASYNC masked) driven through an
+  on-stack request over linear buffers, the same call as
+  crypto_comp_compress()/decompress().
+- zsmalloc has no zs_map_object(): stores go through zs_obj_write(),
+  loads through zs_obj_read_begin()/end() with a per-CPU bounce buffer
+  for objects that straddle two pages; zs_malloc() takes a node.
+- set_tlb_ubc_flush_pending() takes a range; swp_swap_info() is
+  __swap_entry_to_info(); can_split_folio() is gone (6.18's own
+  refcount test in the same place); THP fault orders use TVA_PAGEFAULT;
+  vma_alloc_folio() lost its hugepage argument.
+---
+ mm/memcomp.c       | 90 +++++++++++++++++++++++++++-------------------
+ mm/memcomp/fault.h |  4 +--
+ mm/memcomp/load.h  | 11 +++---
+ mm/memcomp_rmap.h  |  4 +--
+ mm/page_io.c       |  2 +-
+ mm/vmscan.c        |  5 +--
+ 6 files changed, 67 insertions(+), 49 deletions(-)
+
+diff --git a/mm/memcomp.c b/mm/memcomp.c
+index addf21896..473e218f1 100644
+--- a/mm/memcomp.c
++++ b/mm/memcomp.c
+@@ -287,7 +287,7 @@ static int memcomp_nr_pools;
+ struct memcomp_reclaim_ctx {
+ 	/* Serializes compression context use. */
+ 	struct mutex lock;
+-	struct crypto_comp *tfm;
++	struct crypto_acomp *tfm;
+ 	unsigned char *dst;
+ 	struct memcomp_ctx_timing_record timing;
+ 	u32 timing_seq[MEMCOMP_RECLAIM_SOURCE_NR];
+@@ -391,13 +391,48 @@ static atomic64_t
+ /* Per-CPU decompression contexts for the page-fault load hot path. */
+ struct memcomp_decomp_ctx {
+ 	local_lock_t lock;
+-	struct crypto_comp *tfm;
++	struct crypto_acomp *tfm;
+ };
+ 
+ static DEFINE_PER_CPU(struct memcomp_decomp_ctx, memcomp_decomp_ctxs) = {
+ 	.lock = INIT_LOCAL_LOCK(lock),
+ };
+ 
++/*
++ * zsmalloc copies an object that straddles two pages out to the caller's
++ * buffer (zs_obj_read_begin()): one per CPU, for the load path.
++ */
++struct memcomp_read_buf {
++	local_lock_t lock;
++	u8 buf[PAGE_SIZE];
++};
++
++static DEFINE_PER_CPU(struct memcomp_read_buf, memcomp_read_bufs) = {
++	.lock = INIT_LOCAL_LOCK(lock),
++};
++
++/*
++ * 6.18 has no legacy crypto_comp interface.  The compressor is a synchronous
++ * acomp tfm (allocated with CRYPTO_ALG_ASYNC masked out) driven through an
++ * on-stack request over linear buffers: the same call as crypto_comp_*(),
++ * *@dlen in the destination's size, out the produced length.
++ */
++static int memcomp_crypto_run(struct crypto_acomp *tfm, bool compress,
++			      const u8 *src, unsigned int slen,
++			      u8 *dst, unsigned int *dlen)
++{
++	ACOMP_REQUEST_ON_STACK(req, tfm);
++	int ret;
++
++	acomp_request_set_callback(req, 0, NULL, NULL);
++	acomp_request_set_src_nondma(req, src, slen);
++	acomp_request_set_dst_nondma(req, dst, *dlen);
++	ret = compress ? crypto_acomp_compress(req) :
++			 crypto_acomp_decompress(req);
++	*dlen = req->dlen;
++	return ret;
++}
++
+ static bool memcomp_enabled;
+ static char memcomp_compressor[MEMCOMP_COMPRESSOR_NAME_LEN] =
+ 	MEMCOMP_DEFAULT_COMPRESSOR;
+@@ -1355,7 +1390,7 @@ static int memcomp_zs_malloc(struct zs_pool *pool, unsigned int size,
+ 	unsigned long obj;
+ 	int ret;
+ 
+-	obj = zs_malloc(pool, size, memcomp_zs_gfp(true));
++	obj = zs_malloc(pool, size, memcomp_zs_gfp(true), NUMA_NO_NODE);
+ 	if (!IS_ERR_VALUE(obj)) {
+ 		*handle = obj;
+ 		return 0;
+@@ -1367,7 +1402,7 @@ static int memcomp_zs_malloc(struct zs_pool *pool, unsigned int size,
+ 
+ 	if (allow_slow) {
+ 		memcomp_debug_inc(&memcomp_zs_retries);
+-		obj = zs_malloc(pool, size, memcomp_zs_gfp(false));
++		obj = zs_malloc(pool, size, memcomp_zs_gfp(false), NUMA_NO_NODE);
+ 		if (IS_ERR_VALUE(obj)) {
+ 			ret = PTR_ERR((void *)obj);
+ 			if (ret != -ENOMEM)
+@@ -1412,8 +1447,8 @@ static int memcomp_decompress_payload(const void *src,
+ 	local_lock(&memcomp_decomp_ctxs.lock);
+ 	decomp_ctx = this_cpu_ptr(&memcomp_decomp_ctxs);
+ 	decompressed_len = PAGE_SIZE;
+-	ret = crypto_comp_decompress(decomp_ctx->tfm, src, compressed_len,
+-				     dst, &decompressed_len);
++	ret = memcomp_crypto_run(decomp_ctx->tfm, false, src, compressed_len,
++				 dst, &decompressed_len);
+ 	local_unlock(&memcomp_decomp_ctxs.lock);
+ 
+ 	if (ret)
+@@ -1968,7 +2003,7 @@ memcomp_reclaim_ctx_get(unsigned int nr_pages,
+ 		source = MEMCOMP_RECLAIM_DIRECT;
+ 	ctx = memcomp_get_comp_ctx(mode, &miss, source);
+ 	if (ctx) {
+-		driver = crypto_tfm_alg_driver_name(crypto_comp_tfm(ctx->tfm));
++		driver = crypto_tfm_alg_driver_name(crypto_acomp_tfm(ctx->tfm));
+ 		ctx->direct_staging =
+ 			memcomp_staging_policy(mode, source, nr_pages,
+ 					       driver);
+@@ -2007,7 +2042,6 @@ static int memcomp_alloc_raw_payload(u8 pool_idx, const void *src,
+ 					  struct memcomp_store_ctx *store)
+ {
+ 	struct zs_pool *pool = memcomp_pools[pool_idx];
+-	void *dst;
+ 	int ret;
+ 
+ 	ret = memcomp_payload_zs_malloc(pool, src_len, handle, allow_slow,
+@@ -2015,14 +2049,7 @@ static int memcomp_alloc_raw_payload(u8 pool_idx, const void *src,
+ 	if (ret)
+ 		return ret;
+ 
+-	dst = zs_map_object(pool, *handle, ZS_MM_WO);
+-	if (!dst) {
+-		zs_free(pool, *handle);
+-		return -EIO;
+-	}
+-
+-	memcpy(dst, src, src_len);
+-	zs_unmap_object(pool, *handle);
++	zs_obj_write(pool, *handle, (void *)src, src_len);
+ 
+ 	*length = src_len;
+ 	return 0;
+@@ -2167,7 +2194,6 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
+ 	u64 timing_start;
+ 	u8 target;
+ 	bool allow_slow;
+-	void *dst;
+ 	int ret;
+ 
+ 	lockdep_assert_held(&ctx->lock);
+@@ -2218,8 +2244,8 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
+ 	if (staging)
+ 		preempt_disable();
+ 	compress_timing = memcomp_compress_timing_start(timing);
+-		ret = crypto_comp_compress(ctx->tfm, src, src_len,
+-					   compressed, &dst_len);
++		ret = memcomp_crypto_run(ctx->tfm, true, src, src_len,
++					 compressed, &dst_len);
+ 	ret = memcomp_compress_result(ret, &dst_len, src_len);
+ 	if (!ret)
+ 		raw_reason = memcomp_payload_raw_reason(dst_len, src_len,
+@@ -2297,15 +2323,7 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
+ 		return ret;
+ 	}
+ 
+-	dst = zs_map_object(pool, *handle, ZS_MM_WO);
+-	if (!dst) {
+-		zs_free(pool, *handle);
+-		memcomp_ctx_timing_phase_end(timing, timing_start,
+-					     &timing->timing_zs_ns);
+-		return -EIO;
+-	}
+-	memcpy(dst, compressed, dst_len);
+-	zs_unmap_object(pool, *handle);
++	zs_obj_write(pool, *handle, compressed, dst_len);
+ 	memcomp_ctx_timing_phase_end(timing, timing_start,
+ 				     &timing->timing_zs_ns);
+ 
+@@ -3094,7 +3112,7 @@ static void memcomp_destroy_comp_ctxs(void)
+ 		struct memcomp_reclaim_ctx *ctx = &memcomp_comp_ctxs[i];
+ 
+ 		if (ctx->tfm) {
+-			crypto_free_comp(ctx->tfm);
++			crypto_free_acomp(ctx->tfm);
+ 			ctx->tfm = NULL;
+ 		}
+ 		kfree(ctx->dst);
+@@ -3122,7 +3140,7 @@ static void memcomp_destroy_decomp_ctxs(void)
+ 
+ 		ctx = &per_cpu(memcomp_decomp_ctxs, cpu);
+ 		if (ctx->tfm) {
+-			crypto_free_comp(ctx->tfm);
++			crypto_free_acomp(ctx->tfm);
+ 			ctx->tfm = NULL;
+ 		}
+ 	}
+@@ -3164,7 +3182,7 @@ static int memcomp_start(void)
+ 				memcomp_ctx_timing_seed(seed);
+ 		}
+ #endif
+-		ctx->tfm = crypto_alloc_comp(memcomp_compressor, 0, 0);
++		ctx->tfm = crypto_alloc_acomp(memcomp_compressor, 0, CRYPTO_ALG_ASYNC);
+ 		if (IS_ERR(ctx->tfm)) {
+ 			ret = PTR_ERR(ctx->tfm);
+ 			ctx->tfm = NULL;
+@@ -3173,7 +3191,7 @@ static int memcomp_start(void)
+ 		ctx->dst = kmalloc(MEMCOMP_MAX_COMPRESSED_SIZE,
+ 				   GFP_KERNEL);
+ 		if (!ctx->dst) {
+-			crypto_free_comp(ctx->tfm);
++			crypto_free_acomp(ctx->tfm);
+ 			ctx->tfm = NULL;
+ 			break;
+ 		}
+@@ -3220,7 +3238,7 @@ static int memcomp_start(void)
+ 		struct memcomp_decomp_ctx *ctx;
+ 
+ 		ctx = &per_cpu(memcomp_decomp_ctxs, cpu);
+-		ctx->tfm = crypto_alloc_comp(memcomp_compressor, 0, 0);
++		ctx->tfm = crypto_alloc_acomp(memcomp_compressor, 0, CRYPTO_ALG_ASYNC);
+ 		if (IS_ERR(ctx->tfm)) {
+ 			ret = PTR_ERR(ctx->tfm);
+ 			ctx->tfm = NULL;
+@@ -3336,7 +3354,7 @@ static void memcomp_select_worker(struct work_struct *work)
+ 		goto out;
+ 	}
+ 
+-	if (crypto_has_comp(select->compressor, 0, 0) != 1) {
++	if (crypto_has_acomp(select->compressor, 0, CRYPTO_ALG_ASYNC) != 1) {
+ 		if (time_before(now, select->deadline)) {
+ 			/* Not mod_: a registration may have asked for sooner. */
+ 			queue_delayed_work(system_unbound_wq, &select->work,
+@@ -3347,7 +3365,7 @@ static void memcomp_select_worker(struct work_struct *work)
+ 	}
+ 	/* The synchronous choice is final; keep listening for its async form. */
+ 	select->decided = true;
+-	if (crypto_has_comp(select->compressor, 0, 0) == 1 &&
++	if (crypto_has_acomp(select->compressor, 0, CRYPTO_ALG_ASYNC) == 1 &&
+ 	    !memcomp_start()) {
+ 		select->started = true;
+ 		goto out;
+@@ -3357,7 +3375,7 @@ static void memcomp_select_worker(struct work_struct *work)
+ 		pr_warn("falling back to %s\n", MEMCOMP_FALLBACK_COMPRESSOR);
+ 		strscpy(select->compressor, MEMCOMP_FALLBACK_COMPRESSOR,
+ 			sizeof(memcomp_compressor));
+-		if (crypto_has_comp(select->compressor, 0, 0) == 1 &&
++		if (crypto_has_acomp(select->compressor, 0, CRYPTO_ALG_ASYNC) == 1 &&
+ 		    !memcomp_start()) {
+ 			select->started = true;
+ 			goto out;
+diff --git a/mm/memcomp/fault.h b/mm/memcomp/fault.h
+index e051b0ee2..c34b85ef3 100644
+--- a/mm/memcomp/fault.h
++++ b/mm/memcomp/fault.h
+@@ -70,7 +70,7 @@ static inline vm_fault_t mc16_load(struct vm_fault *vmf, bool *locked)
+ 		    base_addr + ((unsigned long)encoded_pages << PAGE_SHIFT) > max_end)
+ 			goto fallback_single;
+ 		orders = thp_vma_allowable_orders(vma, vma->vm_flags,
+-						  TVA_IN_PF | TVA_ENFORCE_SYSFS,
++						  TVA_PAGEFAULT,
+ 						  BIT(PMD_ORDER) - 1);
+ 		orders = thp_vma_suitable_orders(vma, vmf->address, orders);
+ 		order = order_base_2(encoded_pages);
+@@ -106,7 +106,7 @@ static inline vm_fault_t mc16_load(struct vm_fault *vmf, bool *locked)
+ fallback_alloc:
+ 	alloc_gfp = memcomp_fault_alloc_gfp(vma, nr_pages);
+ 	folio = vma_alloc_folio(alloc_gfp, order_base_2(nr_pages),
+-				vma, start_addr, false);
++				vma, start_addr);
+ 	if (!folio) {
+ 		if (nr_pages > 1)
+ 			goto fallback_single;
+diff --git a/mm/memcomp/load.h b/mm/memcomp/load.h
+index 49b79f8a7..1bb612ccd 100644
+--- a/mm/memcomp/load.h
++++ b/mm/memcomp/load.h
+@@ -49,13 +49,12 @@ static inline int mc16_load_page(struct memcomp_ref *ref, void *dst)
+ 		goto out;
+ 	}
+ 	/* Refresh and writeback cannot free this handle while T is held. */
+-	src = zs_map_object(memcomp_pools[0], word, ZS_MM_RO);
+-	if (!src) {
+-		ret = -EIO;
+-		goto out;
+-	}
++	local_lock(&memcomp_read_bufs.lock);
++	src = zs_obj_read_begin(memcomp_pools[0], word,
++				this_cpu_ptr(&memcomp_read_bufs)->buf);
+ 	ret = memcomp_decompress_payload(src, bytes, dst);
+-	zs_unmap_object(memcomp_pools[0], word);
++	zs_obj_read_end(memcomp_pools[0], word, (void *)src);
++	local_unlock(&memcomp_read_bufs.lock);
+ out:
+ 	mutex_unlock(memcomp_lock_of(ref->token));
+ 	return ret;
+diff --git a/mm/memcomp_rmap.h b/mm/memcomp_rmap.h
+index 52cdd471a..4bfb29271 100644
+--- a/mm/memcomp_rmap.h
++++ b/mm/memcomp_rmap.h
+@@ -85,8 +85,8 @@ static int memcomp_unmap_ptes(struct page_vma_mapped_walk *pvmw,
+ 	flush_cache_range(vma, address, address + nr * PAGE_SIZE);
+ 	old = get_and_clear_full_ptes(mm, address, pvmw->pte, nr, 0);
+ 	if (should_defer_flush(mm, flags)) {
+-		for (i = 0; i < nr; i++)
+-			set_tlb_ubc_flush_pending(mm, old, address + i * PAGE_SIZE);
++		set_tlb_ubc_flush_pending(mm, old, address,
++					  address + nr * PAGE_SIZE);
+ 	} else {
+ 		flush_tlb_range(vma, address, address + nr * PAGE_SIZE);
+ 	}
+diff --git a/mm/page_io.c b/mm/page_io.c
+index 32bf9fc32..66ffc25af 100644
+--- a/mm/page_io.c
++++ b/mm/page_io.c
+@@ -660,7 +660,7 @@ static void swap_read_folio_common(struct folio *folio, struct swap_iocb **plug,
+ /* The outer memcomp user-folio read accounts for this transport operation. */
+ void swap_read_folio_memcomp(struct folio *folio, struct swap_iocb **plug)
+ {
+-	struct swap_info_struct *sis = swp_swap_info(folio->swap);
++	struct swap_info_struct *sis = __swap_entry_to_info(folio->swap);
+ 	bool synchronous = sis->flags & SWP_SYNCHRONOUS_IO;
+ 
+ 	VM_BUG_ON_FOLIO(!folio_test_swapcache(folio) && !synchronous, folio);
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 91510d81c..e89dd6329 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -877,7 +877,7 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
+ 
+ #ifdef CONFIG_MEMCOMP
+ 		if (reclaimed && !mapping_exiting(mapping) &&
+-		    !swap_memcomp_transport_test(swp_swap_info(swap),
++		    !swap_memcomp_transport_test(__swap_entry_to_info(swap),
+ 					 swp_offset(swap)))
+ #else
+ 		if (reclaimed && !mapping_exiting(mapping))
+@@ -1749,7 +1749,8 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 				}
+ 				if (folio_test_large(folio)) {
+ 					/* cannot split folio, skip it */
+-					if (!can_split_folio(folio, 1, NULL))
++					if (folio_expected_ref_count(folio) !=
++					    folio_ref_count(folio) - 1)
+ 						goto activate_locked;
+ 					/*
+ 					 * Split partially mapped folios right away.
+-- 
+2.50.1
+

@@ -31,6 +31,10 @@ on:
         description: '内核后缀（默认 oneplus13-4k-aosp17；同步用于 Artifact 名与 uname -r LOCALVERSION，修改后缀须跑 mode=full）'
         type: string
         default: 'oneplus13-4k-aosp17'
+      memcomp:
+        description: '实验：memcomp 代替 zram（匿名页/shmem 压缩后存内存、不用 swap、lz4；去掉一加 hybridswap 等 4 个模块）。切换须跑 mode=full'
+        type: boolean
+        default: false
       upload_image:
         description: '把 96 MiB 直刷镜像也传进 artifact（上行约 85 KB/s，多 5~10 分钟）；不勾时镜像在编译机 out-runs/，scp 取'
         type: boolean
@@ -58,6 +62,8 @@ jobs:
       # ThinLTO 后端并发上限（opt/thinlto.py；上游已去掉 ThinLTO，本 fork 保留）。24 核 48 GB 下 12 线程，run #50 验证过
       OP13_LTO_JOBS: '12'
       KERNEL_SUFFIX: ${{ inputs.kernel_suffix || 'oneplus13-4k-aosp17' }}
+      # memcomp（opt/memcomp）：opt/apply.sh 打补丁、并入 opt/memcomp/gki.conf 与 opt/memcomp/mods-drop.txt
+      OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
     steps:
       # clean: false —— 保留热工作区里的 src/、ref_8550/ 与 out/
       - uses: actions/checkout@v4
@@ -426,6 +432,7 @@ jobs:
             cat out/gki/include/config/kernel.release 2>/dev/null || true
             echo "src/common HEAD: $(git -C src/common rev-parse --short HEAD 2>/dev/null || echo unknown)"
             echo "mode: ${{ inputs.mode }}  daily_mode: ${{ inputs.daily_mode }}"
+            echo "memcomp: ${{ inputs.memcomp && 'on（代替 zram，opt/memcomp）' || 'off' }}"
             echo "kernel_suffix: ${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
             echo '### 体积与 SHA256'
             for f in out/boot/boot-full.img out/boot/boot-full-flash-avb.img; do

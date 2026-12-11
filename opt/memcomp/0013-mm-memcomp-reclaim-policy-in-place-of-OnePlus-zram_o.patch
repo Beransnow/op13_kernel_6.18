@@ -1,0 +1,95 @@
+From 061e672ef728ba94fdb60f875097b5390789f164 Mon Sep 17 00:00:00 2001
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:20:19 +0000
+Subject: [PATCH 13/14] mm: memcomp: reclaim policy in place of OnePlus'
+ zram_opt
+
+---
+ mm/memcomp.c | 64 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 64 insertions(+)
+
+diff --git a/mm/memcomp.c b/mm/memcomp.c
+index 473e218f1..4aee69219 100644
+--- a/mm/memcomp.c
++++ b/mm/memcomp.c
+@@ -16,6 +16,9 @@
+ #define pr_fmt(fmt) "memcomp: " fmt
+ 
+ #include <crypto/acompress.h>
++#include <linux/moduleparam.h>
++#include <linux/sched/rt.h>
++#include <trace/hooks/vmscan.h>
+ #include <crypto/algapi.h>
+ #include <linux/atomic.h>
+ #include <linux/bitmap.h>
+@@ -3404,6 +3407,67 @@ static int __init memcomp_init(void)
+ }
+ late_initcall(memcomp_init);
+ 
++/*
++ * Reclaim policy over memcomp, in place of the OnePlus zram_opt module that
++ * the OnePlus 13 ran over its zram (dropped with it):
++ *
++ * - kswapd and direct reclaim take different swappiness: kswapd compresses
++ *   anon eagerly in the background (160), a task reclaiming for itself
++ *   prefers file pages (60), as zram_opt set them.
++ * - zram_opt stopped anon reclaim when the zram device was nearly full.
++ *   memcomp has no device size, so the same stop is a cap on the logical
++ *   bytes it holds, as a share of RAM: 75%, the 11 GB zram of a 15 GB phone.
++ * - RT and deadline tasks are not throttled in direct reclaim (zram_opt also
++ *   exempted OnePlus' UX tasks, which only its scheduler module can tell).
++ *
++ * All three are module parameters of memcomp (/sys/module/memcomp/parameters).
++ */
++static int memcomp_kswapd_swappiness = 160;
++module_param_named(kswapd_swappiness, memcomp_kswapd_swappiness, int, 0644);
++static int memcomp_direct_swappiness = 60;
++module_param_named(direct_swappiness, memcomp_direct_swappiness, int, 0644);
++static unsigned int memcomp_max_stored_pct = 75;
++module_param_named(max_stored_pct, memcomp_max_stored_pct, uint, 0644);
++
++static void memcomp_tune_swappiness(void *data, int *swappiness)
++{
++	u64 limit;
++
++	if (!memcomp_available())
++		return;
++	limit = ((u64)totalram_pages() << PAGE_SHIFT) / 100 *
++		READ_ONCE(memcomp_max_stored_pct);
++	if ((u64)atomic64_read(&memcomp_stored_bytes) >= limit) {
++		*swappiness = 0;
++		return;
++	}
++	*swappiness = clamp(current_is_kswapd() ?
++			    READ_ONCE(memcomp_kswapd_swappiness) :
++			    READ_ONCE(memcomp_direct_swappiness),
++			    0, MAX_SWAPPINESS);
++}
++
++static void memcomp_throttle_bypass(void *data, bool *bypass)
++{
++	if (rt_or_dl_task(current))
++		*bypass = true;
++}
++
++static int __init memcomp_policy_init(void)
++{
++	int ret;
++
++	ret = register_trace_android_vh_tune_swappiness(memcomp_tune_swappiness,
++							NULL);
++	if (!ret)
++		ret = register_trace_android_vh_throttle_direct_reclaim_bypass(
++				memcomp_throttle_bypass, NULL);
++	if (ret)
++		pr_warn("memcomp: reclaim policy hooks not registered: %d\n", ret);
++	return 0;
++}
++late_initcall_sync(memcomp_policy_init);
++
+ #ifdef CONFIG_SYSFS
+ static ssize_t stat_show(struct kobject *kobj,
+ 			 struct kobj_attribute *attr, char *buf)
+-- 
+2.50.1
+

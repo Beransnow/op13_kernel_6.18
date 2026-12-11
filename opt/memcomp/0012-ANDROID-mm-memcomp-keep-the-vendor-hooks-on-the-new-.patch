@@ -1,0 +1,47 @@
+From e932761edfe3ffbad184f764b801f8fd1e46d98d Mon Sep 17 00:00:00 2001
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:19:13 +0000
+Subject: [PATCH 12/14] ANDROID: mm: memcomp: keep the vendor hooks on the new
+ reclaim paths
+
+(cherry picked from commit 6e8d15c3e, nakixii/linux memcomp/android16-6.12)
+---
+ fs/proc/task_mmu.c | 1 +
+ mm/shmem.c         | 2 ++
+ 2 files changed, 3 insertions(+)
+
+diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
+index ce049028b..56af17160 100644
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -1126,6 +1126,7 @@ static void smaps_pte_entry(pte_t *pte, unsigned long addr,
+ 
+ 					do_div(pss_delta, mapcount);
+ 					mss->swap_pss += pss_delta;
++					mss->swap_shared += PAGE_SIZE;
+ 				} else {
+ 					mss->swap_pss += (u64)PAGE_SIZE << PSS_SHIFT;
+ 				}
+diff --git a/mm/shmem.c b/mm/shmem.c
+index a21daf7d7..8c81c430b 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -1739,6 +1739,7 @@ int shmem_writeout(struct folio *folio, struct swap_iocb **plug,
+ 			 * and hand a block back that nothing released.
+ 			 */
+ 			shmem_recalc_inode(inode, 0, 1);
++			trace_android_vh_shmem_mod_swapped(folio->mapping, 1);
+ 			shmem_delete_from_page_cache(folio,
+ 						     swp_to_radix_entry(mc_entry));
+ 			if (folio_test_dirty(folio))
+@@ -2584,6 +2585,7 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
+ 			goto mc_folio;
+ 
+ 		shmem_recalc_inode(inode, 1, -1);
++		trace_android_vh_shmem_mod_swapped(folio->mapping, -1);
+ 		if (sgp == SGP_WRITE)
+ 			folio_mark_accessed(folio);
+ 		folio_mark_dirty(folio);
+-- 
+2.50.1
+

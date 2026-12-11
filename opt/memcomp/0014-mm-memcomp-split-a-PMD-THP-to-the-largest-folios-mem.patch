@@ -1,0 +1,76 @@
+From bc038f504434764e31430c27cbbfb994a608c6b9 Mon Sep 17 00:00:00 2001
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:42:57 +0000
+Subject: [PATCH 14/14] mm: memcomp: split a PMD THP to the largest folios
+ memcomp stores
+
+memcomp stores at most 16 pages as one folio (MEMCOMP_MAX_COMPRESS_PAGES); reclaim reserved
+a larger one only to fail and fall back to swap, so with no swap a PMD THP (transparent_hugepage=
+always) was never reclaimed: 1.4 GB of compressible THP-backed anon in a 1 GB QEMU guest ran it
+out of memory. Reclaim now splits such a folio to 64K folios, which memcomp stores, the rest
+going back on the list.
+---
+ include/linux/memcomp.h |  2 ++
+ mm/memcomp.c            |  2 +-
+ mm/vmscan.c             | 19 ++++++++++++++++---
+ 3 files changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/include/linux/memcomp.h b/include/linux/memcomp.h
+index 728575e98..c37a0caad 100644
+--- a/include/linux/memcomp.h
++++ b/include/linux/memcomp.h
+@@ -28,6 +28,8 @@ struct memcomp_ref {
+ 
+ /* The most pages one asynchronous compression batch takes. */
+ #define MEMCOMP_ASYNC_PAGES 32
++/* The most pages memcomp stores as one folio (its span); larger folios are split to it */
++#define MEMCOMP_MAX_FOLIO_PAGES 16
+ 
+ enum memcomp_reclaim_source {
+ 	MEMCOMP_RECLAIM_DIRECT,
+diff --git a/mm/memcomp.c b/mm/memcomp.c
+index 4aee69219..aa4f4e27f 100644
+--- a/mm/memcomp.c
++++ b/mm/memcomp.c
+@@ -79,7 +79,7 @@
+ #define MEMCOMP_MAX_BORROWED_COMP_CTXS 1
+ #define MEMCOMP_DEFAULT_COMPRESSOR CONFIG_MEMCOMP_DEFAULT_COMPRESSOR
+ #define MEMCOMP_MAX_COMPRESSED_SIZE (2 * PAGE_SIZE)
+-#define MEMCOMP_MAX_COMPRESS_PAGES 16
++#define MEMCOMP_MAX_COMPRESS_PAGES MEMCOMP_MAX_FOLIO_PAGES
+ #define MEMCOMP_COMPRESSOR_NAME_LEN 32
+ #define MEMCOMP_CTX_TIMING_SAMPLE_SHIFT 8
+ #define MEMCOMP_CTX_TIMING_SAMPLE_INTERVAL \
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index e89dd6329..ab2d4af5b 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1760,9 +1760,22 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 						      folio_test_partially_mapped(folio)) &&
+ 					    split_folio_to_list(folio, folio_list))
+ 						goto activate_locked;
+-					if (nr_pages > 1 && !folio_test_large(folio)) {
+-						sc->nr_scanned -= nr_pages - 1;
+-						nr_pages = 1;
++					/*
++					 * memcomp stores at most MEMCOMP_MAX_FOLIO_PAGES
++					 * as one folio.  A larger one (a PMD THP) would
++					 * otherwise only ever take the swap fallback, and
++					 * without swap stay in memory for good: split it
++					 * to the largest folios memcomp takes, the rest
++					 * going back on the list to be reclaimed in turn.
++					 */
++					if (folio_test_large(folio) &&
++					    folio_nr_pages(folio) > MEMCOMP_MAX_FOLIO_PAGES &&
++					    split_folio_to_list_to_order(folio, folio_list,
++						    ilog2(MEMCOMP_MAX_FOLIO_PAGES)))
++						goto memcomp_fallback_swap;
++					if (nr_pages > folio_nr_pages(folio)) {
++						sc->nr_scanned -= nr_pages - folio_nr_pages(folio);
++						nr_pages = folio_nr_pages(folio);
+ 					}
+ 				}
+ 				memcomp_source = current_is_kswapd() ?
+-- 
+2.50.1
+

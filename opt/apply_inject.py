@@ -212,6 +212,7 @@ vendor/oplus/kernel/dfr/common/shutdown_detect/shutdown_detect.c|!bdev->bd_inode
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ch->props.err_cb)
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ev->props.err_cb)
 vendor/oplus/kernel/charger/v2/oplus_chg_plc.c|op13 fork: /proc/charger first
+vendor/oplus/kernel/charger/bazel/v2/oplus_chg_plc.c|op13 fork: /proc/charger first
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"

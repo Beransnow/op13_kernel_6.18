@@ -3,8 +3,7 @@
 scripts/fetch.sh 锁定值（workflow 在拉源码之前调用；scripts/ 在构建结束时还原）。
 
 输出：src/pins.lock（路径、方式、解析结果、上游锁定、实际使用，制表符分隔；放在 src/ 下，因为 src/common
-换版本时 workflow 会清掉 out/），run 摘要里的一张表（$GITHUB_STEP_SUMMARY），以及 src/pins.env 里的
-OP13_NOMOUNT_REV（NoMount 由本 fork 的 workflow 在同一步里拉取，不在 fetch.sh 里：那一步 source 它）。
+换版本时 workflow 会清掉 out/），以及 run 摘要里的一张表（$GITHUB_STEP_SUMMARY）。
 --mode upstream：不改写，只记录上游锁定值并报告各仓库有没有更新。解析失败的一项沿用上游锁定值，打警告。
 """
 import fnmatch
@@ -101,13 +100,6 @@ for m in re.finditer(r'^([A-Z0-9]+)_URL=(\S+)\n\1_REV=([0-9a-f]{40})', text, re.
     path = {"KSU": "src/KernelSU-LKM", "NOMOUNT": "src/nomount"}.get(m.group(1))
     if path:
         pins[path] = {"url": m.group(2), "sha": m.group(3), "kind": "var", "var": m.group(1)}
-# NoMount: pinned by this fork's workflow, unless upstream's fetch.sh has it
-if "src/nomount" not in pins:
-    wf = open(workflow, encoding="utf-8").read()
-    u = re.search(r"NOMOUNT_URL=(\S+)", wf)
-    r = re.search(r"NOMOUNT_REV=\$\{OP13_NOMOUNT_REV:-([0-9a-f]{40})\}", wf) or re.search(r"NOMOUNT_REV=([0-9a-f]{40})", wf)
-    if u and r:
-        pins["src/nomount"] = {"url": u.group(1), "sha": r.group(1), "kind": "env"}
 if len(pins) < 8:
     sys.exit(f"pins: only {len(pins)} pins parsed from scripts/fetch.sh")
 
@@ -174,9 +166,6 @@ with open(os.path.join(root, "src", "pins.lock"), "w", encoding="utf-8") as f:
     f.write("# path\tway\tresolved as\tupstream pin\tused\n")
     for r in rows:
         f.write("\t".join(r) + "\n")
-with open(os.path.join(root, "src", "pins.env"), "w", encoding="utf-8") as f:
-    if "src/nomount" in used:
-        f.write(f"OP13_NOMOUNT_REV={used['src/nomount']}\n")
 
 moved = [r for r in rows if r[4] != r[3]]
 print(f"pins: mode {mode}: {len(rows)} sources, {len(moved)} past upstream's pin")

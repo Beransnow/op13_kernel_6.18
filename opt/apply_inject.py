@@ -4,14 +4,16 @@
 上游 palazik/op13_kernel_6.18 已包含性能层（perf/、tools/perf_tune.py，OP13_PERF=1）、zstd 驱动层和
 op13 驱动修复（rmnet_shs/perf、mm_osvelte、shutdown_detect、io_metrics、GSI）。这里只放上游没有、
 本 fork 要保留的部分：
-- 内置 KernelSU（tiann/KernelSU，即上游 scripts/fetch.sh 锁定的 src/KernelSU-LKM）与 NoMount：
-  tools/prep_common.sh 接入源码，tools/config_gki.sh 打开 opt/gki.conf 的开关并逐条核对
+- 内置 KernelSU（tiann/KernelSU，src/KernelSU-LKM；版本见 opt/pins.conf）：tools/prep_common.sh 接入源码，
+  tools/config_gki.sh 打开 opt/gki.conf 的开关并逐条核对（NoMount 自上游 3b496e4 起由上游内置）
 - 内核名后缀 kernel_suffix 与构建标识：scripts/env.sh、tools/config_gki.sh、scripts/build_gki.sh
 - 模块裁剪 opt/mods-drop.txt：scripts/build_vendor.sh 不编，scripts/build_bootimg.sh 不进镜像
 - 构建提速：vendor-prep-cache、pass 1 跳过必败的 peach、strip+sign 并行、不再链接用不上的 boot.img
 - 修复落地检查：上游 oplus_fix.py 对 op13 树的修复必须真的落地（它找不到原文时静默跳过）
-- fork 自己的 vendor 源码修复 opt/vendor_fix.py：scripts/build_vendor.sh 在 op13 树 prepare 之后、存缓存之前调用
-  （显示驱动由 build_display.sh 从这棵树拷，一并生效），scripts/build_extra.sh 对每个目录以 --if-present 调用
+- fork 自己的 vendor 源码修复 opt/vendor_fix.py（只放上游 scripts/vendor_fix.py 没有的）：scripts/build_vendor.sh
+  在 op13 树上、上游的修复之后、存缓存之前调用（显示驱动由 build_display.sh 从这棵树拷，一并生效）
+- memcomp（OP13_MEMCOMP=1）：tools/prep_common.sh 打 opt/memcomp/*.patch，tools/config_gki.sh 并入
+  opt/memcomp/gki.conf、perf/gki.conf 去掉 zram 开关，模块裁剪并入 opt/memcomp/mods-drop.txt
 - ThinLTO（上游 093bbed 去掉了）：tools/prep_common.sh 调用 opt/thinlto.py，opt/gki.conf 打开 LTO_CLANG_THIN、
   关闭 MODVERSIONS/GENDWARFKSYMS，tools/config_gki.sh 的必开检查随之去掉 GENDWARFKSYMS
 CI 的 if: always() 步骤用 git checkout -- scripts/ tools/ 还原。
@@ -39,27 +41,6 @@ PARALLEL_STRIP_BLOCK = r'''# op13: parallel strip+sign（xargs -P，任一失败
 	"$O/scripts/sign-file" sha256 "$O/certs/signing_key.pem" "$O/certs/signing_key.x509" "$K/$(basename "$f")" || exit 1
 ' _
 
-'''
-
-NOMOUNT_BLOCK = r'''# ---- NoMount built-in VFS 路径重定向（opt/apply.sh 注入）----
-NM_SRC=$ROOT/src/nomount/kernel/src
-[ -f "$NM_SRC/Kconfig" ] || { echo "NoMount: $NM_SRC missing"; exit 1; }
-ln -sfn ../../nomount/kernel/src "$C/fs/nomount"
-[ -f "$C/fs/nomount/Kconfig" ] || { echo "NoMount: fs/nomount link broken"; exit 1; }
-grep -q 'CONFIG_NOMOUNT' "$C/fs/Makefile" || printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> "$C/fs/Makefile"
-if ! grep -q 'source "fs/nomount/Kconfig"' "$C/fs/Kconfig"; then
-	awk '
-		/^endmenu/ { last_match = NR }
-		{ lines[NR] = $0 }
-		END {
-			for (i = 1; i <= NR; i++) {
-				if (i == last_match) print "source \"fs/nomount/Kconfig\""
-				print lines[i]
-			}
-		}
-	' "$C/fs/Kconfig" > "$C/fs/Kconfig.tmp" && mv "$C/fs/Kconfig.tmp" "$C/fs/Kconfig"
-fi
-echo "NoMount: built-in VFS redirection wired at fs/nomount"
 '''
 
 KSU_BLOCK = r'''# ---- op13 fork: KernelSU 内置（opt/apply.sh 注入；上游改成了可加载模块 scripts/build_ksu_lkm.sh）----
@@ -90,6 +71,17 @@ OP13_FORK_CONF=("$OP13_ROOT/opt/gki.conf")
 [ "${OP13_MEMCOMP:-0}" = 1 ] && OP13_FORK_CONF+=("$OP13_ROOT/opt/memcomp/gki.conf")
 OP13_FORK_SW=$(cat "${OP13_FORK_CONF[@]}" | grep -vE '^[[:space:]]*(#|$)' | tr '\n' ' ')
 [ -n "$OP13_FORK_SW" ] && $C/scripts/config --file "$O/.config" $OP13_FORK_SW
+'''
+
+# memcomp 没有 zram：perf/gki.conf 里的 zram 开关（后端、默认算法）不可能生效，上游的逐条核对会中止构建。
+# OP13_MEMCOMP=1 时 perf 开关取自去掉 ZRAM_* 行的副本，设置和核对都用它（run #57）
+PERF_MEMCOMP = r'''# ---- op13 fork: memcomp（OP13_MEMCOMP=1）没有 zram：perf/gki.conf 去掉 ZRAM_* 开关（opt/apply.sh 注入）----
+OP13_PERF_CONF=$ROOT/perf/gki.conf
+if [ "${OP13_MEMCOMP:-0}" = 1 ]; then
+	OP13_PERF_CONF=$O/../perf-gki.memcomp.conf
+	grep -vE '^[[:space:]]*-[-a-z]+[[:space:]]+ZRAM_' "$ROOT/perf/gki.conf" > "$OP13_PERF_CONF"
+	echo "config_gki: memcomp: perf/gki.conf without its $(grep -cE '^[[:space:]]*-[-a-z]+[[:space:]]+ZRAM_' "$ROOT/perf/gki.conf") zram switches"
+fi
 '''
 
 CONFIG_FORK_CHECK = r'''# ---- op13 fork: opt/gki.conf 关掉了 GENDWARFKSYMS（ThinLTO），上游的必开检查里去掉它（opt/apply.sh 注入）----
@@ -154,7 +146,8 @@ vp_key() {
 	for f in "$ROOT/scripts/build_vendor.sh" "$ROOT/scripts/bzl_eval.py" "$ROOT/scripts/vendor_fix618.py" \
 		"$ROOT/scripts/par_fix618.py" "$ROOT/scripts/oplus_fix.py" "$ROOT/scripts/tp_fix.py" \
 		"$ROOT/scripts/env.sh" "$REF/k618_fix618.py" "$REF/k618_tp_fix.py" \
-		"$ROOT/device/op13/oplus-features.config" "$ROOT/out/soc-kconfig/.config" "$ROOT/opt/vendor_fix.py"; do
+		"$ROOT/device/op13/oplus-features.config" "$ROOT/out/soc-kconfig/.config" "$ROOT/opt/vendor_fix.py" \
+		"$ROOT/scripts/vendor_fix.py"; do
 		[ -f "$f" ] || continue
 		h="$h$(sha256sum "$f" | cut -d' ' -f1)"
 	done
@@ -221,32 +214,9 @@ while IFS='|' read -r _rel _want; do
 	*) grep -qF -- "$_want" "$_f" || { echo "build_vendor: opt 修复未生效：$_rel 缺 '$_want'"; op13_fix_ok=; } ;;
 	esac
 done <<'OP13FIX'
-vendor/qcom/opensource/datarmnet-ext/shs/rmnet_shs_main.c|numa_drop_add(&DATARMNETe95ad852b4->
-vendor/qcom/opensource/datarmnet-ext/perf/rmnet_perf_tcp.c|!tcp_hashinfo
-vendor/oplus/kernel/mm/mm_osvelte/lowmem-dbg.c|kill_pid(task_tgid(bad_process), SIGABRT, 1);
-vendor/oplus/kernel/dfr/common/shutdown_detect/shutdown_detect.c|!bdev->bd_inode
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ch->props.err_cb)
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ev->props.err_cb)
-vendor/oplus/kernel/charger/v2/oplus_chg_plc.c|op13 fork: /proc/charger first
-vendor/oplus/kernel/charger/bazel/v2/oplus_chg_plc.c|op13 fork: /proc/charger first
-vendor/oplus/kernel/charger/v2/include/oplus_chg.h|oplus_log_level >= LOG_LEVEL_INFO && OP13_RL()
-vendor/oplus/kernel/charger/bazel/v2/include/oplus_chg.h|oplus_log_level >= LOG_LEVEL_INFO && OP13_RL()
-vendor/oplus/kernel/charger/v2/monitor/oplus_monitor_core.c|op13 fork: rate-limited
-vendor/oplus/kernel/charger/bazel/v2/monitor/oplus_monitor_core.c|op13 fork: rate-limited
-vendor/oplus/kernel/bluetooth/btuart/common/wq_dynamic_priority/oplus_btuart_ux.c|op13 fork: rate-limited
-vendor/oplus/kernel/network/oplus_network_esim/oplus_network_esim.c|op13 fork: rate-limited per call site
-vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_adfr.c|op13 fork: rate-limited
-vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_onscreenfingerprint.c|op13 fork: rate-limited
-vendor/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c|op13 fork: rate-limited
-vendor/oplus/kernel/device_info/tri_state_key/oplus_tri_key.c|op13 fork: rate-limited
-vendor/qcom/opensource/display-drivers/msm/sde/sde_crtc.c|op13 fork: set once
-vendor/qcom/opensource/display-drivers/msm/dsi/dsi_display.c|op13 fork: rate-limited
 vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c|op13 fork: rate-limited
-vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_display_bl.c|op13 fork: rate-limited
-vendor/oplus/secure/biometrics/fingerprints/bsp/uff/driver/fp_driver.c|op13 fork: rate-limited
-vendor/oplus/kernel/charger/v2/include/oplus_chg.h|RATELIMIT_STATE_INIT_FLAGS(k618_chg_rs
-vendor/oplus/kernel/charger/bazel/v2/include/oplus_chg.h|RATELIMIT_STATE_INIT_FLAGS(k618_chg_rs
-vendor/qcom/opensource/wlan/platform/inc/cnss2.h|op13 fork: the type qcacld (op15 tree) uses
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"
@@ -265,18 +235,11 @@ if [ -n "$VK2" ] && vp_restore "$P2" "op15-$VK2"; then
 else
 	rm -rf "$P2"
 	prepare "$P2" "$ROOT/src/mods8850" 6.12
-	# op13 fork: op15 树只编 Wi-Fi 等少数模块，只给它的 Wi-Fi 打 opt/vendor_fix.py 的修复（日志限频）
-	python3 -I "$ROOT/opt/vendor_fix.py" --only qcacld "$P2/tree"
+	# （它的 Wi-Fi 修复由上游的 scripts/vendor_fix.py --only qcacld 打，紧跟在后面，并由上游核对）
 	if [ -n "$VK2" ]; then
 		vp_save "$P2" "op15-$VK2"
 	fi
 fi
-grep -q 'op13 fork: rate-limited' "$P2/tree/vendor/qcom/opensource/wlan/qcacld-3.0/components/pmo/core/src/wlan_pmo_suspend_resume.c" \
-	|| { echo "build_vendor: opt 修复未生效：op15 树的 qcacld pmo"; exit 1; }
-# op13 树的 cnss2.h 照 op15 qcacld 的回调类型改了（opt/vendor_fix.py，kCFI）：op15 的写法变了就得跟着改
-grep -A1 '^static void pld_pcie_uevent(struct pci_dev \*pdev,' "$P2/tree/vendor/qcom/opensource/wlan/qcacld-3.0/core/pld/src/pld_pcie.c" \
-	| grep -q 'enum cnss_driver_status status)' \
-	|| { echo "build_vendor: op15 树 qcacld 的 pld_pcie_uevent 不再是 enum cnss_driver_status：opt/vendor_fix.py 的 cnss2.h 修复要跟着改"; exit 1; }
 '''
 
 DROPPED_BLOCK = '''# ---- op13 fork: opt/mods-drop.txt 模块裁剪（opt/apply.sh 注入；并入上游的 DROP 列表）----
@@ -353,6 +316,12 @@ def patch_config_gki():
         s = s.replace(anchor, CONFIG_FORK + anchor, 1)
         s = s.rstrip("\n") + "\n" + CONFIG_FORK_TAIL
         print("[opt] config_gki.sh: 注入 opt/gki.conf 开关与断言")
+    if "OP13_PERF_CONF" not in s:
+        anchor = "PERF=${OP13_PERF:-1}\n"
+        if s.count(anchor) != 1 or s.count('"$ROOT/perf/gki.conf"') < 2:
+            raise SystemExit("[opt] config_gki.sh: perf/gki.conf 锚点不符")
+        s = s.replace('"$ROOT/perf/gki.conf"', '"$OP13_PERF_CONF"').replace(anchor, PERF_MEMCOMP + anchor, 1)
+        print("[opt] config_gki.sh: memcomp 时 perf/gki.conf 去掉 zram 开关")
     if "opt/gki.conf 关掉了 GENDWARFKSYMS" not in s:
         anchor = "for c in $CHECK; do\n"
         if s.count(anchor) != 1:
@@ -405,9 +374,6 @@ def patch_prep_common():
     if "op13 fork: KernelSU 内置" not in s:
         ins += KSU_BLOCK
         print("[opt] prep_common.sh: 注入内置 KernelSU（src/KernelSU-LKM）")
-    if "NoMount: built-in VFS redirection wired" not in s:
-        ins += NOMOUNT_BLOCK
-        print("[opt] prep_common.sh: 注入 NoMount 内置 VFS 重定向")
     if ins:
         write(rel, s.replace(anchor, ins + anchor, 1))
 
@@ -457,27 +423,6 @@ def patch_build_vendor():
     write(rel, s)
 
 
-EXTRA_FIX_BLOCK = r'''	# op13 fork: 本目录里有的 opt/vendor_fix.py 修复（日志限频等；opt/apply.sh 注入）
-	python3 -I "$ROOT/opt/vendor_fix.py" --if-present "$D"
-	case $dir in touchpanel/synaptics_hbp)
-		grep -q 'op13 fork: rate-limited' "$D/syna_tcm2.c" \
-			|| { echo "build_extra: opt 修复未生效：$dir/syna_tcm2.c"; exit 1; } ;;
-	esac
-'''
-
-
-def patch_build_extra():
-    rel = "scripts/build_extra.sh"
-    s = read(rel)
-    if "opt/vendor_fix.py\" --if-present" in s:
-        return
-    anchor = '\tpython3 -I "$ROOT/scripts/oplus_fix.py" "$D"\n'
-    if s.count(anchor) != 1:
-        raise SystemExit("[opt] build_extra.sh: oplus_fix.py 锚点 count != 1")
-    write(rel, s.replace(anchor, anchor + EXTRA_FIX_BLOCK, 1))
-    print("[opt] build_extra.sh: 每个目录过一遍 opt/vendor_fix.py --if-present")
-
-
 def patch_build_bootimg():
     rel = "scripts/build_bootimg.sh"
     s = read(rel)
@@ -517,6 +462,5 @@ if __name__ == "__main__":
     patch_build_gki()
     patch_prep_common()
     patch_build_vendor()
-    patch_build_extra()
     patch_build_bootimg()
     print("[opt] apply_inject 完成")

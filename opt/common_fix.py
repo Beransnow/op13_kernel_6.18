@@ -24,15 +24,6 @@ def edit(rel, old, new, done=None):
     changed.append(rel)
 
 
-# binder：每个以错误结束的 ioctl 都打一行 "ioctl %x %lx returned %d"，-EINTR 除外。-EAGAIN 不是错误：非阻塞的
-# BINDER_WRITE_READ 没有活要干时就这么返回（run #53 开机 42 分钟 4928 行，全是 c0306201 返回 -11）。
-# 它和 -EINTR 一样不打，其余错误照旧
-edit("drivers/android/binder.c",
-     "\tif (ret && ret != -EINTR)\n"
-     '\t\tpr_info("%d:%d ioctl %x %lx returned %d\\n", proc->pid, current->pid, cmd, arg, ret);\n',
-     "\tif (ret && ret != -EINTR && ret != -EAGAIN)\t/* op13 fork: -EAGAIN is no error (opt/common_fix.py) */\n"
-     '\t\tpr_info("%d:%d ioctl %x %lx returned %d\\n", proc->pid, current->pid, cmd, arg, ret);\n')
-
 # arm64：Android 默认 rodata=full，线性映射（整个物理内存在内核里的映射）只能用 4 KB 页，内核访问页缓存、slab、
 # 网络缓冲区时 TLB 压力大。6.18 在 CPU 支持 BBML2、且不会产生 TLB 冲突异常时，线性映射改用大块映射，需要改权限时
 # 再就地拆分。名单只收厂商担保过不产生冲突异常的实现，Oryon 不在其中。一加 13 的 8 颗 Oryon 核（MIDR 0x514f0014、

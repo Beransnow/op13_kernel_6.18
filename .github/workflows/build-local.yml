@@ -135,7 +135,6 @@ jobs:
           set -euo pipefail
           # 外部源码跟随（opt/pins.conf）：构建期改写 scripts/fetch.sh 的锁定值，下面的对齐、check_pins、fetch 都按它走
           python3 -I opt/pins.py --mode "${{ inputs.pins }}" .
-          . src/pins.env
           # 跨分支/跨版本对齐：把 src/common 精确对到 scripts/fetch.sh 锁定的 SHA（内核版本随 fetch.sh 的锁定值变化）
           WANT_COMMON=$(sed -nE 's@.*"src/common\|[^|]+\|([0-9a-f]{40})".*@\1@p' scripts/fetch.sh | head -n 1)
           if [ -z "$WANT_COMMON" ]; then
@@ -157,18 +156,7 @@ jobs:
           bash opt/check_pins.sh
           bash scripts/fetch.sh
 
-          # NoMount 内置 VFS 路径重定向源码（幂等拉取，锁死 commit；opt/apply.sh 注入 fs/nomount 链接）
-          NOMOUNT_URL=https://github.com/maxsteeel/nomount.git
-          # 版本：opt/pins.py 解析出的（src/pins.env 的 OP13_NOMOUNT_REV，见 opt/pins.conf），没有时用这里的
-          NOMOUNT_REV=${OP13_NOMOUNT_REV:-6849f00a342b80338fb4398765f75f014dbcd557}
-          if [ "$(git -C src/nomount rev-parse -q --verify HEAD 2>/dev/null || true)" != "$NOMOUNT_REV" ]; then
-            rm -rf src/nomount
-            mkdir -p src/nomount
-            git -C src/nomount init -q
-            git -C src/nomount remote add origin "$NOMOUNT_URL"
-            git -C src/nomount fetch -q --depth 1 --no-tags origin "$NOMOUNT_REV"
-            git -C src/nomount -c advice.detachedHead=false checkout -q FETCH_HEAD
-          fi
+          # NoMount 由上游 scripts/fetch.sh 拉取（完整历史：它的版本号是 git rev-list --count）、tools/prep_common.sh 内置
           echo "src/nomount: $(git -C src/nomount rev-parse --short HEAD)"
           PATH="/usr/lib/llvm-22/bin:$PATH" LIBCLANG_PATH=/usr/lib/llvm-22/lib \
             make -C src/common ARCH=arm64 LLVM=1 LLVM_IAS=1 rustavailable

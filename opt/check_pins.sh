@@ -33,6 +33,12 @@ PY
 		rm -rf "$path"
 	fi
 done
+# src/nomount：本 fork 以前自己浅克隆（--depth 1），上游 fetch.sh 现在要完整历史（NoMount 的版本号是提交数），
+# 而它见到 HEAD 对得上就跳过：浅克隆的删掉，由 fetch.sh 重新拉取
+if [ "$(git -C src/nomount rev-parse --is-shallow-repository 2>/dev/null || true)" = true ]; then
+	echo "::warning::check_pins: src/nomount 是浅克隆（版本号会算成 1）：删除，由 fetch.sh 带完整历史重新拉取"
+	rm -rf src/nomount
+fi
 # src/soc 上的集成提交来自参考移植（ref_8550/patches/soc-sm8550.patch）：参考移植换了版本（上面删掉重拉），
 # 它的补丁可能变了而 SoC 基线没变，fetch.sh 只看顶上那个提交的标题、不会重打。随它一起重拉（opt/pins.conf 跟随
 # 参考移植时会发生）

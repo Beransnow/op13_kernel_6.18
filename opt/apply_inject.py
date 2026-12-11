@@ -10,6 +10,8 @@ op13 驱动修复（rmnet_shs/perf、mm_osvelte、shutdown_detect、io_metrics�
 - 模块裁剪 opt/mods-drop.txt：scripts/build_vendor.sh 不编，scripts/build_bootimg.sh 不进镜像
 - 构建提速：vendor-prep-cache、pass 1 跳过必败的 peach、strip+sign 并行、不再链接用不上的 boot.img
 - 修复落地检查：上游 oplus_fix.py 对 op13 树的修复必须真的落地（它找不到原文时静默跳过）
+- ThinLTO（上游 093bbed 去掉了）：tools/prep_common.sh 调用 opt/thinlto.py，opt/gki.conf 打开 LTO_CLANG_THIN、
+  关闭 MODVERSIONS/GENDWARFKSYMS，tools/config_gki.sh 的必开检查随之去掉 GENDWARFKSYMS
 CI 的 if: always() 步骤用 git checkout -- scripts/ tools/ 还原。
 """
 import pathlib
@@ -78,6 +80,17 @@ CONFIG_FORK = r'''# ---- op13 fork: opt/gki.conf 开关（opt/apply.sh 注入；
 OP13_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 OP13_FORK_SW=$(grep -vE '^[[:space:]]*(#|$)' "$OP13_ROOT/opt/gki.conf" | tr '\n' ' ')
 [ -n "$OP13_FORK_SW" ] && $C/scripts/config --file "$O/.config" $OP13_FORK_SW
+'''
+
+CONFIG_FORK_CHECK = r'''# ---- op13 fork: opt/gki.conf 关掉了 GENDWARFKSYMS（ThinLTO），上游的必开检查里去掉它（opt/apply.sh 注入）----
+grep -qx -- '-d GENDWARFKSYMS' "$OP13_ROOT/opt/gki.conf" && CHECK=$(echo " $CHECK " | sed -e 's/ GENDWARFKSYMS / /')
+'''
+
+THINLTO_BLOCK = r'''# ---- op13 fork: ThinLTO 链接参数（opt/apply.sh 注入；上游 093bbed 去掉了，本 fork 保留；开关在 opt/gki.conf）----
+if grep -qx -- '-e LTO_CLANG_THIN' "$ROOT/opt/gki.conf"; then
+	python3 -I "$ROOT/opt/thinlto.py" "$C"
+fi
+
 '''
 
 CONFIG_FORK_TAIL = r'''
@@ -285,6 +298,12 @@ def patch_config_gki():
         s = s.replace(anchor, CONFIG_FORK + anchor, 1)
         s = s.rstrip("\n") + "\n" + CONFIG_FORK_TAIL
         print("[opt] config_gki.sh: 注入 opt/gki.conf 开关与断言")
+    if "opt/gki.conf 关掉了 GENDWARFKSYMS" not in s:
+        anchor = "for c in $CHECK; do\n"
+        if s.count(anchor) != 1:
+            raise SystemExit("[opt] config_gki.sh: CHECK 循环锚点 count != 1")
+        s = s.replace(anchor, CONFIG_FORK_CHECK + anchor, 1)
+        print("[opt] config_gki.sh: 必开检查随 opt/gki.conf 去掉 GENDWARFKSYMS（ThinLTO）")
     write(rel, s)
 
 
@@ -322,6 +341,12 @@ def patch_prep_common():
     if s.count(anchor) != 1:
         raise SystemExit("[opt] prep_common.sh: built-in initramfs 注释锚点 count != 1")
     ins = ""
+    if "op13 fork: ThinLTO 链接参数" not in s:
+        # 必须在上游 perf_tune.py 之后：两者都改 src/common 的 Makefile，各自的锚点互不重叠
+        if s.find("tools/perf_tune.py\" \"$C\"") > s.find(anchor):
+            raise SystemExit("[opt] prep_common.sh: perf_tune.py 调用不在 built-in initramfs 锚点之前")
+        ins += THINLTO_BLOCK
+        print("[opt] prep_common.sh: 注入 ThinLTO 链接参数（opt/thinlto.py）")
     if "op13 fork: KernelSU 内置" not in s:
         ins += KSU_BLOCK
         print("[opt] prep_common.sh: 注入内置 KernelSU（src/KernelSU-LKM）")

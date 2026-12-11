@@ -51,7 +51,7 @@ jobs:
       # 上游开关：性能层常开；daily_mode=false 等于上游的 bring-up logger（挂起重启、开机期限、panic=0）
       OP13_PERF: '1'
       OP13_LOGGER: ${{ inputs.daily_mode && '0' || '1' }}
-      # ThinLTO 后端并发上限（tools/perf_tune.py）；与之前 opt/ 的 12 线程一致
+      # ThinLTO 后端并发上限（opt/thinlto.py；上游已去掉 ThinLTO，本 fork 保留）。24 核 48 GB 下 12 线程，run #50 验证过
       OP13_LTO_JOBS: '12'
       KERNEL_SUFFIX: ${{ inputs.kernel_suffix || 'oneplus13-4k-aosp17' }}
     steps:

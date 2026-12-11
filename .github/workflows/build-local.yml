@@ -148,6 +148,8 @@ jobs:
             rm -rf out dist
             git -C src/soc clean -fdq 2>/dev/null || true
           fi
+          # 已有源码目录与 fetch.sh 锁定版本不符时删掉重拉（fetch.sh 只看目录在不在，不核对版本）
+          bash opt/check_pins.sh
           bash scripts/fetch.sh
 
           # NoMount 内置 VFS 路径重定向源码（幂等拉取，锁死 commit；opt/apply.sh 注入 fs/nomount 链接）
@@ -371,14 +373,23 @@ jobs:
           printf '%s' "$REL" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._+-]{0,80}$' || REL="6.18-unknown-${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
           echo "rel=$REL" >> "$GITHUB_OUTPUT"
           ccache -s || true
+          # dist/ 每次从空开始：否则复制失败（|| true）时上一次的镜像会留在 artifact 里
+          rm -rf dist
           mkdir -p dist/gki dist/logs
           cp out/gki/arch/arm64/boot/Image out/gki/.config out/gki/Module.symvers \
             out/gki/include/config/kernel.release dist/gki/ 2>/dev/null || true
           [ -d out/gki-staging ] && cp -r out/gki-staging dist/gki/ || true
-          cp -f out/boot/boot-full.img dist/ 2>/dev/null || true
+          # out/ 在编译机上跨 run 保留：镜像只在本次对应步骤成功时才收集，免得把上一次的当成这一次的
+          if [ "${{ steps.bootimg.outcome }}" = success ]; then
+            cp -f out/boot/boot-full.img dist/ 2>/dev/null || true
+          else
+            echo "::warning::本次 Boot image 未成功（${{ steps.bootimg.outcome }}），不收集 out/boot 里的旧镜像"
+          fi
           # 上游的 KernelSU 模块：ColorOS 的 HMBird 管理器在 6.18 上反复崩溃，此模块让它停下（KernelSU 管理器里安装）
           (cd tools/ksu-hmbird-off && zip -qr ../../dist/op13-hmbird-off.zip .) || true
-          cp -f out/boot/boot-full-flash-avb.img dist/ 2>/dev/null || true
+          if [ "${{ steps.bootimg.outcome }}" = success ] && [ "${{ steps.avb.outcome }}" = success ]; then
+            cp -f out/boot/boot-full-flash-avb.img dist/ 2>/dev/null || true
+          fi
           cp -f out/boot/*.txt out/boot/*.log out/boot/*.info out/boot/*.sha256 dist/logs/ 2>/dev/null || true
           cp -r out/boot/full dist/logs/full-lists 2>/dev/null || true
           cp out/*.log out/*.txt dist/logs/ 2>/dev/null || true

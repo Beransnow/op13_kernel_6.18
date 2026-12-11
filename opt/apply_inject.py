@@ -11,6 +11,7 @@ op13 驱动修复（rmnet_shs/perf、mm_osvelte、shutdown_detect、io_metrics�
 - 构建提速：vendor-prep-cache、pass 1 跳过必败的 peach、strip+sign 并行、不再链接用不上的 boot.img
 - 修复落地检查：上游 oplus_fix.py 对 op13 树的修复必须真的落地（它找不到原文时静默跳过）
 - fork 自己的 vendor 源码修复 opt/vendor_fix.py：scripts/build_vendor.sh 在 op13 树 prepare 之后、存缓存之前调用
+  （显示驱动由 build_display.sh 从这棵树拷，一并生效），scripts/build_extra.sh 对每个目录以 --if-present 调用
 - ThinLTO（上游 093bbed 去掉了）：tools/prep_common.sh 调用 opt/thinlto.py，opt/gki.conf 打开 LTO_CLANG_THIN、
   关闭 MODVERSIONS/GENDWARFKSYMS，tools/config_gki.sh 的必开检查随之去掉 GENDWARFKSYMS
 CI 的 if: always() 步骤用 git checkout -- scripts/ tools/ 还原。
@@ -219,6 +220,10 @@ vendor/oplus/kernel/charger/v2/monitor/oplus_monitor_core.c|op13 fork: rate-limi
 vendor/oplus/kernel/charger/bazel/v2/monitor/oplus_monitor_core.c|op13 fork: rate-limited
 vendor/oplus/kernel/bluetooth/btuart/common/wq_dynamic_priority/oplus_btuart_ux.c|op13 fork: rate-limited
 vendor/oplus/kernel/network/oplus_network_esim/oplus_network_esim.c|op13 fork: rate-limited per call site
+vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_adfr.c|op13 fork: rate-limited
+vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_onscreenfingerprint.c|op13 fork: rate-limited
+vendor/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c|op13 fork: rate-limited
+vendor/oplus/kernel/device_info/tri_state_key/oplus_tri_key.c|op13 fork: rate-limited
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"
@@ -418,6 +423,27 @@ def patch_build_vendor():
     write(rel, s)
 
 
+EXTRA_FIX_BLOCK = r'''	# op13 fork: 本目录里有的 opt/vendor_fix.py 修复（日志限频等；opt/apply.sh 注入）
+	python3 -I "$ROOT/opt/vendor_fix.py" --if-present "$D"
+	case $dir in touchpanel/synaptics_hbp)
+		grep -q 'op13 fork: rate-limited' "$D/syna_tcm2.c" \
+			|| { echo "build_extra: opt 修复未生效：$dir/syna_tcm2.c"; exit 1; } ;;
+	esac
+'''
+
+
+def patch_build_extra():
+    rel = "scripts/build_extra.sh"
+    s = read(rel)
+    if "opt/vendor_fix.py\" --if-present" in s:
+        return
+    anchor = '\tpython3 -I "$ROOT/scripts/oplus_fix.py" "$D"\n'
+    if s.count(anchor) != 1:
+        raise SystemExit("[opt] build_extra.sh: oplus_fix.py 锚点 count != 1")
+    write(rel, s.replace(anchor, anchor + EXTRA_FIX_BLOCK, 1))
+    print("[opt] build_extra.sh: 每个目录过一遍 opt/vendor_fix.py --if-present")
+
+
 def patch_build_bootimg():
     rel = "scripts/build_bootimg.sh"
     s = read(rel)
@@ -457,5 +483,6 @@ if __name__ == "__main__":
     patch_build_gki()
     patch_prep_common()
     patch_build_vendor()
+    patch_build_extra()
     patch_build_bootimg()
     print("[opt] apply_inject 完成")

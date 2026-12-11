@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""opt/vendor_fix.py <pass tree> —— fork 自己的 vendor 驱动源码修复（幂等）。
+"""opt/vendor_fix.py [--if-present] <tree> —— fork 自己的 vendor 驱动源码修复（幂等）。
 
 scripts/build_vendor.sh 准备好 op13 树（prepare，含上游 oplus_fix.py 等全部修复）之后、存入
-vendor-prep-cache 之前调用（opt/apply_inject.py 注入）；本文件计入缓存键。每条修复的锚点必须正好出现一次，
-否则中止；落地与否另由 build_vendor 的 opt 修复检查核对（OP13FIX 列表）。
+vendor-prep-cache 之前调用；scripts/build_display.sh 从这棵树拷显示驱动，所以显示驱动的修复也在这里生效。
+scripts/build_extra.sh（触摸等，直接从 src/mods8750 逐目录拷）对每个目录以 --if-present 调用：只修该目录里
+有的文件。注入都在 opt/apply_inject.py；本文件计入 vendor 缓存键。每条修复在每个匹配文件里锚点必须正好一处，
+否则中止；不带 --if-present 时一个匹配文件都没有也中止。op13 树里的落地另由 build_vendor 的 opt 修复检查核对。
 """
 import os
 import pathlib
 import sys
 
-T = os.path.abspath(sys.argv[1])
+args = sys.argv[1:]
+IF_PRESENT = bool(args) and args[0] == "--if-present"
+if IF_PRESENT:
+    args = args[1:]
+T = os.path.abspath(args[0])
 
 # 每条：(树内文件名，旧文本，新文本，已修标记)。文件名匹配树里所有同名文件：prepare 把目录链接换成了拷贝
 # （charger/bazel/v2 -> ../v2 成了真目录），Bazel 定义编的是拷贝里那份，每一份都要修，且每一份锚点都必须正好一处
@@ -109,11 +115,91 @@ FIXES = [
     ),
 ]
 
-n = 0
-for pattern, old, new, done in FIXES:
-    paths = sorted(p for p in pathlib.Path(T).glob(pattern) if p.is_file() and not p.is_symlink())
-    if not paths:
+# ---- 按调用点限频：把一条日志调用语句包成 { if (每分钟最多 3 次) 原语句; }。只用 printk.h 自带的
+# ratelimit_types.h（RATELIMIT_STATE_INIT_FLAGS、__ratelimit），不需要新 include；包上花括号，原来是
+# if/else 的单语句分支也不变。每条：(文件 glob，调用开头的原文，说明)。glob 以 **/ 开头，op13 树和
+# build_extra 的单目录拷贝都能匹配
+RL_MARK = "/* op13 fork: rate-limited (opt/vendor_fix.py) */"
+RL_COND = ("({ static struct ratelimit_state op13_rs = RATELIMIT_STATE_INIT_FLAGS(op13_rs, 60 * HZ, 3, "
+           "RATELIMIT_MSG_ON_RELEASE); __ratelimit(&op13_rs); })")
+RL_WRAP = [
+    # 显示：ADFR 每次刷新率决策一行（开机 18 分钟 378 行）
+    ("**/display-drivers/oplus/SM8750/oplus_adfr.c",
+     'ADFR_INFO("auto_mode:%u[%d],sa_min_fps:%u[%d],sw_fps:%u,handled:0x%02x\\n",'),
+    # 显示：屏下指纹 HBM 时每次背光一行（322 行）
+    ("**/display-drivers/oplus/SM8750/oplus_onscreenfingerprint.c", 'OFP_INFO("backlight lvl:%u\\n", bl_level);'),
+    # 显示：每次局部刷新区域一行（294 行）
+    ("**/display-drivers/msm/dsi/dsi_panel.c", 'DSI_INFO("[%s] send roi x %d y %d w %d h %d\\n", panel->name,'),
+    # 三段键：每次屏幕事件一行，用的是 pr_err 级别的 TRI_KEY_LOG（436 行）
+    ("**/tri_state_key/oplus_tri_key.c", 'TRI_KEY_LOG("Notification type:%d, early_trigger:%d",'),
+    # Synaptics 触摸：每次屏幕事件、每次刷新率变化各一行（436 + 340 行；build_extra 编）
+    ("**/synaptics_hbp/syna_tcm2.c", 'LOGI("Notification type:%d, early_trigger:%d",'),
+    ("**/synaptics_hbp/syna_tcm2.c", 'LOGI("shashank:Received fps change old fps:%d new fps:%d\\n",'),
+]
+
+
+def stmt_end(t, i):
+    """index just past the ';' that ends the call statement starting at t[i] (parentheses and literals aware)"""
+    j = t.index("(", i)
+    depth, k = 0, j
+    while k < len(t):
+        c = t[k]
+        if c in "\"'":
+            q, k = c, k + 1
+            while t[k] != q:
+                k += 2 if t[k] == "\\" else 1
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        k += 1
+    k += 1
+    while t[k] in " \t":
+        k += 1
+    if t[k] != ";":
+        sys.exit(f"vendor_fix: call at offset {i} is not a statement")
+    return k + 1
+
+
+def files(pattern):
+    if pattern.startswith("**/"):
+        # by the end of the full path, the tree's own directory included: build_extra's copy of
+        # touchpanel/synaptics_hbp is <W>/synaptics_hbp, whose files sit right in the tree passed
+        tail = "/" + pattern[3:]
+        paths = sorted(pathlib.Path(dp, fn) for dp, _dn, fns in os.walk(T) for fn in fns
+                       if os.path.join(dp, fn).endswith(tail))
+        paths = [p for p in paths if p.is_file() and not p.is_symlink()]
+    else:
+        paths = sorted(p for p in pathlib.Path(T).glob(pattern) if p.is_file() and not p.is_symlink())
+    if not paths and not IF_PRESENT:
         sys.exit(f"vendor_fix: no {pattern} in {T}")
+    return paths
+
+
+n = 0
+for pattern, call in RL_WRAP:
+    for p in files(pattern):
+        rel = p.relative_to(T)
+        t = p.read_text(encoding="utf-8", errors="surrogateescape")
+        if f"{RL_MARK} {call}" in t:
+            continue
+        if t.count(call) != 1:
+            sys.exit(f"vendor_fix: {rel}: call found {t.count(call)} times: {call[:70]!r}")
+        i = t.index(call)
+        e = stmt_end(t, i)
+        # the marker sits right before the call: "<RL_MARK> <call>" is how a patched file is recognised
+        t = t[:i] + f"{{ if ({RL_COND}) {RL_MARK} " + t[i:e] + " }" + t[e:]
+        with open(p, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+            f.write(t)
+        print(f"vendor_fix: {rel}: rate-limited {call[:40]}")
+        n += 1
+
+for pattern, old, new, done in FIXES:
+    paths = files(pattern)
+    if not paths:
+        continue
     for p in paths:
         rel = p.relative_to(T)
         t = p.read_text(encoding="utf-8", errors="surrogateescape")

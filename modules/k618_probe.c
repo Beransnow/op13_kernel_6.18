@@ -1250,7 +1250,9 @@ module_param(stop_at_write_open, bool, 0444);
 /* how long to spin for the log when the stop cannot write it itself */
 static unsigned int stop_log_ms = 700;
 module_param(stop_log_ms, uint, 0444);
-static bool write_armed, kprobe_on, watch_on;
+static bool write_armed, kprobe_on;
+/* each of watch_comm's two kretprobes on its own: one can register while the other does not */
+static bool filp_open_on, ioctl_on;
 
 static int k618_stop_open(struct block_device *bdev, blk_mode_t open_mode)
 {
@@ -2347,7 +2349,8 @@ static int __init k618_probe_init(void)
 			pr_emerg("k618_probe: their log messages too (tags '%s', at most %u lines)%s\n",
 				 watch_log_tag, watch_log_max, w ? ": NO kprobe on writev" : "");
 		}
-		watch_on = !o && !i;
+		filp_open_on = !o;
+		ioctl_on = !i;
 		pr_emerg("k618_probe: watching '%s*' (opens %s, ioctls %s), at most %u lines\n",
 			 watch_comm, o ? "no" : "yes", i ? "no" : "yes", watch_max);
 		if (o)
@@ -2435,10 +2438,10 @@ static void __exit k618_probe_exit(void)
 	cancel_delayed_work_sync(&k618_dump_dw);
 	if (writev_on)
 		unregister_kprobe(&k618_writev_kp);
-	if (watch_on) {
+	if (filp_open_on)
 		unregister_kretprobe(&k618_filp_open_krp);
+	if (ioctl_on)
 		unregister_kretprobe(&k618_ioctl_krp);
-	}
 	if (kprobe_on) {
 		unregister_blocking_lsm_notifier(&k618_probe_lsm_nb);
 		unregister_kprobe(&k618_bdev_open_kp);

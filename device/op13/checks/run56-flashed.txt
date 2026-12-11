@@ -1,0 +1,47 @@
+## identity
+kernel: 6.18.67-oneplus13-4k-aosp17
+kernel_build: #1 SMP PREEMPT Fri Dec 11 10:58:48 UTC 2026
+rom: CPH2653_17.0.1.202(EX01) (security patch 2026-11-01)
+boot_sha256: 77d309451488e7da (boot_b)
+uptime_s: 49.44
+dmesg_span: 0.000000s .. 49.219805s
+boot_completed_s: 17.211713
+## kernel
+config: CONFIG_LTO_CLANG_THIN=y | CONFIG_AUTOFDO_CLANG=y | # CONFIG_MODVERSIONS is not set | CONFIG_KSU=y | CONFIG_NOMOUNT=y
+kernelsu: u:r:ksu:s0
+modules_loaded: 625
+module_load_errors: 0
+kernel_warnings: 0
+qdss_warnings: 0
+charger_plc_warning: 0
+avc_denials: 82
+## fork features
+hmbird: enable=0 svc=stopped starts=0 proc=absent
+flag_resets: 0
+## network
+rmnet_shs: nodes=6 shsusrd=3218 restarts=0
+wifi: Wifi is enabled
+mobile_data: connected (sims: 2,0,; 2 = connected)
+ping: rtt min/avg/max/mdev = 46.553/52.143/56.683/4.205 ms
+## power
+battery: 100% Charging Good temp=29C
+charger_module: 1
+hottest_zone: cpu-0-4-0 52.9C
+## security
+user0_unlocked: State: RUNNING_UNLOCKED
+fingerprint: "count":2,"accept":0,"reject":0
+keymint_errors: 0
+selinux: Enforcing
+## services
+  restarting: qti-hsuart-debug x3
+  restarting: changessrfileperm x3
+## baseline
+cpufreq_policy0: cpus=0,1,2,3,4,5 gov=walt cur=1555MHz range=556-1996MHz
+cpufreq_policy6: cpus=6,7 gov=walt cur=1017MHz range=1017-2649MHz
+mem: MemTotal:=15048MB MemAvailable:=6515MB SwapTotal:=11263MB SwapFree:=9529MB 
+zram: [lz4] disksize=11264MB
+io_scheduler: none mq-deadline kyber [adios] 
+tcp_congestion: bbr
+loadavg: 11.73 3.52 1.22
+## result
+fails: 0

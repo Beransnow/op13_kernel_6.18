@@ -10,6 +10,7 @@ op13 驱动修复（rmnet_shs/perf、mm_osvelte、shutdown_detect、io_metrics�
 - 模块裁剪 opt/mods-drop.txt：scripts/build_vendor.sh 不编，scripts/build_bootimg.sh 不进镜像
 - 构建提速：vendor-prep-cache、pass 1 跳过必败的 peach、strip+sign 并行、不再链接用不上的 boot.img
 - 修复落地检查：上游 oplus_fix.py 对 op13 树的修复必须真的落地（它找不到原文时静默跳过）
+- fork 自己的 vendor 源码修复 opt/vendor_fix.py：scripts/build_vendor.sh 在 op13 树 prepare 之后、存缓存之前调用
 - ThinLTO（上游 093bbed 去掉了）：tools/prep_common.sh 调用 opt/thinlto.py，opt/gki.conf 打开 LTO_CLANG_THIN、
   关闭 MODVERSIONS/GENDWARFKSYMS，tools/config_gki.sh 的必开检查随之去掉 GENDWARFKSYMS
 CI 的 if: always() 步骤用 git checkout -- scripts/ tools/ 还原。
@@ -137,7 +138,7 @@ vp_key() {
 	for f in "$ROOT/scripts/build_vendor.sh" "$ROOT/scripts/bzl_eval.py" "$ROOT/scripts/vendor_fix618.py" \
 		"$ROOT/scripts/par_fix618.py" "$ROOT/scripts/oplus_fix.py" "$ROOT/scripts/tp_fix.py" \
 		"$ROOT/scripts/env.sh" "$REF/k618_fix618.py" "$REF/k618_tp_fix.py" \
-		"$ROOT/device/op13/oplus-features.config" "$ROOT/out/soc-kconfig/.config"; do
+		"$ROOT/device/op13/oplus-features.config" "$ROOT/out/soc-kconfig/.config" "$ROOT/opt/vendor_fix.py"; do
 		[ -f "$f" ] || continue
 		h="$h$(sha256sum "$f" | cut -d' ' -f1)"
 	done
@@ -182,7 +183,9 @@ else
 	rm -rf "$P1"
 '''
 
-VENDOR_CACHE_TAIL = r'''	if [ -n "$VK1" ]; then
+VENDOR_CACHE_TAIL = r'''	# fork 自己的 vendor 源码修复（opt/vendor_fix.py）：prepare 之后、存缓存之前，缓存里的树已带上
+	python3 -I "$ROOT/opt/vendor_fix.py" "$P1/tree"
+	if [ -n "$VK1" ]; then
 		vp_save "$P1" "op13-$VK1"
 	fi
 fi
@@ -208,6 +211,7 @@ vendor/oplus/kernel/mm/mm_osvelte/lowmem-dbg.c|kill_pid(task_tgid(bad_process), 
 vendor/oplus/kernel/dfr/common/shutdown_detect/shutdown_detect.c|!bdev->bd_inode
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ch->props.err_cb)
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ev->props.err_cb)
+vendor/oplus/kernel/charger/v2/oplus_chg_plc.c|op13 fork: /proc/charger first
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"

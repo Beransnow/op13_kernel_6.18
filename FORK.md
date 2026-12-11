@@ -1,6 +1,6 @@
 # walunt236/op13_kernel_6.18：本 fork 的说明
 
-本仓库是 [palazik/op13_kernel_6.18](https://github.com/palazik/op13_kernel_6.18) 的 fork。[README](README.md) 是上游的项目说明；这里只写 fork 自己加的东西。
+本仓库是 [palazik/op13_kernel_6.18](https://github.com/palazik/op13_kernel_6.18) 的 fork。[README](README.md) 是上游的项目说明；这里只写 fork 自己加的东西。交接时的状态和没做完的事见 [HANDOFF.md](HANDOFF.md)。
 
 ## 规则
 
@@ -52,8 +52,8 @@
 - 14 个补丁：series 的 10 个提交、6.18 API 适配、Android 的 vendor hook、代替一加 zram_opt 的回收策略、把 PMD 大页拆成 64K 再交给 memcomp。
 - 开关打开时的配置：`CONFIG_MEMCOMP=y`、`ZRAM=n`、`ZSWAP=n`，压缩算法 lz4（`opt/memcomp/gki.conf`）。同时去掉一加的 hybridswap_zram 和依赖它的 3 个模块（`opt/memcomp/mods-drop.txt`）。没有 zram0 时，ColorOS 不会 swapon。
 - 回收策略的参数在 `/sys/module/memcomp/parameters/`：`kswapd_swappiness`（默认 160）、`direct_swappiness`（默认 60）、`max_stored_pct`（默认 75，压缩池里的数据按压缩前大小计，超过内存的这个比例就停止回收匿名页）。压缩池状态看 `/sys/kernel/mm/memcomp/stat`，三个数分别是压缩前字节、压缩后字节、池占用字节。
-- 测试：`opt/memcomp/test/mctest.c` 在 QEMU 里作为 init 运行，构建和运行方法写在文件开头。
+- 测试（`opt/memcomp/test/`，构建和运行方法写在各文件开头）：`mctest.c` 在 QEMU 里作为 init 运行；`mc64k.c` 在真机上检查 64K 大页能否整块压缩、整块读回；`uffd64k.c` 复现 6.6 记录的 64K UFFDIO_MOVE 边界现象；`uffddbg.c` 查看 UFFDIO_MOVE 停在哪里。
 
 ## 真机检查
 
-刷机或 `fastboot boot` 之后，在手机上以 root 跑 `opt/device_check.sh`。它的输出可以和 `device/op13/checks/` 里的基线（当前是 run #56）直接 diff。
+刷机或 `fastboot boot` 之后，在手机上以 root 跑 `opt/device_check.sh`。它的输出可以和 `device/op13/checks/` 里的基线（当前是 run #60，memcomp 打开）直接 diff。

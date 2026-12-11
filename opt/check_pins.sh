@@ -33,3 +33,10 @@ PY
 		rm -rf "$path"
 	fi
 done
+# src/soc 上的集成提交来自参考移植（ref_8550/patches/soc-sm8550.patch）：参考移植换了版本（上面删掉重拉），
+# 它的补丁可能变了而 SoC 基线没变，fetch.sh 只看顶上那个提交的标题、不会重打。随它一起重拉（opt/pins.conf 跟随
+# 参考移植时会发生）
+if [ ! -d ref_8550/.git ] && [ -d src/soc/.git ]; then
+	echo "::warning::check_pins: ref_8550 要重新拉取：src/soc 一起删除，由 fetch.sh 按新的参考移植重新集成"
+	rm -rf src/soc
+fi

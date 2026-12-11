@@ -434,6 +434,11 @@ jobs:
             sha256sum out/boot/boot-full-flash-avb.img 2>/dev/null || true
             if [ -f "/home/dev/k618/out-runs/${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}/boot-full-flash-avb.img" ]; then
               echo '### 取镜像（编译机在本机 Hyper-V 里，局域网 1 秒内）'
+              echo '资源管理器（"此电脑"里的网络位置"k618 镜像 (out-runs)"）：'
+              echo '```'
+              echo "\\\\g615lm.local\\root\\home\\dev\\k618\\out-runs\\${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}"
+              echo '```'
+              echo '或 scp：'
               echo '```'
               echo "scp -i ~/.ssh/dsh_kbuild dev@g615lm.local:/home/dev/k618/out-runs/${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}/boot-full-flash-avb.img ."
               echo '```'

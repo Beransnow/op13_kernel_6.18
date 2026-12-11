@@ -47,6 +47,7 @@ fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、约�
 - 日常使用中观察 memcomp：切换应用卡不卡、lmkd 杀后台的次数、`/sys/kernel/mm/memcomp/stat`。
 - run 摘要标出 watch-only 来源（memcomp 上游的两个分支、上游 fork 的 dev）有新提交时，手工合并或重新移植。上游 dev 的无冲突修复可以直接合并，上游的实现优先，fork 里重复的部分删掉。
 - 还没做的实验：sched_ext（scx_lavd）运行时实验；AutoFDO/Propeller 重新采样放最后。
+- AutoFDO：`perf/kernel.afdo` 是在 6.18.32（fork run #44）上采的。按 clang 的覆盖率报告，在 run #60 的源码上只有约 61% 的采样还能用上（`kernel/sched` 约 31%），所以值得重采。手机只能做 PMU 周期采样：设备树里没有 CPU 的 ETM/ETE/TRBE 节点，Oryon 也没有 SPE 和 BRBE。重采只能让 profile 重新对上代码，质量和原来一样。测量方法：编译时加 `KCFLAGS="-Wno-error=backend-plugin -mllvm -sample-profile-check-sample-coverage=101"`，再汇总 "were applied" 那些行。
 - 可选：KSU uapi 版本变化时，在 run 摘要里提醒"刷机后先更新 ksud 再重启"。
 
 ## 环境

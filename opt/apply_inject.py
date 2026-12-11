@@ -96,6 +96,8 @@ THINLTO_BLOCK = r'''# ---- op13 fork: ThinLTO 链接参数（opt/apply.sh 注入
 if grep -qx -- '-e LTO_CLANG_THIN' "$ROOT/opt/gki.conf"; then
 	python3 -I "$ROOT/opt/thinlto.py" "$C"
 fi
+# ---- op13 fork: 对 GKI 源码的小修改（opt/common_fix.py）----
+python3 -I "$ROOT/opt/common_fix.py" "$C"
 
 '''
 
@@ -225,6 +227,12 @@ vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_onscreenfingerprint.c|
 vendor/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c|op13 fork: rate-limited
 vendor/oplus/kernel/device_info/tri_state_key/oplus_tri_key.c|op13 fork: rate-limited
 vendor/qcom/opensource/display-drivers/msm/sde/sde_crtc.c|op13 fork: set once
+vendor/qcom/opensource/display-drivers/msm/dsi/dsi_display.c|op13 fork: rate-limited
+vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c|op13 fork: rate-limited
+vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_display_bl.c|op13 fork: rate-limited
+vendor/oplus/secure/biometrics/fingerprints/bsp/uff/driver/fp_driver.c|op13 fork: rate-limited
+vendor/oplus/kernel/charger/v2/include/oplus_chg.h|RATELIMIT_STATE_INIT_FLAGS(k618_chg_rs
+vendor/oplus/kernel/charger/bazel/v2/include/oplus_chg.h|RATELIMIT_STATE_INIT_FLAGS(k618_chg_rs
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"
@@ -243,10 +251,14 @@ if [ -n "$VK2" ] && vp_restore "$P2" "op15-$VK2"; then
 else
 	rm -rf "$P2"
 	prepare "$P2" "$ROOT/src/mods8850" 6.12
+	# op13 fork: op15 树只编 Wi-Fi 等少数模块，只给它的 Wi-Fi 打 opt/vendor_fix.py 的修复（日志限频）
+	python3 -I "$ROOT/opt/vendor_fix.py" --only qcacld "$P2/tree"
 	if [ -n "$VK2" ]; then
 		vp_save "$P2" "op15-$VK2"
 	fi
 fi
+grep -q 'op13 fork: rate-limited' "$P2/tree/vendor/qcom/opensource/wlan/qcacld-3.0/components/pmo/core/src/wlan_pmo_suspend_resume.c" \
+	|| { echo "build_vendor: opt 修复未生效：op15 树的 qcacld pmo"; exit 1; }
 '''
 
 DROPPED_BLOCK = '''# ---- op13 fork: opt/mods-drop.txt 模块裁剪（opt/apply.sh 注入；并入上游的 DROP 列表）----

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""opt/vendor_fix.py [--if-present] <tree> —— fork 自己的 vendor 驱动源码修复（幂等）。
+"""opt/vendor_fix.py [--if-present] [--only <text>] <tree> —— fork 自己的 vendor 驱动源码修复（幂等）。
 
 scripts/build_vendor.sh 准备好 op13 树（prepare，含上游 oplus_fix.py 等全部修复）之后、存入
 vendor-prep-cache 之前调用；scripts/build_display.sh 从这棵树拷显示驱动，所以显示驱动的修复也在这里生效。
@@ -12,9 +12,17 @@ import pathlib
 import sys
 
 args = sys.argv[1:]
-IF_PRESENT = bool(args) and args[0] == "--if-present"
-if IF_PRESENT:
-    args = args[1:]
+IF_PRESENT = False
+ONLY = None	# --only <text>: just the fixes whose file pattern contains it (the op15 tree: its Wi-Fi only)
+while args and args[0].startswith("--"):
+    if args[0] == "--if-present":
+        IF_PRESENT = True
+        args = args[1:]
+    elif args[0] == "--only":
+        ONLY = args[1]
+        args = args[2:]
+    else:
+        sys.exit(f"vendor_fix: unknown option {args[0]}")
 T = os.path.abspath(args[0])
 
 # 每条：(树内文件名，旧文本，新文本，已修标记)。文件名匹配树里所有同名文件：prepare 把目录链接换成了拷贝
@@ -84,6 +92,15 @@ FIXES = [
         "\t\t\tprintk(KERN_INFO \"[INFO]: OPLUS_CHG\" pr_fmt(fmt),      \\\n",
         "oplus_log_level >= LOG_LEVEL_INFO && OP13_RL()",
     ),
+    # 上游 oplus_fix.py 给 chg_err 的限频（10 秒 3 行）每个周期还补一行 "<func>: N callbacks suppressed"
+    # （开机 42 分钟 237 行）：照旧限频，只是不再补这一行
+    (
+        "vendor/oplus/kernel/charger/**/v2/include/oplus_chg.h",
+        "static DEFINE_RATELIMIT_STATE(k618_chg_rs, 10 * HZ, 3);",
+        "static struct ratelimit_state k618_chg_rs = "
+        "RATELIMIT_STATE_INIT_FLAGS(k618_chg_rs, 10 * HZ, 3, RATELIMIT_MSG_ON_RELEASE);",
+        "RATELIMIT_STATE_INIT_FLAGS(k618_chg_rs",
+    ),
     # 一加充电驱动 v2 的周期状态行（每秒左右一条的 oplus_charge_info）
     (
         "vendor/oplus/kernel/charger/**/v2/monitor/oplus_monitor_core.c",
@@ -147,6 +164,32 @@ RL_WRAP = [
     # Synaptics 触摸：每次屏幕事件、每次刷新率变化各一行（436 + 340 行；build_extra 编）
     ("**/synaptics_hbp/syna_tcm2.c", 'LOGI("Notification type:%d, early_trigger:%d",'),
     ("**/synaptics_hbp/syna_tcm2.c", 'LOGI("shashank:Received fps change old fps:%d new fps:%d\\n",'),
+    # 以下数字是 run #53 开机 42 分钟的 dmesg（80531 行）
+    # 显示：参考移植（k618_tp_fix.py）留下的点亮流程跟踪，pr_err 级别，每次亮屏各一行（496）
+    ("**/display-drivers/msm/dsi/dsi_display.c", 'pr_err("k618_disp: prepare\\n");'),
+    ("**/display-drivers/msm/dsi/dsi_display.c", 'pr_err("k618_disp: display enable\\n");'),
+    ("**/display-drivers/msm/dsi/dsi_panel.c", 'pr_err("k618_disp: panel enable\\n");'),
+    # 显示：每次设模式的传输参数（496）
+    ("**/display-drivers/msm/dsi/dsi_display.c",
+     'DSI_INFO("mdp_transfer_time=%d, hactive=%d, vactive=%d, fps=%d, h_skew=%d, clk_rate=%llu, h_sync_width=%d,\\'),
+    ("**/display-drivers/msm/dsi/dsi_display.c",
+     'DSI_INFO("mdp_transfer_time=%d, hactive=%d, vactive=%d, fps=%d, clk_rate=%llu\\n",'),
+    # 显示：ADFR 状态重置（495）、面板命令跟踪（484 + 305）、背光寄存器回读（323）、背光延时计数（222）
+    ("**/display-drivers/oplus/SM8750/oplus_adfr.c",
+     'ADFR_INFO("sa status reset: auto_mode:%u,sa_min_fps:%u,sa_high_precision_fps:%u\\n",'),
+    ("**/display-drivers/oplus/SM8750/oplus_adfr.c", 'ADFR_INFO("sa status reset: auto_mode:%u,sa_min_fps:%u\\n",'),
+    ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c", 'OPLUS_DSI_DEBUG_DCS("dsi_cmd: %s\\n", buf);'),
+    ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c",
+     'ADFR_DEBUG("[%s] dsi_cmd: %s, count=%d\\n", panel->oplus_panel.vendor_name,'),
+    ("**/display-drivers/oplus/SM8750/oplus_display_bl.c",
+     'OPLUS_DSI_INFO("bl_lvl=%u, read panel reg of 52=%u\\n", bl_lvl, bl_52_lvl);'),
+    ("**/display-drivers/oplus/SM8750/oplus_display_bl.c", 'DSI_INFO("invalid disable_delay_bl_count\\n");'),
+    # 屏下指纹：每次 ioctl 开关唤醒锁各一行（327 + 327）
+    ("**/fingerprints/bsp/uff/driver/fp_driver.c", 'pr_info("%s FP_IOC_WAKELOCK_TIMEOUT_ENABLE\\n", __func__);'),
+    ("**/fingerprints/bsp/uff/driver/fp_driver.c", 'pr_info("%s FP_IOC_WAKELOCK_TIMEOUT_DISABLE\\n", __func__);'),
+    # Wi-Fi（qca_cld3_peach_v2，op15 树编：build_vendor 对 op15 树以 --only qcacld 调用）：每次挂起/唤醒各一行（393 + 384）
+    ("**/qcacld-3.0/components/pmo/core/src/wlan_pmo_suspend_resume.c", 'pmo_info("drv wow is enabled");'),
+    ("**/qcacld-3.0/components/pmo/core/src/wlan_pmo_suspend_resume.c", 'pmo_info("Host wakeup indication sent to fw");'),
 ]
 
 
@@ -192,6 +235,8 @@ def files(pattern):
 
 n = 0
 for pattern, call in RL_WRAP:
+    if ONLY and ONLY not in pattern:
+        continue
     for p in files(pattern):
         rel = p.relative_to(T)
         t = p.read_text(encoding="utf-8", errors="surrogateescape")
@@ -209,6 +254,8 @@ for pattern, call in RL_WRAP:
         n += 1
 
 for pattern, old, new, done in FIXES:
+    if ONLY and ONLY not in pattern:
+        continue
     paths = files(pattern)
     if not paths:
         continue

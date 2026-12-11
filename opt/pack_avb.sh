@@ -14,6 +14,66 @@ CONF=$ROOT/opt/avb-props.conf
 . "$CONF"
 : "${PARTITION_SIZE:?}" "${PARTITION_NAME:?}" "${ALGORITHM:?}" "${PROP_OS_VERSION:?}" "${PROP_FINGERPRINT:?}" "${PROP_SECURITY_PATCH:?}"
 
+# ---- 原厂值优先：device/op13/stock/avb-stock.txt（取法见 opt/avb-props.conf）----
+# KeyMint 拿到的 boot 系统版本与补丁级别来自这里的 os_version / security_patch：低于手机上原厂的值算降级，
+# 高于它则以后刷回原厂 boot 时降级，两种都可能让锁屏密码、指纹失效。所以有原厂记录就以它为准，
+# 没有就沿用 avb-props.conf，并明确提示"未核对"
+STOCK=$ROOT/device/op13/stock/avb-stock.txt
+AVB_SRC="opt/avb-props.conf（未与原厂核对）"
+if [ -f "$STOCK" ]; then
+    STOCK_VARS=$(python3 -I - "$STOCK" <<'PY'
+import re, shlex, sys
+lines = [l.rstrip("\r\n") for l in open(sys.argv[1], encoding="utf-8", errors="replace")]
+props = {}
+for i, l in enumerate(lines):
+    # avbtool info_image：    Prop: com.android.build.init_boot.os_version -> '16'
+    m = re.search(r"Prop: (com\.android\.build\.[\w.]+) -> '(.*)'\s*$", l)
+    if m:
+        props.setdefault(m[1], m[2])
+        continue
+    # 手机上 strings -n 2 | grep -A1：键一行，值在下一行
+    s = l.strip()
+    if re.fullmatch(r"com\.android\.build\.[\w.]+", s) and i + 1 < len(lines):
+        props.setdefault(s, lines[i + 1].strip())
+# 同一个 ROM 版本的分区版本号、补丁级别相同；init_boot 不被本 fork 改动，最可靠。boot 只认原厂镜像的记录，
+# vendor_boot 的是 vendor 补丁级别，放最后
+order = ("init_boot", "boot", "vendor_boot")
+want = {"os_version": "PROP_OS_VERSION", "security_patch": "PROP_SECURITY_PATCH", "fingerprint": "PROP_FINGERPRINT"}
+fmt = {"os_version": r"\d+(\.\d+){0,2}", "security_patch": r"\d{4}-\d{2}-\d{2}", "fingerprint": r"\S+/\S+:\S+"}
+src = set()
+for k, var in want.items():
+    for part in order:
+        v = props.get(f"com.android.build.{part}.{k}")
+        if v:
+            if not re.fullmatch(fmt[k], v):
+                sys.exit(f"pack_avb: {sys.argv[1]}: {part}.{k} = {v!r} 格式不对")
+            print(f"{var}={shlex.quote(v)}")
+            src.add(part)
+            break
+    else:
+        if k != "fingerprint":
+            sys.exit(f"pack_avb: {sys.argv[1]}: 缺少 {k}（init_boot、boot、vendor_boot 都没有）")
+print("STOCK_PARTS=" + shlex.quote("+".join(p for p in order if p in src)))
+PY
+    ) || { echo "pack_avb: 原厂记录 $STOCK 解析失败" >&2; exit 1; }
+    CONF_OS=$PROP_OS_VERSION CONF_SP=$PROP_SECURITY_PATCH
+    eval "$STOCK_VARS"
+    AVB_SRC="device/op13/stock/avb-stock.txt（原厂 $STOCK_PARTS）"
+    [ "$CONF_OS" = "$PROP_OS_VERSION" ] || info "os_version：avb-props.conf 的 $CONF_OS 改用原厂 $PROP_OS_VERSION"
+    [ "$CONF_SP" = "$PROP_SECURITY_PATCH" ] || info "security_patch：avb-props.conf 的 $CONF_SP 改用原厂 $PROP_SECURITY_PATCH"
+else
+    echo "::warning::AVB 参数未与原厂核对：缺少 device/op13/stock/avb-stock.txt，沿用 opt/avb-props.conf（os_version=$PROP_OS_VERSION security_patch=$PROP_SECURITY_PATCH）。刷入前请按 opt/avb-props.conf 的说明取原厂值"
+fi
+info "AVB 参数来源：$AVB_SRC；os_version=$PROP_OS_VERSION security_patch=$PROP_SECURITY_PATCH"
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    {
+        echo '### AVB 封装参数'
+        echo "- 来源：$AVB_SRC"
+        echo "- os_version=$PROP_OS_VERSION，security_patch=$PROP_SECURITY_PATCH"
+        echo "- fingerprint=$PROP_FINGERPRINT"
+    } >> "$GITHUB_STEP_SUMMARY"
+fi
+
 # ---- avbtool / 测试密钥 ----
 TOOLS=${AVB_TOOLS:-/home/dev/k618/avb_pack}
 mkdir -p "$TOOLS"

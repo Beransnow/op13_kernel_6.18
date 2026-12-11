@@ -129,6 +129,22 @@ jobs:
           [ -f src/KernelSU-LKM/kernel/Kbuild ] \
             || { echo "::error::gki_only 需要先跑一次 full：缺少 src/KernelSU-LKM（scripts/fetch.sh）"; exit 1; }
           echo "gki_only 预检通过：src/common、src/nomount、out/vendormods、src/KernelSU-LKM 均在位"
+
+      # repack_only / gki_only 复用上次 full 留下的内核与模块，只重新打包。memcomp 一次换两样：
+      # 内核（opt/memcomp 补丁 + gki.conf）和模块集（opt/memcomp/mods-drop.txt）。输入与已有内核不一致时，
+      # 内核没有 memcomp 而 zram 模块却被剔除（或反过来），镜像能开机却没有交换后端，构建却全绿。
+      # 已有内核的配置就是 out/gki/.config（gki_only 此时还没重编）
+      - name: memcomp 输入与已有内核一致性预检
+        if: inputs.mode == 'repack_only' || inputs.mode == 'gki_only'
+        run: |
+          set -euo pipefail
+          [ -f out/gki/.config ] || { echo "::error::${{ inputs.mode }} 需要先跑一次 full：缺少 out/gki/.config"; exit 1; }
+          HAVE=off
+          if grep -q '^CONFIG_MEMCOMP=y' out/gki/.config; then HAVE=on; fi
+          WANT=${{ inputs.memcomp && 'on' || 'off' }}
+          [ "$HAVE" = "$WANT" ] \
+            || { echo "::error::${{ inputs.mode }} 不能切换 memcomp：已有内核 memcomp=$HAVE，本次输入 memcomp=$WANT；切换须跑 mode=full"; exit 1; }
+          echo "memcomp 预检通过：已有内核与本次输入一致（memcomp=$HAVE）"
       - name: 拉取锁死源码 + Rust 门禁
         if: inputs.mode == 'full'
         run: |

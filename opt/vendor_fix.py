@@ -40,6 +40,73 @@ FIXES = [
         "#include <linux/proc_fs.h>\n#include <linux/namei.h>\t/* op13 fork: kern_path (opt/vendor_fix.py) */\n",
         "op13 fork: kern_path",
     ),
+
+    # ---- 日志限频：info 级别、周期性或逐包打印的调用点，每处每分钟最多 3 行，多出的丢弃（不补"suppressed"行）。
+    # 偶发的日志（状态变化等）一分钟不到 3 行，不受影响；error 级别不动。CPH2653_17.0.1.202 开机 18 分钟的 dmesg
+    # 里排前列的：oplus_btuart_ux 7187 行，一加充电驱动 chg_info 的各类状态 ~5000 行、oplus_charge_info 状态行
+    # ~1000 行，eSIM 的 GPIO ioctl ~1600 行。
+    # 一加充电驱动 v2 的 chg_info：默认日志级别（INFO）下按调用点限频；调高 oplus_log_level 到 ALL_ERR 调试时照旧全量
+    (
+        "vendor/oplus/kernel/charger/**/v2/include/oplus_chg.h",
+        "extern int oplus_log_level;\n",
+        "extern int oplus_log_level;\n"
+        "\n"
+        "/* op13 fork (opt/vendor_fix.py): true at most 3 times a minute per call site; no \"suppressed\" lines */\n"
+        "#include <linux/ratelimit.h>\n"
+        "#define OP13_RL() ({ static struct ratelimit_state _op13_rs =\t\t\t\\\n"
+        "\tRATELIMIT_STATE_INIT_FLAGS(_op13_rs, 60 * HZ, 3, RATELIMIT_MSG_ON_RELEASE);\t\\\n"
+        "\t__ratelimit(&_op13_rs); })\n",
+        "op13 fork (opt/vendor_fix.py): true at most 3 times",
+    ),
+    (
+        "vendor/oplus/kernel/charger/**/v2/include/oplus_chg.h",
+        "\t\telse if (oplus_log_level >= LOG_LEVEL_INFO)                    \\\n"
+        "\t\t\tprintk(KERN_INFO \"[INFO]: OPLUS_CHG\" pr_fmt(fmt),      \\\n",
+        "\t\telse if (oplus_log_level >= LOG_LEVEL_INFO && OP13_RL())      \\\n"
+        "\t\t\tprintk(KERN_INFO \"[INFO]: OPLUS_CHG\" pr_fmt(fmt),      \\\n",
+        "oplus_log_level >= LOG_LEVEL_INFO && OP13_RL()",
+    ),
+    # 一加充电驱动 v2 的周期状态行（每秒左右一条的 oplus_charge_info）
+    (
+        "vendor/oplus/kernel/charger/**/v2/monitor/oplus_monitor_core.c",
+        '\tprintk(KERN_INFO "OPLUS_CHG[oplus_charge_info]: "\n',
+        '\tif (OP13_RL())\t/* op13 fork: rate-limited (opt/vendor_fix.py) */\n'
+        '\tprintk(KERN_INFO "OPLUS_CHG[oplus_charge_info]: "\n',
+        "op13 fork: rate-limited (opt/vendor_fix.py)",
+    ),
+    # 蓝牙 UART 调度：kprobe 处理函数里每重定向一次就打一行
+    (
+        "vendor/oplus/kernel/bluetooth/**/oplus_btuart_ux.c",
+        '\t\tpr_info("oplus_btuart_ux: handler: redirecting to oplus_bt_tty workqueue\\n");\n',
+        '\t\tif (({ static struct ratelimit_state op13_rs =\t/* op13 fork: rate-limited (opt/vendor_fix.py) */\n'
+        '\t\t\tRATELIMIT_STATE_INIT_FLAGS(op13_rs, 60 * HZ, 3, RATELIMIT_MSG_ON_RELEASE);\n'
+        '\t\t\t__ratelimit(&op13_rs); }))\n'
+        '\t\t\tpr_info("oplus_btuart_ux: handler: redirecting to oplus_bt_tty workqueue\\n");\n',
+        "op13 fork: rate-limited (opt/vendor_fix.py)",
+    ),
+    (
+        "vendor/oplus/kernel/bluetooth/**/oplus_btuart_ux.c",
+        "#include <linux/kprobes.h>\n",
+        "#include <linux/kprobes.h>\n#include <linux/ratelimit.h>\t/* op13 fork (opt/vendor_fix.py) */\n",
+        "#include <linux/ratelimit.h>\t/* op13 fork",
+    ),
+    # eSIM 的 GPIO ioctl 跟踪（每次 ioctl 两行，全是 info）
+    (
+        "vendor/oplus/kernel/network/**/oplus_network_esim.c",
+        "#define OPLUS_GPIO_MSG(a, arg...) \\\n"
+        "do { \\\n"
+        "\tprintk(KERN_INFO log_fmt(a), __LINE__, GPIO_DEVICE_NAME, __func__, ##arg); \\\n"
+        "} while (0)\n",
+        "#include <linux/ratelimit.h>\t/* op13 fork: rate-limited per call site (opt/vendor_fix.py) */\n"
+        "#define OPLUS_GPIO_MSG(a, arg...) \\\n"
+        "do { \\\n"
+        "\tstatic struct ratelimit_state op13_rs = \\\n"
+        "\t\tRATELIMIT_STATE_INIT_FLAGS(op13_rs, 60 * HZ, 3, RATELIMIT_MSG_ON_RELEASE); \\\n"
+        "\tif (__ratelimit(&op13_rs)) \\\n"
+        "\t\tprintk(KERN_INFO log_fmt(a), __LINE__, GPIO_DEVICE_NAME, __func__, ##arg); \\\n"
+        "} while (0)\n",
+        "op13 fork: rate-limited per call site",
+    ),
 ]
 
 n = 0

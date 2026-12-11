@@ -213,6 +213,12 @@ vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ch->props.err_
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ev->props.err_cb)
 vendor/oplus/kernel/charger/v2/oplus_chg_plc.c|op13 fork: /proc/charger first
 vendor/oplus/kernel/charger/bazel/v2/oplus_chg_plc.c|op13 fork: /proc/charger first
+vendor/oplus/kernel/charger/v2/include/oplus_chg.h|oplus_log_level >= LOG_LEVEL_INFO && OP13_RL()
+vendor/oplus/kernel/charger/bazel/v2/include/oplus_chg.h|oplus_log_level >= LOG_LEVEL_INFO && OP13_RL()
+vendor/oplus/kernel/charger/v2/monitor/oplus_monitor_core.c|op13 fork: rate-limited
+vendor/oplus/kernel/charger/bazel/v2/monitor/oplus_monitor_core.c|op13 fork: rate-limited
+vendor/oplus/kernel/bluetooth/btuart/common/wq_dynamic_priority/oplus_btuart_ux.c|op13 fork: rate-limited
+vendor/oplus/kernel/network/oplus_network_esim/oplus_network_esim.c|op13 fork: rate-limited per call site
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"

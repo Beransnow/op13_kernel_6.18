@@ -181,6 +181,12 @@ RL_WRAP = [
     ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c", 'OPLUS_DSI_DEBUG_DCS("dsi_cmd: %s\\n", buf);'),
     ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c",
      'ADFR_DEBUG("[%s] dsi_cmd: %s, count=%d\\n", panel->oplus_panel.vendor_name,'),
+    # （上面这条只在 oplus_adfr_idle_min_fps_log 置位时走；实际刷屏的是同一函数里的下面两条：run #54 开机
+    # 2 分钟 22 + 23 行，ADFR 最低帧率命令和其余面板命令各一条）
+    ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c",
+     'ADFR_INFO("[%s] dsi_cmd: %s, count=%d\\n", panel->oplus_panel.vendor_name,'),
+    ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c",
+     'OPLUS_DSI_INFO("[%s] dsi_cmd: %s\\n", panel->oplus_panel.vendor_name,'),
     ("**/display-drivers/oplus/SM8750/oplus_display_bl.c",
      'OPLUS_DSI_INFO("bl_lvl=%u, read panel reg of 52=%u\\n", bl_lvl, bl_52_lvl);'),
     ("**/display-drivers/oplus/SM8750/oplus_display_bl.c", 'DSI_INFO("invalid disable_delay_bl_count\\n");'),

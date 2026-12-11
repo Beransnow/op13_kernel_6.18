@@ -47,6 +47,18 @@ FIXES = [
         "op13 fork: kern_path",
     ),
 
+    # 显示驱动 sde_crtc：每次点亮 CRTC 都调 drm_crtc_set_max_vblank_count(crtc, INT_MAX)。DRM 要求它在 vblank 关闭
+    # 期间（inmodeset）调用，亮屏的一些路径不先关 vblank，于是每次亮屏 drm_WARN_ON(!inmodeset) 一次（带调用栈和
+    # 全部模块列表）。写进去的永远是同一个 INT_MAX，别处也不改它：已经是 INT_MAX 就不再调，行为不变
+    (
+        "vendor/qcom/opensource/display-drivers/msm/sde/sde_crtc.c",
+        "\t\t\t\tdrm_crtc_set_max_vblank_count(crtc, INT_MAX);\n",
+        "\t\t\t\tif (drm_crtc_vblank_crtc(crtc)->max_vblank_count != INT_MAX)"
+        "\t/* op13 fork: set once (opt/vendor_fix.py) */\n"
+        "\t\t\t\t\tdrm_crtc_set_max_vblank_count(crtc, INT_MAX);\n",
+        "op13 fork: set once (opt/vendor_fix.py)",
+    ),
+
     # ---- 日志限频：info 级别、周期性或逐包打印的调用点，每处每分钟最多 3 行，多出的丢弃（不补"suppressed"行）。
     # 偶发的日志（状态变化等）一分钟不到 3 行，不受影响；error 级别不动。CPH2653_17.0.1.202 开机 18 分钟的 dmesg
     # 里排前列的：oplus_btuart_ux 7187 行，一加充电驱动 chg_info 的各类状态 ~5000 行、oplus_charge_info 状态行

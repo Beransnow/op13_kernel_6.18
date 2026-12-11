@@ -224,6 +224,7 @@ vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_adfr.c|op13 fork: rate
 vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_onscreenfingerprint.c|op13 fork: rate-limited
 vendor/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c|op13 fork: rate-limited
 vendor/oplus/kernel/device_info/tri_state_key/oplus_tri_key.c|op13 fork: rate-limited
+vendor/qcom/opensource/display-drivers/msm/sde/sde_crtc.c|op13 fork: set once
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"

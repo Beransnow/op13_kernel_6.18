@@ -31,6 +31,10 @@ on:
         description: '内核后缀（默认 oneplus13-4k-aosp17；同步用于 Artifact 名与 uname -r LOCALVERSION，修改后缀须跑 mode=full）'
         type: string
         default: 'oneplus13-4k-aosp17'
+      upload_image:
+        description: '把 96 MiB 直刷镜像也传进 artifact（上行约 85 KB/s，多 5~10 分钟）；不勾时镜像在编译机 out-runs/，scp 取'
+        type: boolean
+        default: false
 
 concurrency:
   group: kbuild-618
@@ -407,6 +411,13 @@ jobs:
               echo "full-abi.stamp 已落盘（full 全绿）"
             fi
             echo "out-latest/ 已更新（全绿）"
+            # 每个全绿 run 的直刷镜像另存一份（artifact 默认不再带镜像，旧版本从这里取），只留最近 10 个（约 1 GB）
+            RUNDIR=/home/dev/k618/out-runs/${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}
+            mkdir -p "$RUNDIR"
+            cp -f out/boot/boot-full-flash-avb.img "$RUNDIR/" && cp -f out/gki/.config "$RUNDIR/gki.config" 2>/dev/null || true
+            (cd "$RUNDIR" && sha256sum boot-full-flash-avb.img > boot-full-flash-avb.img.sha256) || true
+            ls -1dt /home/dev/k618/out-runs/*/ | tail -n +11 | xargs -r rm -rf --
+            echo "out-runs/ 已存档：$RUNDIR"
           fi
           {
             echo '### 本地产物'
@@ -421,10 +432,18 @@ jobs:
               [ -f "$f" ] && awk -v f="$f" -v s="$(stat -c %s "$f")" 'BEGIN{printf "%s: %d B (%.2f MiB)\n", f, s, s/1048576}'
             done
             sha256sum out/boot/boot-full-flash-avb.img 2>/dev/null || true
+            if [ -f "/home/dev/k618/out-runs/${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}/boot-full-flash-avb.img" ]; then
+              echo '### 取镜像（编译机在本机 Hyper-V 里，局域网 1 秒内）'
+              echo '```'
+              echo "scp -i ~/.ssh/dsh_kbuild dev@g615lm.local:/home/dev/k618/out-runs/${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}/boot-full-flash-avb.img ."
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # artifact 只放 AVB 直刷包（boot-full.img 加填充与 AVB 尾部，fastboot boot 同样可用），不再重复放
-      # boot-full.img：zstd 驱动层几乎压不动，两份一起让上传量翻倍。完整产物在编译机 /home/dev/k618/out-latest/
+      # artifact 默认只放日志和配置（几百 KB）：直刷镜像压缩后仍有 47 MB，编译机到 GitHub 的上行只有约 85 KB/s
+      # （run #55 上传 552 s；run #56 第一次传了 319 s 卡住失败，重传又 9 分钟以上）。镜像在编译机
+      # out-latest/ 和 out-runs/<run>-<sha>/，scp 取（见 run 摘要）；要镜像进 artifact 就勾 upload_image。
+      # （upload_image 关时第一行换成一个本来就在列表里的小文件，列表里不留空行）
       - name: Upload artifact
         id: upload
         if: always()
@@ -433,7 +452,7 @@ jobs:
         with:
           name: android17-${{ steps.collect.outputs.rel }}
           path: |
-            dist/boot-full-flash-avb.img
+            ${{ inputs.upload_image && 'dist/boot-full-flash-avb.img' || 'dist/gki/kernel.release' }}
             dist/logs/
             dist/gki/.config
             dist/gki/kernel.release
@@ -450,7 +469,7 @@ jobs:
           name: android17-${{ steps.collect.outputs.rel }}
           overwrite: true
           path: |
-            dist/boot-full-flash-avb.img
+            ${{ inputs.upload_image && 'dist/boot-full-flash-avb.img' || 'dist/gki/kernel.release' }}
             dist/logs/
             dist/gki/.config
             dist/gki/kernel.release

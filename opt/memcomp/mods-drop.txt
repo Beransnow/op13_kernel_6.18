@@ -3,7 +3,10 @@
 # init.kernel.post_boot-memory.sh 找不到 /sys/block/zram0/disksize，就不 mkswap、不 swapon。
 # zram_opt 在用的三项（kswapd/直接回收分开的 swappiness、zram 快满时停回收匿名页、RT/UX 任务
 # 直接回收不节流）由 memcomp 的回收策略接替（opt/memcomp 的 reclaim policy 补丁）；
-# exit_mm_optimize 与 fg_protect 在 CPH2653_17.0.1.202 上本就关着（enable=0）
+# exit_mm_optimize 与 fg_protect 在 CPH2653_17.0.1.202 上本就关着（enable=0）。
+# zram 本身也去掉：GKI 不再编它（ZRAM=n），原厂列表里还有 zram.ko，build_vendor 就去编 SoC 仓库里那份 6.12 的
+# zram（用旧的 crypto_comp 接口，6.18 上编不过，run #58）
+zram
 oplus_bsp_hybridswap_zram
 oplus_bsp_zram_opt
 oplus_exit_mm_optimize

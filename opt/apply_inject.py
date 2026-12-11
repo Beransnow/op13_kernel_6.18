@@ -122,11 +122,20 @@ echo "config_gki: ${OP13_FORK_CONF[*]##*/opt/}: $(cat "${OP13_FORK_CONF[@]}" | g
 '''
 
 VENDOR_BLOCK = r'''# ---- Phase 0.5: 提前标记 opt/mods-drop.txt 死模块为已存在，避免白编（opt/apply.sh 注入）----
-for d in __DROP__; do
+OP13_VENDOR_DROP="__DROP__"
+for d in $OP13_VENDOR_DROP; do
     : > "$HAVE/$d.ko"
     echo "build_vendor: opt 跳过死模块编译 $d.ko"
 done
 
+'''
+
+# 上游在末尾把"调度组里 pass 2 没编、也没编成"的成员记为失败；被 opt/mods-drop.txt 去掉的成员（memcomp 时的
+# oplus_bsp_hybridswap_zram）是故意不编的，从 held 名单里去掉（run #58）
+SG_DROP_BLOCK = r'''# ---- op13 fork: opt/mods-drop.txt 去掉的调度组成员不算失败（opt/apply.sh 注入）----
+for d in $OP13_VENDOR_DROP; do
+	sed -i "/^$d\$/d" "$W/sg-held.txt"
+done
 '''
 
 VENDOR_CACHE_HEAD = r'''# ---- op13: vendor-prep-cache（opt/apply.sh 注入）----
@@ -391,6 +400,10 @@ def patch_build_vendor():
         drop_v = [d for d in drop if d != "oplus_lock_torture"]
         s = s.replace(anchor, VENDOR_BLOCK.replace("__DROP__", " ".join(drop_v)) + anchor, 1)
         print("[opt] build_vendor.sh: 注入死模块提前跳过 " + " ".join(drop_v))
+        held = "# the scheduler group's members held out of pass 2 and still not built\n"
+        if s.count(held) != 1:
+            raise SystemExit("[opt] build_vendor.sh: 调度组 held 检查锚点 count != 1")
+        s = s.replace(held, SG_DROP_BLOCK + held, 1)
     # Makefile 目录编出的模块，summary 只写目录（"built (vendor/...)"），看不出来自哪个 pass：
     # 上游 check_op15_fallback.sh 只认 "built (op15"，pass 2 的 Makefile 回退会被当成 op13 重试而漏报。
     # 加上 pass 名（op13/op15），成功行变成 "built (op15: vendor/...)"

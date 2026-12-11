@@ -72,6 +72,10 @@ grep -q 'source "drivers/kernelsu/Kconfig"' "$C/drivers/Kconfig" \
 	|| sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' "$C/drivers/Kconfig"
 [ "$(grep -c 'source "drivers/kernelsu/Kconfig"' "$C/drivers/Kconfig")" = 1 ] \
 	|| { echo "KernelSU: Kconfig edit failed"; exit 1; }
+# 它注入 init.rc 的片段里加上 HMBird 管理器关闭（opt/ksu_rc.py：一加 13 的 ROM 没有其插件，6.18 上崩溃循环）。
+# 先还原这个文件：src/KernelSU-LKM 跨 run 保留，上次的改动不能叠加
+git -C "$ROOT/src/KernelSU-LKM" checkout -q -- kernel/runtime/ksud_integration.c
+python3 -I "$ROOT/opt/ksu_rc.py" "$ROOT/src/KernelSU-LKM"
 echo "KernelSU: tiann $(git -C "$ROOT/src/KernelSU-LKM" rev-parse --short HEAD) built in as drivers/kernelsu"
 
 '''

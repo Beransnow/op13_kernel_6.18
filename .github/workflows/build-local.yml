@@ -371,10 +371,8 @@ jobs:
           else
             echo "::warning::本次 Boot image 未成功（${{ steps.bootimg.outcome }}），不收集 out/boot 里的旧镜像"
           fi
-          # KernelSU 模块：ColorOS 在任何 6.18 内核上都会启动 oplusHmbirdBpfManager，一加 13 的 ROM 没有它要的插件，
-          # 于是每隔几秒崩溃重启。上游 19393b6 撤掉了它（不是人人都有 root）；本 fork 内置 KernelSU，留在 opt/ 继续打包
-          (cd opt/ksu-hmbird-off && zip -qr ../../dist/op13-hmbird-off.zip .) \
-            || echo "::warning::op13-hmbird-off.zip 打包失败（opt/ksu-hmbird-off）"
+          # HMBird 管理器（ColorOS 在 6.18 上启动、一加 13 的 ROM 缺插件而崩溃循环）由内置 KernelSU 的 init.rc 片段关掉
+          # （opt/ksu_rc.py），不再需要单独的 KernelSU 模块
           if [ "${{ steps.bootimg.outcome }}" = success ] && [ "${{ steps.avb.outcome }}" = success ]; then
             cp -f out/boot/boot-full-flash-avb.img dist/ 2>/dev/null || true
           fi
@@ -436,7 +434,6 @@ jobs:
           name: android17-${{ steps.collect.outputs.rel }}
           path: |
             dist/boot-full-flash-avb.img
-            dist/op13-hmbird-off.zip
             dist/logs/
             dist/gki/.config
             dist/gki/kernel.release
@@ -454,7 +451,6 @@ jobs:
           overwrite: true
           path: |
             dist/boot-full-flash-avb.img
-            dist/op13-hmbird-off.zip
             dist/logs/
             dist/gki/.config
             dist/gki/kernel.release

@@ -259,7 +259,9 @@ PY2
 		for n in $names; do
 			ko=$(find "$MO" -name "$n.ko" -o -name "$(echo "$n" | tr '_' '-').ko" | head -1)
 			if [ -n "$ko" ]; then
-				echo "build_vendor: $n: built ($dir)" | tee -a "$LOG/summary.txt"
+				# with the pass that built it, as the Bazel modules have it: check_op15_fallback.sh tells a
+				# OnePlus 15 fallback from a OnePlus 13 retry by it (walunt236/op13_kernel_6.18, 856d81f)
+				echo "build_vendor: $n: built ($(basename "$P"): $dir)" | tee -a "$LOG/summary.txt"
 				ok=$((ok + 1)); cp "$ko" "$OUTM/"
 			else
 				echo "build_vendor: $n: FAILED ($dir, make exit $rc)" | tee -a "$LOG/summary.txt"
@@ -486,6 +488,30 @@ retry_round() {
 # SM8850 release and the OnePlus 13 vendor kernel's driver directories
 P1=$W/op13
 prepare "$P1" "$ROOT/src/mods8750"
+# fixes that are not API changes: 6.18 warnings and log floods (scripts/vendor_fix.py; the display
+# driver build_display.sh copies from this tree gets them too)
+python3 -I "$ROOT/scripts/vendor_fix.py" "$P1/tree"
+# oplus_fix.py skips an edit whose old text it does not find, silently: a OnePlus 13 driver would
+# build without its fix, or fail and come from the OnePlus 15 tree. These must have landed:
+# <path in the tree>|<text it must contain>, or |!<text it must not> (walunt236/op13_kernel_6.18, c054cc4)
+fixbad=
+while IFS='|' read -r rel want; do
+	f=$P1/tree/$rel
+	if [ ! -f "$f" ]; then
+		echo "build_vendor: fix check: no $rel in the OnePlus 13 tree"; fixbad=1; continue
+	fi
+	case $want in
+	!*) ! grep -qF -- "${want#!}" "$f" || { echo "build_vendor: fix check: $rel still has '${want#!}'"; fixbad=1; } ;;
+	*) grep -qF -- "$want" "$f" || { echo "build_vendor: fix check: $rel lacks '$want'"; fixbad=1; } ;;
+	esac
+done <<'FIXES'
+vendor/qcom/opensource/datarmnet-ext/shs/rmnet_shs_main.c|numa_drop_add(&DATARMNETe95ad852b4->
+vendor/qcom/opensource/datarmnet-ext/perf/rmnet_perf_tcp.c|!tcp_hashinfo
+vendor/oplus/kernel/mm/mm_osvelte/lowmem-dbg.c|kill_pid(task_tgid(bad_process), SIGABRT, 1);
+vendor/oplus/kernel/dfr/common/shutdown_detect/shutdown_detect.c|!bdev->bd_inode
+FIXES
+[ -z "$fixbad" ] || { echo "build_vendor: a OnePlus 13 driver fix did not land (above)"; exit 1; }
+echo "build_vendor: fix check: the OnePlus 13 tree has its driver fixes"
 if [ -d "$ROOT/src/touch-drivers" ]; then
 	cp -r "$ROOT/src/touch-drivers" "$P1/tree/vendor/qcom/opensource/touch-drivers" && rm -rf "$P1/tree/vendor/qcom/opensource/touch-drivers/.git"
 	BZL_MACROS=$ROOT/src/mods8750/kernel_platform/oplus/bazel python3 -I "$ROOT/scripts/bzl_eval.py" "$P1/tree" \
@@ -554,6 +580,15 @@ echo "build_vendor: pass 1 built $ok; $n still wanted, from the OnePlus 15's 6.1
 if [ "$n" -gt 0 ]; then
 	P2=$W/op15
 	prepare "$P2" "$ROOT/src/mods8850" 6.12
+	# Wi-Fi comes from this tree (check_op15_fallback.sh): its log floods too (scripts/vendor_fix.py)
+	python3 -I "$ROOT/scripts/vendor_fix.py" --only qcacld "$P2/tree"
+	grep -q "op13: rate-limited" "$P2/tree/vendor/qcom/opensource/wlan/qcacld-3.0/components/pmo/core/src/wlan_pmo_suspend_resume.c" \
+		|| { echo "build_vendor: the OnePlus 15 Wi-Fi's rate limits did not land"; exit 1; }
+	# the OnePlus 13 tree's cnss2.h has this qcacld's update_status prototype (scripts/vendor_fix.py,
+	# kCFI): should the callback change here, that fix must follow
+	grep -A1 '^static void pld_pcie_uevent(struct pci_dev \*pdev,' "$P2/tree/vendor/qcom/opensource/wlan/qcacld-3.0/core/pld/src/pld_pcie.c" \
+		| grep -q 'enum cnss_driver_status status)' \
+		|| { echo "build_vendor: the OnePlus 15 qcacld's pld_pcie_uevent no longer takes enum cnss_driver_status: scripts/vendor_fix.py's cnss2.h fix must follow"; exit 1; }
 	build "$P2" "$W/wanted2.txt" vendor/oplus vendor/qcom/opensource
 fi
 

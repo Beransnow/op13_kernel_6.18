@@ -54,6 +54,8 @@ for entry in "${SETS[@]}"; do
 	cp -r "$SRC/$dir" "$D"
 	python3 -I "$REF/k618_fix618.py" "$D" | grep -v 'k618_fix618: 0 files changed' || true
 	python3 -I "$ROOT/scripts/oplus_fix.py" "$D"
+	# log floods (scripts/vendor_fix.py): only what this directory has
+	python3 -I "$ROOT/scripts/vendor_fix.py" --if-present "$D"
 	# trace headers name their directory from the kernel's include/trace, in OnePlus' tree layout
 	grep -rlZ "TRACE_INCLUDE_PATH.*vendor/oplus/kernel/$dir" "$D" | xargs -0 -r \
 		sed -i -E "s#(define[[:space:]]+TRACE_INCLUDE_PATH[[:space:]]+)[./]*vendor/oplus/kernel/$dir#\1$D#"

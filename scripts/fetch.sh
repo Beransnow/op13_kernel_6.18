@@ -89,13 +89,36 @@ fetch_ksu() {
 fetch_ksu &
 ksu_pid=$!
 
+# NoMount (maxsteeel/nomount): KernelSU modules' files redirected in the VFS instead of mounted, built
+# in (tools/prep_common.sh: fs/nomount), at a pinned commit: master's latest when pinned (v2.3.1 and
+# one fix, 2026-11-21), the version its released module pairs with. Its whole history (blobless): its
+# Makefile reports `git rev-list --count HEAD` as the version.
+NOMOUNT_URL=https://github.com/maxsteeel/nomount.git
+NOMOUNT_REV=6849f00a342b80338fb4398765f75f014dbcd557
+fetch_nomount() {
+	local path=src/nomount
+	if [ "$(git -C "$path" rev-parse -q --verify HEAD 2> /dev/null)" = "$NOMOUNT_REV" ]; then
+		echo "$path: present ($(git -C "$path" rev-parse --short HEAD))"
+		return
+	fi
+	if [ ! -d "$path/.git" ]; then
+		git clone -q --filter=blob:none --no-checkout "$NOMOUNT_URL" "$path"
+	else
+		git -C "$path" fetch -q --tags --filter=blob:none origin
+	fi
+	git -C "$path" -c advice.detachedHead=false checkout -q "$NOMOUNT_REV"
+	echo "$path: $(git -C "$path" rev-parse --short HEAD) ($(git -C "$path" describe --tags))"
+}
+fetch_nomount &
+nomount_pid=$!
+
 pids=()
 for item in "${INPUTS[@]}"; do
 	IFS='|' read -r path url rev mirror <<< "$item"
 	fetch "$path" "$url" "$rev" "$mirror" &
 	pids+=($!)
 done
-for p in "${pids[@]}" "$msm_pid" "$ksu_pid"; do wait "$p"; done
+for p in "${pids[@]}" "$msm_pid" "$ksu_pid" "$nomount_pid"; do wait "$p"; done
 
 # the reference's 6.18 SoC integration (6.12 -> 6.18 fixes, plus kalama, which sun does not use)
 SOC=src/soc

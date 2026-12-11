@@ -105,25 +105,10 @@ jobs:
           set -euo pipefail
           [ -d src/common/.git ] || { echo "::error::gki_only 需要先跑一次 full：缺少 src/common/.git"; exit 1; }
           [ -d src/nomount/.git ] || { echo "::error::gki_only 需要先跑一次 full：缺少 src/nomount/.git"; exit 1; }
-          # 模块底座可复用 Run #13（5d2c372）的只读冻结快照：缺失时自动恢复
-          FROZEN=/home/dev/k618/frozen-mods-61832
-          if [ ! -d out/vendormods ] && [ -d "$FROZEN/vendormods" ]; then
-            echo "从冻结底座恢复模块：$FROZEN -> out/"
-            mkdir -p out
-            for d in tpmods oplusmods extramods vendormods waltmods display; do
-              [ -d "$FROZEN/$d" ] && cp -a "$FROZEN/$d" "out/$d"
-            done
-            for f in vendormods.list waltmods.list soc-forced.txt display.txt; do
-              [ -f "$FROZEN/$f" ] && cp -a "$FROZEN/$f" "out/$f"
-            done
-            [ -d "$FROZEN/src-soc" ] && mkdir -p src/soc && ( cd "$FROZEN/src-soc" && tar -cf - . ) | tar -xf - -C src/soc
-            mkdir -p out/boot out/gki
-            cp -a "$FROZEN/boot/initramfs-full.cpio" out/boot/ 2>/dev/null || true
-            cp -a "$FROZEN/boot/crc.txt" out/boot/ 2>/dev/null || true
-            cp -a "$FROZEN/gki/Module.symvers" out/gki/ 2>/dev/null || true
-            cp -a "$FROZEN/gki/dot-config" out/gki/.config 2>/dev/null || true
-          fi
-          [ -d out/vendormods ] || { echo "::error::gki_only 需要先跑一次 full 或提供 /home/dev/k618/frozen-mods-61832：缺少 out/vendormods"; exit 1; }
+          # 模块只复用本机上一次 full 全绿留下的 out/（out/full-abi.stamp 为证）。不再从
+          # /home/dev/k618/frozen-mods-61832 恢复：那是 6.18.32 的模块，内核早已是 6.18.67，vermagic 不符会被内核拒载，
+          # 而且快照不带 full-abi.stamp，ABI 护栏只会跳过——构建全绿、镜像却起不来
+          [ -d out/vendormods ] || { echo "::error::gki_only 需要先跑一次 full：缺少 out/vendormods"; exit 1; }
           [ -f src/KernelSU-LKM/kernel/Kbuild ] \
             || { echo "::error::gki_only 需要先跑一次 full：缺少 src/KernelSU-LKM（scripts/fetch.sh）"; exit 1; }
           echo "gki_only 预检通过：src/common、src/nomount、out/vendormods、src/KernelSU-LKM 均在位"
@@ -231,8 +216,9 @@ jobs:
             exit 0
           fi
           if [ ! -f out/full-abi.stamp ]; then
-            echo "::warning::缺少 out/full-abi.stamp（上次 full 早于本护栏），跳过静态 ABI 比对；下次 full 全绿后将自动生成"
-            exit 0
+            # 没有指纹就无从证明 out/ 里的模块与这次的内核同源（例如 src/common 换版本后 full 没跑完）：不放行
+            echo "::error::MODVERSIONS=n 且缺少 out/full-abi.stamp（上一次 full 没有全绿），无法确认 out/ 里的模块与本次内核一致，请改跑 mode=full"
+            exit 1
           fi
           OLD_HEAD=$(sed -n 's/^COMMON_HEAD=//p' out/full-abi.stamp)
           OLD_HDR=$(sed -n 's/^HDR_HASH=//p' out/full-abi.stamp)

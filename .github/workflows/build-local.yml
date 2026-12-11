@@ -116,7 +116,7 @@ jobs:
         if: inputs.mode == 'full'
         run: |
           set -euo pipefail
-          # 跨分支/跨版本对齐：把 src/common 精确对到 scripts/fetch.sh 锁定的 SHA（main=6.18.32 / dev=6.18.65）
+          # 跨分支/跨版本对齐：把 src/common 精确对到 scripts/fetch.sh 锁定的 SHA（内核版本随 fetch.sh 的锁定值变化）
           WANT_COMMON=$(sed -nE 's@.*"src/common\|[^|]+\|([0-9a-f]{40})".*@\1@p' scripts/fetch.sh | head -n 1)
           if [ -z "$WANT_COMMON" ]; then
             echo "::error::无法从 scripts/fetch.sh 解析 src/common 目标 SHA"
@@ -344,7 +344,7 @@ jobs:
         id: avb
         run: bash opt/pack_avb.sh
 
-      - name: 还原上游 scripts/ tools/（保持与 upstream/main 零差异）
+      - name: 还原上游 scripts/ tools/（保持与 upstream/dev 零差异）
         if: always()
         run: |
           git checkout -- scripts/ tools/

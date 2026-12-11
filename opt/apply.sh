@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # opt/apply.sh —— Phase 0.5 构建期注入（幂等）
-# 上游 scripts/ tools/ 必须与 upstream/main 零差异：CI 的 if: always() 步骤会 git checkout -- scripts/ tools/ 还原。
+# 上游 scripts/ tools/ 必须与 upstream/dev 零差异：CI 的 if: always() 步骤会 git checkout -- scripts/ tools/ 还原。
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"

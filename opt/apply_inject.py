@@ -170,7 +170,7 @@ VENDOR_CACHE_TAIL = r'''	if [ -n "$VK1" ]; then
 	fi
 fi
 # ---- op13: opt 修复检查（opt/apply.sh 注入）----
-# opt/apply_inject.py 往 scripts/oplus_fix.py 注入的修复，oplus_fix.py 找不到原文时会静默跳过：
+# 上游 scripts/oplus_fix.py 对 op13 树的修复，oplus_fix.py 找不到原文时会静默跳过：
 # 模块要么悄悄回退成 op15 版，要么（GSI）照样编过但少了修复。prepare（或缓存恢复）之后逐条核对，
 # 没落到 op13 树里就中止。每行：<树内路径>|<必须包含的文本>，文本以 ! 开头表示必须不包含。
 op13_fix_ok=1

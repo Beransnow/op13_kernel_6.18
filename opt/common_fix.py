@@ -135,4 +135,30 @@ edit("net/core/skbuff.c",
      "\t\t\t\t\t      SLAB_HWCACHE_ALIGN|SLAB_PANIC|\n"
      "\t\t\t\t\t\tFLAG_SKB_NO_MERGE);\n")
 
+# anon_vma / anon_vma_chain：每个进程的每个 VMA 都挂一条 anon_vma_chain，进程 fork/exit 与 rmap 遍历是
+# 高频分配点（run #63 上 anon_vma_chain 活跃对象数仅次于 dentry）。两者都开 sheaf；slab_common.c 的
+# find_mergeable() 对 sheaf_capacity 非 0 的 cache 直接返回 NULL（不参与合并），slub.c 也有专门的
+# rcu_free sheaf 批量 call_rcu 路径，SLAB_TYPESAFE_BY_RCU 与 ctor 都不是障碍
+edit("mm/rmap.c",
+     "\tanon_vma_cachep = kmem_cache_create(\"anon_vma\", sizeof(struct anon_vma),\n"
+     "\t\t\t0, SLAB_TYPESAFE_BY_RCU|SLAB_PANIC|SLAB_ACCOUNT,\n"
+     "\t\t\tanon_vma_ctor);\n"
+     "\tanon_vma_chain_cachep = KMEM_CACHE(anon_vma_chain,\n"
+     "\t\t\tSLAB_PANIC|SLAB_ACCOUNT);\n",
+     "\t/* op13 fork: sheaves for anon_vma / anon_vma_chain (opt/common_fix.py) */\n"
+     "\tstruct kmem_cache_args anon_vma_args = {\n"
+     "\t\t.ctor = anon_vma_ctor,\n"
+     "\t\t.sheaf_capacity = 32,\n"
+     "\t};\n"
+     "\tstruct kmem_cache_args anon_vma_chain_args = {\n"
+     "\t\t.align = __alignof__(struct anon_vma_chain),\n"
+     "\t\t.sheaf_capacity = 32,\n"
+     "\t};\n"
+     "\n"
+     "\tanon_vma_cachep = kmem_cache_create(\"anon_vma\", sizeof(struct anon_vma),\n"
+     "\t\t\t&anon_vma_args, SLAB_TYPESAFE_BY_RCU|SLAB_PANIC|SLAB_ACCOUNT);\n"
+     "\tanon_vma_chain_cachep = kmem_cache_create(\"anon_vma_chain\",\n"
+     "\t\t\tsizeof(struct anon_vma_chain), &anon_vma_chain_args,\n"
+     "\t\t\tSLAB_PANIC|SLAB_ACCOUNT);\n")
+
 print(f"common_fix: {len(changed)} changes" + (f" ({', '.join(changed)})" if changed else ""))

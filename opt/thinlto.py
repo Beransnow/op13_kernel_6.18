@@ -3,9 +3,8 @@
 
 上游 093bbed 去掉了 LTO 链接参数调优：GitHub 的 16 GB runner 链接 ThinLTO 时内存不够。本 fork 在自己的编译机
 上构建（20 核，Hyper-V 动态内存上限 32 GB，实测构建峰值 22.4 GB），因此保留并加强。默认 CONFIG_LTO_CLANG_FULL：
-vmlinux 用 --lto-O3 --lto-CGO3 --lto-partitions=1，单分区串行链接——多个 backend 同时启动会向 hv_balloon 索要
-一大笔内存，而动态内存的膨胀速率追不上突发分配（实测 0.3 s/GiB 的冲击会先 OOM）。整份对 KBUILD_EXTMOD 关闭，
-vendor 的 258 个 .ko 不受影响。
+vmlinux 用 --lto-O3 --lto-CGO3（--lto-partitions=1 一并保留：Full LTO 本来就只有一个合并单元，该参数不分
+区、也不改变内存行为，留着只为与 ThinLTO 分支对称）。整份对 KBUILD_EXTMOD 关闭，vendor 的 258 个 .ko 不受影响。
 切回 CONFIG_LTO_CLANG_THIN 时走原来的 ThinLTO 参数集（缓存目录、并行 job、import-instr-limit），行为与之前一致。
 AutoFDO 的编译期部分在上游 perf_tune.py 的 autofdo()，不在这里；这里只修 scripts/Makefile.autofdo 里
 --lto-sample-profile 的链接期门控，让 Full LTO 不再丢掉 profile。
@@ -29,7 +28,8 @@ def edit(rel, old, new, done=None):
         sys.exit(f"thinlto: {rel}: anchor found {t.count(old)} times: {old[:70]!r}")
     with open(p, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
         f.write(t.replace(old, new, 1))
-    changed.append(rel)
+    if rel not in changed:  # two edits may hit the same file: count it once
+        changed.append(rel)
 
 
 # Rust with BTF under LTO: pahole excludes the Rust units by language
@@ -41,7 +41,8 @@ edit("init/Kconfig", "depends on !DEBUG_INFO_BTF || (PAHOLE_HAS_LANG_EXCLUDE && 
 # tuning's cross-TU inlining (import-instr-limit=300), under FULL the whole module is in one unit so
 # import-instr-limit is meaningless (ThinLTO-only), and what matters is the codegen flags.
 # --lto-O3/--lto-CGO3/--lto-partitions=1 are vmlinux-only (not for external modules: the vendor .ko's
-# stack), and the single partition is what keeps lld from spawning several backends at once.
+# stack). Full LTO merges everything into one unit, so --lto-partitions=1 is a no-op there; it is kept
+# for symmetry with the THIN branch, where it does cap how many backends run at once.
 edit("Makefile",
      "# Limit inlining across translation units to reduce binary size\n"
      "KBUILD_LDFLAGS += -mllvm -import-instr-limit=5\n",
@@ -73,30 +74,25 @@ edit("kernel/Makefile", "obj-$(CONFIG_IKCONFIG) += configs.o\n",
 
 # scripts/Makefile.autofdo: --lto-sample-profile sat behind CONFIG_LTO_CLANG_THIN, so a Full LTO link
 # silently dropped the profile (the compile-time -fprofile-sample-use stayed, the link-time import did
-# not). Gate it on CONFIG_LTO_CLANG instead. -plugin-opt=thinlto and the hot/cold splitting probe are
-# ThinLTO backend options and would be rejected by a Full LTO link, so they stay in their own THIN
-# branch (splitting is off by design: LLVM 22 cold blocks carry no BTI landing pad).
+# not). Gate it on CONFIG_LTO_CLANG instead.
+# Two minimal anchors, deliberately: tools/perf_tune.py runs before this script and comments out the
+# function-splitting line, so neither anchor may include it -- one whole-block anchor did, matched 0
+# times and failed run 49003743253. -plugin-opt=thinlto is the one ThinLTO-only token left in the
+# block; it moves into its own THIN branch (splitting stays off: LLVM 22 cold blocks carry no BTI
+# landing pad, and perf_tune.py has already commented that probe out).
 edit("scripts/Makefile.autofdo",
      "ifdef CONFIG_LTO_CLANG_THIN\n"
-     "  ifdef CLANG_AUTOFDO_PROFILE\n"
-     "    KBUILD_LDFLAGS += --lto-sample-profile=$(CLANG_AUTOFDO_PROFILE)\n"
-     "    KBUILD_LDFLAGS += --mllvm=-sample-profile-use-profi=false\n"
-     "  endif\n"
-     "  KBUILD_LDFLAGS += --mllvm=-enable-fs-discriminator=true --mllvm=-improved-fs-discriminator=true -plugin-opt=thinlto\n"
-     "  KBUILD_LDFLAGS += $(call ld-option,-plugin-opt=-function-splitting=all,-plugin-opt=-split-machine-functions)\n"
-     "endif\n",
+     "  ifdef CLANG_AUTOFDO_PROFILE\n",
      "# op13 fork: gate on CONFIG_LTO_CLANG so Full LTO keeps --lto-sample-profile (opt/thinlto.py)\n"
      "ifdef CONFIG_LTO_CLANG\n"
-     "  ifdef CLANG_AUTOFDO_PROFILE\n"
-     "    KBUILD_LDFLAGS += --lto-sample-profile=$(CLANG_AUTOFDO_PROFILE)\n"
-     "    KBUILD_LDFLAGS += --mllvm=-sample-profile-use-profi=false\n"
-     "  endif\n"
+     "  ifdef CLANG_AUTOFDO_PROFILE\n",
+     done="# op13 fork: gate on CONFIG_LTO_CLANG")
+edit("scripts/Makefile.autofdo",
+     "  KBUILD_LDFLAGS += --mllvm=-enable-fs-discriminator=true --mllvm=-improved-fs-discriminator=true -plugin-opt=thinlto\n",
      "  KBUILD_LDFLAGS += --mllvm=-enable-fs-discriminator=true --mllvm=-improved-fs-discriminator=true\n"
      "  ifdef CONFIG_LTO_CLANG_THIN\n"
      "    KBUILD_LDFLAGS += -plugin-opt=thinlto\n"
-     "    KBUILD_LDFLAGS += $(call ld-option,-plugin-opt=-function-splitting=all,-plugin-opt=-split-machine-functions)\n"
-     "  endif\n"
-     "endif\n",
-     done="# op13 fork: gate on CONFIG_LTO_CLANG")
+     "  endif\n",
+     done="    KBUILD_LDFLAGS += -plugin-opt=thinlto\n")
 
 print(f"thinlto: {len(changed)} changes" + (f" ({', '.join(changed)})" if changed else ""))

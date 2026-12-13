@@ -1,0 +1,33 @@
+From cf080236f386a6c275abb052786e7f5e63799af8 Mon Sep 17 00:00:00 2001
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 15:00:00 +0800
+Subject: [PATCH] fs/select: replace __get_free_page() with kmalloc()
+
+Backport of upstream cf080236f386a6c275abb052786e7f5e63799af8 (Mike
+Rapoport, v7.2). poll_table_page 改用 kmalloc(PAGE_SIZE) 与 kfree()。
+
+Signed-off-by: whats_up <123578293+walunt236@users.noreply.github.com>
+---
+ fs/select.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/fs/select.c b/fs/select.c
+index 0e956636d349..8bc38aeb3ada 100644
+@@ -150,7 +150,7 @@ void poll_freewait(struct poll_wqueues *pwq)
+ 		} while (entry > p->entries);
+ 		old = p;
+ 		p = p->next;
+-		free_page((unsigned long) old);
++		kfree(old);
+ 	}
+ }
+ EXPORT_SYMBOL(poll_freewait);
+@@ -165,7 +165,7 @@ static struct poll_table_entry *poll_get_entry(struct poll_wqueues *p)
+ 	if (!table || POLL_TABLE_FULL(table)) {
+ 		struct poll_table_page *new_table;
+ 
+-		new_table = (struct poll_table_page *) __get_free_page(GFP_KERNEL);
++		new_table = kmalloc(PAGE_SIZE, GFP_KERNEL);
+ 		if (!new_table) {
+ 			p->error = -ENOMEM;
+ 			return NULL;

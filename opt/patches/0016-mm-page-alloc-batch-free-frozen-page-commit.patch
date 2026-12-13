@@ -1,0 +1,142 @@
+From 91e691296646e68d4116b8303aa11d6de0376aef Mon Sep 17 00:00:00 2001
+From: Joshua Hahn <joshua.hahnjy@gmail.com>
+Date: Tue, 14 Oct 2025 07:50:08 -0700
+Subject: [PATCH] mm/page_alloc: batch page freeing in free_frozen_page_commit
+
+free_frozen_page_commit() can free a lot of pages at once when the pcp
+high watermark is exceeded, holding the pcp lock for the whole
+free_pcppages_bulk() call and starving other threads that need the pcp
+or the zone lock. Batch the freeing instead, dropping and reacquiring the
+pcp lock between batches, and give up (leaving the pcp locked state to
+the caller through UP_flags) if the lock is lost or the task migrated.
+
+Backport note for 6.18.67: the sibling commit which batches
+decay_pcp_high() is already in this tree, so only
+free_frozen_page_commit() needs the batching. The pcp trylock helpers
+here are the irqsave variants used by the rest of this file
+(pcp_spin_unlock()/pcp_trylock_{prepare,finish}()), so the UP_flags
+plumbing is kept as upstream has it. Both callers, __free_frozen_pages()
+and free_unref_folios(), are updated: on failure the pcp lock and the
+local IRQ state have already been released by the callee, so they clear
+their cached pcp/zone and return.
+
+Signed-off-by: Joshua Hahn <joshua.hahnjy@gmail.com>
+Suggested-by: Chris Mason <clm@fb.com>
+Co-developed-by: Johannes Weiner <hannes@cmpxchg.org>
+Reviewed-by: Vlastimil Babka <vbabka@suse.cz>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ mm/page_alloc.c | 62 ++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 56 insertions(+), 6 deletions(-)
+
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -3133,12 +3133,22 @@
+ 	return high;
+ }
+ 
+-static void free_frozen_page_commit(struct zone *zone,
++/*
++ * Tune pcp alloc factor and adjust count & free_count. Free pages to bring the
++ * pcp's watermarks below high.
++ *
++ * May return a freed pcp, if during page freeing the pcp spinlock cannot be
++ * reacquired. Return true if pcp is locked, false otherwise.
++ */
++static bool free_frozen_page_commit(struct zone *zone,
+ 		struct per_cpu_pages *pcp, struct page *page, int migratetype,
+-		unsigned int order, fpi_t fpi_flags)
++		unsigned int order, fpi_t fpi_flags, unsigned long *UP_flags)
+ {
+ 	int high, batch;
++	int to_free, to_free_batched;
+ 	int pindex;
++	int cpu = smp_processor_id();
++	int ret = true;
+ 	bool free_high = false;
+ 
+ 	/*
+@@ -3176,15 +3186,45 @@
+ 		 * Do not attempt to take a zone lock. Let pcp->count get
+ 		 * over high mark temporarily.
+ 		 */
+-		return;
++		return true;
+ 	}
+ 
+ 	high = nr_pcp_high(pcp, zone, batch, free_high);
+ 	if (pcp->count < high)
+-		return;
++		return true;
++
++	to_free = nr_pcp_free(pcp, batch, high, free_high);
++	while (to_free > 0 && pcp->count > 0) {
++		to_free_batched = min(to_free, batch);
++		free_pcppages_bulk(zone, to_free_batched, pcp, pindex);
++		to_free -= to_free_batched;
++
++		if (to_free == 0 || pcp->count == 0)
++			break;
++
++		pcp_spin_unlock(pcp);
++		pcp_trylock_finish(*UP_flags);
+ 
+-	free_pcppages_bulk(zone, nr_pcp_free(pcp, batch, high, free_high),
+-			   pcp, pindex);
++		pcp_trylock_prepare(*UP_flags);
++		pcp = pcp_spin_trylock(zone->per_cpu_pageset);
++		if (!pcp) {
++			pcp_trylock_finish(*UP_flags);
++			ret = false;
++			break;
++		}
++
++		/*
++		 * Check if this thread has been migrated to a different CPU.
++		 * If that is the case, give up and indicate that the pcp is
++		 * returned in an unlocked state.
++		 */
++		if (smp_processor_id() != cpu) {
++			pcp_spin_unlock(pcp);
++			pcp_trylock_finish(*UP_flags);
++			ret = false;
++			break;
++		}
++	}
+ 	if (test_bit(ZONE_BELOW_HIGH, &zone->flags) &&
+ 	    zone_watermark_ok(zone, 0, high_wmark_pages(zone),
+ 			      ZONE_MOVABLE, 0)) {
+@@ -3202,6 +3242,7 @@
+ 		    num_node_state(N_MEMORY) > 1)
+ 			atomic_set(&pgdat->kswapd_failures, 0);
+ 	}
++	return ret;
+ }
+ 
+ /*
+@@ -3263,7 +3304,9 @@
+ 	pcp_trylock_prepare(UP_flags);
+ 	pcp = pcp_spin_trylock(zone->per_cpu_pageset);
+ 	if (pcp) {
+-		free_frozen_page_commit(zone, pcp, page, migratetype, order, fpi_flags);
++		if (!free_frozen_page_commit(zone, pcp, page, migratetype,
++						order, fpi_flags, &UP_flags))
++			return;
+ 		pcp_spin_unlock(pcp);
+ 	} else {
+ 		free_one_page(zone, page, pfn, order, fpi_flags);
+@@ -3378,8 +3421,11 @@
+ 		}
+ 
+ 		trace_mm_page_free_batched(&folio->page);
+-		free_frozen_page_commit(zone, pcp, &folio->page, migratetype,
+-					order, FPI_NONE);
++		if (!free_frozen_page_commit(zone, pcp, &folio->page,
++				migratetype, order, FPI_NONE, &UP_flags)) {
++			pcp = NULL;
++			locked_zone = NULL;
++		}
+ 	}
+ 
+ 	if (pcp) {

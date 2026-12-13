@@ -1,0 +1,424 @@
+diff --git a/mm/memcomp/format.h b/mm/memcomp/format.h
+--- a/mm/memcomp/format.h
++++ b/mm/memcomp/format.h
+@@ -35,12 +35,14 @@ enum mc16_state {
+ #define MC16_ORDER_MASK		GENMASK(8, 6)
+ #define MC16_F_REFERENCED	BIT(9)
+ #define MC16_F_INCOMPRESSIBLE	BIT(10)
+-#define MC16_RESERVED_MASK	GENMASK(15, 11)
++/* Only an attempt is recorded, so a scanned slot is never retried. */
++#define MC16_F_RECOMPRESSED	BIT(11)
++#define MC16_RESERVED_MASK	GENMASK(15, 12)
+ #define MC16_MAX_ORDER		4
+ #define MC16_MAX_PAGES		BIT(MC16_MAX_ORDER)
+ #define MC16_MODIFIER_MASK	(MC16_F_OWNER | MC16_F_RESIDENT | \
+ 				 MC16_F_REFRESH_PENDING | MC16_F_REFERENCED | \
+-				 MC16_F_INCOMPRESSIBLE)
++				 MC16_F_INCOMPRESSIBLE | MC16_F_RECOMPRESSED)
+ #define MC16_FLAGS_MASK		(MC16_STATE_MASK | MC16_ORDER_MASK | \
+ 				 MC16_MODIFIER_MASK)
+ 
+diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
+new file mode 100644
+--- /dev/null
++++ b/mm/memcomp/recomp.h
+@@ -0,0 +1,368 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _MM_MEMCOMP_RECOMP_H
++#define _MM_MEMCOMP_RECOMP_H
++
++/*
++ * Background LZ4HC recompression of cold payloads the foreground LZ4 fast
++ * path produced.  Both emit a standard LZ4 block, so the load path needs no
++ * new branch and no lock: only the two short token-locked sections validate
++ * and commit a replacement, and the compressor runs entirely outside them.
++ */
++#if IS_ENABLED(CONFIG_LZ4_COMPRESS) && IS_ENABLED(CONFIG_LZ4_DECOMPRESS) && \
++	IS_REACHABLE(CONFIG_LZ4HC_COMPRESS)
++
++#include <linux/kstrtox.h>
++#include <linux/lz4.h>
++#include <linux/nodemask.h>
++#include <linux/workqueue.h>
++
++#define MC16_RECOMP_BATCH		32
++#define MC16_RECOMP_SCAN_BUDGET		256
++#define MC16_RECOMP_DONE_BUDGET		64
++#define MC16_RECOMP_PERIOD		(10 * HZ)
++#define MC16_RECOMP_IDLE_PERIOD		(30 * HZ)
++#define MC16_RECOMP_MIN_STORED		(64ULL << 20)
++#define MC16_RECOMP_MIN_LEN		128
++#define MC16_RECOMP_CLASS_SLACK		32
++#define MC16_RECOMP_GAIN_SHIFT		5
++#define MC16_RECOMP_CLEVEL_MIN		4
++#define MC16_RECOMP_CLEVEL_MAX		12
++
++enum mc16_recomp_outcome {
++	MC16_RECOMP_UNTOUCHED,
++	MC16_RECOMP_DONE,
++	MC16_RECOMP_ABORTED,
++	MC16_RECOMP_SKIPPED,
++};
++
++struct memcomp_recomp {
++	struct delayed_work work;
++	void *hc_wrkmem;
++	u8 *plain_buf;
++	u8 *hc_buf;
++	unsigned int level;
++	bool enabled;
++	bool ready;
++	atomic64_t scanned;
++	atomic64_t recompressed;
++	atomic64_t skipped;
++	atomic64_t aborted;
++	atomic64_t saved_bytes;
++};
++
++static struct memcomp_recomp memcomp_recomp = {
++	.level = LZ4HC_DEFAULT_CLEVEL,
++	.enabled = true,
++};
++
++static inline bool memcomp_recomp_active(void)
++{
++	return READ_ONCE(memcomp_recomp.ready) &&
++	       READ_ONCE(memcomp_recomp.enabled) &&
++	       static_branch_likely(&memcomp_direct_lz4);
++}
++
++static inline void
++mc16_recomp_commit_locked(struct memcomp_ref *ref, struct mc16_view *view,
++			  unsigned long handle, u32 bytes, u32 delta)
++{
++	struct obj_cgroup *objcg = view->record ?
++		view->record->objcg : ref->cluster->key->objcg;
++
++	*view->word = handle;
++	*view->length = bytes - 1;
++	*view->flags |= MC16_F_RECOMPRESSED;
++	if (view->member) {
++		if (view->member->payload_charge >= delta) {
++			view->member->payload_charge -= delta;
++			memcomp_objcg_uncharge(objcg, delta);
++		}
++	} else {
++		memcomp_objcg_uncharge(objcg, delta);
++	}
++}
++
++static inline bool mc16_recomp_mark(struct memcomp_ref *ref,
++				    unsigned long handle, u32 bytes)
++{
++	struct mc16_view view;
++	bool marked = false;
++
++	mutex_lock(memcomp_lock_of(ref->token));
++	if (mc16_view_locked(ref, &view) && mc16_flags_valid(*view.flags) &&
++	    mc16_flags_state(*view.flags) == MC16_STORED &&
++	    *view.word == handle && (u32)*view.length + 1 == bytes) {
++		*view.flags |= MC16_F_RECOMPRESSED;
++		marked = true;
++	}
++	mutex_unlock(memcomp_lock_of(ref->token));
++	return marked;
++}
++
++static enum mc16_recomp_outcome memcomp_recomp_slot(struct memcomp_ref *ref)
++{
++	struct memcomp_recomp *rc = &memcomp_recomp;
++	struct mc16_view view;
++	struct mutex *lock;
++	unsigned long old_handle, new_handle;
++	unsigned int huge;
++	u32 old_bytes, delta;
++	int level, new_len, ret;
++	void *src;
++
++	lock = memcomp_lock_of(ref->token);
++	mutex_lock(lock);
++	if (!mc16_view_locked(ref, &view) || !mc16_flags_valid(*view.flags) ||
++	    *mc16_shadow_ptr(ref) == MC16_SHADOW_PUBLISHING) {
++		mutex_unlock(lock);
++		return MC16_RECOMP_UNTOUCHED;
++	}
++	if (*view.flags & (MC16_F_RECOMPRESSED | MC16_F_INCOMPRESSIBLE |
++			   MC16_F_REFRESH_PENDING) ||
++	    mc16_flags_state(*view.flags) != MC16_STORED ||
++	    !mc16_payload_length_decode(MC16_STORED, *view.length, &old_bytes)) {
++		mutex_unlock(lock);
++		return MC16_RECOMP_UNTOUCHED;
++	}
++	if (*view.flags & MC16_F_REFERENCED) {
++		/* Read since the last scan: give it one more chance to stay hot. */
++		*view.flags &= ~MC16_F_REFERENCED;
++		mutex_unlock(lock);
++		return MC16_RECOMP_UNTOUCHED;
++	}
++	old_handle = *view.word;
++	if (!old_handle) {
++		mutex_unlock(lock);
++		return MC16_RECOMP_UNTOUCHED;
++	}
++	if (old_bytes < MC16_RECOMP_MIN_LEN) {
++		*view.flags |= MC16_F_RECOMPRESSED;
++		mutex_unlock(lock);
++		return MC16_RECOMP_SKIPPED;
++	}
++	local_lock(&memcomp_read_bufs.lock);
++	src = zs_obj_read_begin(memcomp_pools[0], old_handle,
++				this_cpu_ptr(&memcomp_read_bufs)->buf);
++	ret = memcomp_decompress_payload(src, old_bytes, rc->plain_buf);
++	zs_obj_read_end(memcomp_pools[0], old_handle, src);
++	local_unlock(&memcomp_read_bufs.lock);
++	mutex_unlock(lock);
++	if (ret)
++		return MC16_RECOMP_ABORTED;
++
++	level = READ_ONCE(rc->level);
++	new_len = LZ4_compress_HC(rc->plain_buf, rc->hc_buf, PAGE_SIZE,
++				  PAGE_SIZE, level, rc->hc_wrkmem);
++	if (new_len <= 0 || new_len + MC16_RECOMP_CLASS_SLACK > old_bytes)
++		goto skip;
++
++	huge = zs_huge_class_size(memcomp_pools[0]);
++	delta = old_bytes - new_len;
++	if ((huge && new_len >= huge) ||
++	    delta < (old_bytes >> MC16_RECOMP_GAIN_SHIFT))
++		goto skip;
++
++	new_handle = zs_malloc(memcomp_pools[0], new_len,
++			       GFP_KERNEL | __GFP_NOWARN | __GFP_NORETRY,
++			       NUMA_NO_NODE);
++	if (IS_ERR_VALUE(new_handle))
++		return MC16_RECOMP_ABORTED;
++	zs_obj_write(memcomp_pools[0], new_handle, rc->hc_buf, new_len);
++
++	mutex_lock(lock);
++	if (!mc16_view_locked(ref, &view) || !mc16_flags_valid(*view.flags) ||
++	    mc16_flags_state(*view.flags) != MC16_STORED ||
++	    *view.word != old_handle || (u32)*view.length + 1 != old_bytes ||
++	    (*view.flags & MC16_F_REFRESH_PENDING)) {
++		mutex_unlock(lock);
++		memcomp_zs_free(0, new_handle);
++		return MC16_RECOMP_ABORTED;
++	}
++	mc16_recomp_commit_locked(ref, &view, new_handle, new_len, delta);
++	mutex_unlock(lock);
++	memcomp_zs_free(0, old_handle);
++	memcomp_compressed_bytes_sub(delta);
++	atomic64_add(delta, &rc->saved_bytes);
++	return MC16_RECOMP_DONE;
++
++skip:
++	return mc16_recomp_mark(ref, old_handle, old_bytes) ?
++		MC16_RECOMP_SKIPPED : MC16_RECOMP_UNTOUCHED;
++}
++
++static inline unsigned int
++memcomp_recomp_select(struct memcomp_ref *refs, unsigned int *budget)
++{
++	unsigned int nr = 0;
++	int nid;
++
++	for_each_node_state(nid, N_ONLINE) {
++		while (nr < MC16_RECOMP_BATCH && *budget &&
++		       mc16_fifo_select(&memcomp_lrus[nid], budget, &refs[nr]))
++			nr++;
++		if (nr == MC16_RECOMP_BATCH || !*budget)
++			break;
++	}
++	return nr;
++}
++
++static void memcomp_recomp_workfn(struct work_struct *work)
++{
++	struct memcomp_recomp *rc = container_of(work, struct memcomp_recomp,
++						 work.work);
++	struct memcomp_ref refs[MC16_RECOMP_BATCH];
++	unsigned int budget = MC16_RECOMP_SCAN_BUDGET;
++	unsigned int done = 0, i, nr;
++	bool idle = true;
++
++	if (!memcomp_recomp_active())
++		goto out;
++	if (atomic64_read(&memcomp_stored_bytes) < MC16_RECOMP_MIN_STORED)
++		goto out;
++
++	while (budget && done < MC16_RECOMP_DONE_BUDGET) {
++		nr = memcomp_recomp_select(refs, &budget);
++		if (!nr)
++			break;
++		idle = false;
++		for (i = 0; i < nr && done < MC16_RECOMP_DONE_BUDGET; i++) {
++			enum mc16_recomp_outcome outcome;
++
++			outcome = memcomp_recomp_slot(&refs[i]);
++			atomic64_inc(&rc->scanned);
++			if (outcome == MC16_RECOMP_DONE) {
++				atomic64_inc(&rc->recompressed);
++				done++;
++			} else if (outcome == MC16_RECOMP_SKIPPED) {
++				atomic64_inc(&rc->skipped);
++			} else if (outcome == MC16_RECOMP_ABORTED) {
++				atomic64_inc(&rc->aborted);
++			}
++			if (!(i & 15))
++				cond_resched();
++		}
++		for (i = 0; i < nr; i++)
++			mc16_ref_put(&refs[i]);
++	}
++out:
++	schedule_delayed_work(&rc->work, idle ? MC16_RECOMP_IDLE_PERIOD :
++						 MC16_RECOMP_PERIOD);
++}
++
++static void memcomp_recomp_start(void)
++{
++	struct memcomp_recomp *rc = &memcomp_recomp;
++
++	if (READ_ONCE(rc->ready))
++		return;
++	rc->hc_wrkmem = kvmalloc(LZ4HC_MEM_COMPRESS, GFP_KERNEL);
++	if (!rc->hc_wrkmem)
++		goto fail;
++	rc->plain_buf = kmalloc(PAGE_SIZE, GFP_KERNEL);
++	if (!rc->plain_buf)
++		goto fail;
++	rc->hc_buf = kvmalloc(MEMCOMP_MAX_COMPRESSED_SIZE, GFP_KERNEL);
++	if (!rc->hc_buf)
++		goto fail;
++	INIT_DELAYED_WORK(&rc->work, memcomp_recomp_workfn);
++	/* Pairs with the workfn's active() check before it touches any of it. */
++	smp_store_release(&rc->ready, true);
++	schedule_delayed_work(&rc->work, MC16_RECOMP_PERIOD);
++	return;
++
++fail:
++	kvfree(rc->hc_wrkmem);
++	rc->hc_wrkmem = NULL;
++	kfree(rc->plain_buf);
++	rc->plain_buf = NULL;
++	kvfree(rc->hc_buf);
++	rc->hc_buf = NULL;
++	pr_warn("cold recompression off: no workspace\n");
++}
++
++#ifdef CONFIG_SYSFS
++static void memcomp_recomp_kick(void)
++{
++	if (!READ_ONCE(memcomp_recomp.ready))
++		return;
++	mod_delayed_work(system_power_efficient_wq, &memcomp_recomp.work, 0);
++}
++
++static ssize_t recomp_enable_show(struct kobject *kobj,
++				  struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(memcomp_recomp.enabled) ? 1 : 0);
++}
++
++static ssize_t recomp_enable_store(struct kobject *kobj,
++				   struct kobj_attribute *attr,
++				   const char *buf, size_t count)
++{
++	bool enabled;
++	int ret;
++
++	ret = kstrtobool(buf, &enabled);
++	if (ret)
++		return ret;
++	WRITE_ONCE(memcomp_recomp.enabled, enabled);
++	if (enabled)
++		memcomp_recomp_kick();
++	return count;
++}
++
++static ssize_t recomp_level_show(struct kobject *kobj,
++				 struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(memcomp_recomp.level));
++}
++
++static ssize_t recomp_level_store(struct kobject *kobj,
++				  struct kobj_attribute *attr,
++				  const char *buf, size_t count)
++{
++	unsigned int level;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &level);
++	if (ret)
++		return ret;
++	if (level < MC16_RECOMP_CLEVEL_MIN || level > MC16_RECOMP_CLEVEL_MAX)
++		return -EINVAL;
++	WRITE_ONCE(memcomp_recomp.level, level);
++	return count;
++}
++
++static ssize_t recomp_stat_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf,
++			  "scanned %llu\n"
++			  "recompressed %llu\n"
++			  "skipped %llu\n"
++			  "aborted %llu\n"
++			  "saved_bytes %llu\n",
++			  (u64)atomic64_read(&memcomp_recomp.scanned),
++			  (u64)atomic64_read(&memcomp_recomp.recompressed),
++			  (u64)atomic64_read(&memcomp_recomp.skipped),
++			  (u64)atomic64_read(&memcomp_recomp.aborted),
++			  (u64)atomic64_read(&memcomp_recomp.saved_bytes));
++}
++
++static struct kobj_attribute recomp_enable_attr = __ATTR_RW(recomp_enable);
++static struct kobj_attribute recomp_level_attr = __ATTR_RW(recomp_level);
++static struct kobj_attribute recomp_stat_attr = __ATTR_RO(recomp_stat);
++
++#define MEMCOMP_RECOMP_ATTRS						\
++	&recomp_enable_attr.attr,					\
++	&recomp_level_attr.attr,					\
++	&recomp_stat_attr.attr,
++#else
++#define MEMCOMP_RECOMP_ATTRS
++#endif /* CONFIG_SYSFS */
++
++#else /* LZ4 fast path or LZ4HC not built in */
++static inline void memcomp_recomp_start(void) { }
++#define MEMCOMP_RECOMP_ATTRS
++#endif
++
++#endif /* _MM_MEMCOMP_RECOMP_H */
+diff --git a/mm/memcomp.c b/mm/memcomp.c
+--- a/mm/memcomp.c
++++ b/mm/memcomp.c
+@@ -2464,6 +2464,7 @@ memcomp_store_precomp(const struct memco
+ #include "memcomp/workingset_load.h"
+ #include "memcomp/load.h"
+ #include "memcomp/consumers.h"
++#include "memcomp/recomp.h"
+ 
+ /*
+  * Claim a reclaimable entry for writeback.
+@@ -3339,8 +3340,10 @@ static int memcomp_start(void)
+ 	}
+ 	memcomp_async_init(&memcomp_async_pool, memcomp_compressor);
+ #if IS_ENABLED(CONFIG_LZ4_COMPRESS) && IS_ENABLED(CONFIG_LZ4_DECOMPRESS)
+-	if (use_direct_lz4)
++	if (use_direct_lz4) {
+ 		static_branch_enable(&memcomp_direct_lz4);
++		memcomp_recomp_start();
++	}
+ #endif
+ 	/* Make every initialized resource visible before enabling callers. */
+ 	smp_store_release(&memcomp_enabled, true);
+@@ -4154,6 +4157,7 @@ static struct kobj_attribute execution_e
+ static struct attribute *memcomp_attrs[] = {
+ 	&stat_attr.attr,
+ 	&compressor_attr.attr,
++	MEMCOMP_RECOMP_ATTRS
+ #ifdef CONFIG_MEMCOMP_DEBUG_STATS
+ 	&placement_events_attr.attr,
+ 	&events_attr.attr,

@@ -1,0 +1,118 @@
+From 887e97745ec336c2f49b6c0af3c4cc00a5df3211 Mon Sep 17 00:00:00 2001
+From: Mateusz Guzik <mjguzik@gmail.com>
+Date: Mon, 15 Dec 2025 10:48:38 +0100
+Subject: [PATCH] fs: track the inode having file locks with a flag in ->i_opflags
+
+locks_inode_context() is called on the open/close fast paths (break_lease()
+from do_dentry_open()) and it reads ->i_flctx, which shares a cache line
+with ->i_readcount -- written by every open and close of the inode. Tracking
+"has a lock context" with a bit in ->i_opflags lets the fast path avoid
+touching that line at all; the context is only published once, under
+->i_lock, in locks_get_lock_context().
+
+Backport note for 6.18.67: this tree has no VFS_BUG_ON_INODE(), so the two
+invariant checks use VFS_WARN_ON_INODE() instead (same conditions). The
+->i_opflags bit 0x0100 is free here. struct inode is unchanged: only a new
+IOP_* constant is added, no field is added, removed or moved.
+
+Signed-off-by: Mateusz Guzik <mjguzik@gmail.com>
+Reviewed-by: Jeff Layton <jlayton@kernel.org>
+Signed-off-by: Christian Brauner <brauner@kernel.org>
+---
+ include/linux/fs.h      |   1 +
+ include/linux/filelock.h|  18 ++++++++++++++----
+ fs/locks.c              |  14 ++++++++++++--
+ 3 files changed, 27 insertions(+), 6 deletions(-)
+
+diff --git a/include/linux/fs.h b/include/linux/fs.h
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -666,6 +666,7 @@
+ #define IOP_DEFAULT_READLINK	0x0010
+ #define IOP_MGTIME	0x0020
+ #define IOP_CACHED_LINK	0x0040
++#define IOP_FLCTX		0x0100
+ 
+ /*
+  * Inode state bits.  Protected by inode->i_lock
+diff --git a/include/linux/filelock.h b/include/linux/filelock.h
+--- a/include/linux/filelock.h
++++ b/include/linux/filelock.h
+@@ -232,7 +232,14 @@
+ static inline struct file_lock_context *
+ locks_inode_context(const struct inode *inode)
+ {
+-	return smp_load_acquire(&inode->i_flctx);
++	/*
++	 * Paired with smp_store_release in locks_get_lock_context().
++	 *
++	 * Ensures ->i_flctx will be visible if we spotted the flag.
++	 */
++	if (likely(!(smp_load_acquire(&inode->i_opflags) & IOP_FLCTX)))
++		return NULL;
++	return READ_ONCE(inode->i_flctx);
+ }
+ 
+ #else /* !CONFIG_FILE_LOCKING */
+@@ -438,7 +445,7 @@
+ 	 * could end up racing with tasks trying to set a new lease on this
+ 	 * file.
+ 	 */
+-	flctx = READ_ONCE(inode->i_flctx);
++	flctx = locks_inode_context(inode);
+ 	if (!flctx)
+ 		return 0;
+ 	smp_mb();
+@@ -457,7 +464,7 @@
+ 	 * could end up racing with tasks trying to set a new lease on this
+ 	 * file.
+ 	 */
+-	flctx = READ_ONCE(inode->i_flctx);
++	flctx = locks_inode_context(inode);
+ 	if (!flctx)
+ 		return 0;
+ 	smp_mb();
+@@ -490,8 +497,11 @@
+ 
+ static inline int break_layout(struct inode *inode, bool wait)
+ {
++	struct file_lock_context *flctx;
++
+ 	smp_mb();
+-	if (inode->i_flctx && !list_empty_careful(&inode->i_flctx->flc_lease))
++	flctx = locks_inode_context(inode);
++	if (flctx && !list_empty_careful(&flctx->flc_lease))
+ 		return __break_lease(inode,
+ 				wait ? O_WRONLY : O_WRONLY | O_NONBLOCK,
+ 				FL_LAYOUT);
+diff --git a/fs/locks.c b/fs/locks.c
+--- a/fs/locks.c
++++ b/fs/locks.c
+@@ -178,7 +178,6 @@
+ {
+ 	struct file_lock_context *ctx;
+ 
+-	/* paired with cmpxchg() below */
+ 	ctx = locks_inode_context(inode);
+ 	if (likely(ctx) || type == F_UNLCK)
+ 		goto out;
+@@ -196,7 +195,18 @@
+ 	 * Assign the pointer if it's not already assigned. If it is, then
+ 	 * free the context we just allocated.
+ 	 */
+-	if (cmpxchg(&inode->i_flctx, NULL, ctx)) {
++	spin_lock(&inode->i_lock);
++	if (!(inode->i_opflags & IOP_FLCTX)) {
++		VFS_WARN_ON_INODE(inode->i_flctx, inode);
++		WRITE_ONCE(inode->i_flctx, ctx);
++		/*
++		 * Paired with locks_inode_context().
++		 */
++		smp_store_release(&inode->i_opflags, inode->i_opflags | IOP_FLCTX);
++		spin_unlock(&inode->i_lock);
++	} else {
++		VFS_WARN_ON_INODE(!inode->i_flctx, inode);
++		spin_unlock(&inode->i_lock);
+ 		kmem_cache_free(flctx_cache, ctx);
+ 		ctx = locks_inode_context(inode);
+ 	}

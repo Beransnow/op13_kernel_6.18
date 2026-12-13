@@ -1,0 +1,575 @@
+From 6d7237dda44f24bb0dec5dbd2a0ed6be77bf6ef6 Mon Sep 17 00:00:00 2001
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 14:02:00 +0800
+Subject: [PATCH] mm/arm64: batched young-flag clearing for MGLRU (6.18 backport)
+
+Backport of Baolin Wang's six-patch series merged upstream for Linux 7.1:
+
+  https://patchew.org/linux/cover.1772185080.git.baolin.wang@linux.alibaba.com/
+
+  mm: use inline helper functions instead of ugly macros
+  mm: rename ptep/pmdp_clear_young_notify() to
+      ptep/pmdp_test_and_clear_young_notify()
+  mm: rmap: add a ZONE_DEVICE folio warning in folio_referenced()
+  mm: add a batched helper to clear the young flag for large folios
+      (upstream 6d7237dda44f)
+  mm: support batched checking of the young flag for MGLRU
+      (upstream 56e5b60b2114)
+  arm64: mm: implement the architecture-specific test_and_clear_young_ptes()
+
+On 6.18.67 with CONFIG_ARM64_CONTPTE=y (CONT_PTE_SHIFT=4) and
+CONFIG_LRU_GEN_ENABLED=y, MGLRU walks page tables one PTE at a time and calls
+contpte_ptep_test_and_clear_young() for each of them. That helper clears the
+access flag of the whole 16-PTE contig range, so a 64 KiB mTHP (or an EROFS
+large folio) mapped by a contig range is scanned 16 times over. Detecting the
+PTE batch with folio_pte_batch_flags(..., FPB_MERGE_YOUNG_DIRTY) and clearing
+the young flag once per batch removes that 16x redundancy.
+
+6.18 adaptation points:
+
+  - clear_flush_young_ptes() does not exist in 6.18; add the generic loop so
+    clear_flush_young_ptes_notify() can be provided from mm/internal.h.
+  - The four *_young_notify() helpers move from include/linux/mmu_notifier.h
+    macros into mm/internal.h static inlines (every caller is under mm/ and
+    includes internal.h), and ptep/pmdp_clear_young_notify() are renamed to
+    ptep/pmdp_test_and_clear_young_notify().
+  - folio_referenced_one() keeps the Android vendor hook
+    trace_android_vh_look_around() so android_vh_look_around stays referenced
+    (it is part of the GKI ABI), and only batches when pte_present(pteval),
+    so memcomp swap entries and PFN swap PTEs keep the single-PTE path.
+  - arch/arm64: 6.18's symbol is contpte_ptep_test_and_clear_young(), so
+    contpte_test_and_clear_young_ptes() is added next to it without an
+    EXPORT_SYMBOL_GPL (GKI export list unchanged). test_and_clear_young_ptes()
+    keeps the pte_valid_cont() check from the CVE-2026-99875 fix instead of
+    upstream's pte_cont().
+---
+ arch/arm64/include/asm/pgtable.h |   20 ++++++++++----
+ arch/arm64/mm/contpte.c          |   19 +++++++++++++
+ include/linux/mmu_notifier.h     |   53 ------------------------------------
+ include/linux/mmzone.h           |    5 ++-
+ include/linux/pgtable.h          |   56 ++++++++++++++++++++++++++++++++++++++
+ mm/damon/ops-common.c            |    2 +
+ mm/internal.h                    |   52 +++++++++++++++++++++++++++++++++++
+ mm/page_idle.c                   |    2 +
+ mm/rmap.c                        |   19 ++++++++++---
+ mm/vmscan.c                      |   46 +++++++++++++++++++++++--------
+ 10 files changed, 195 insertions(+), 79 deletions(-)
+
+diff --git a/arch/arm64/include/asm/pgtable.h b/arch/arm64/include/asm/pgtable.h
+index 797ec96..8f41da3 100644
+--- a/arch/arm64/include/asm/pgtable.h
++++ b/arch/arm64/include/asm/pgtable.h
+@@ -1694,6 +1694,8 @@ extern pte_t contpte_get_and_clear_full_ptes(struct mm_struct *mm,
+ 				unsigned int nr, int full);
+ extern int contpte_ptep_test_and_clear_young(struct vm_area_struct *vma,
+ 				unsigned long addr, pte_t *ptep);
++extern int contpte_test_and_clear_young_ptes(struct vm_area_struct *vma,
++				unsigned long addr, pte_t *ptep, unsigned int nr);
+ extern int contpte_ptep_clear_flush_young(struct vm_area_struct *vma,
+ 				unsigned long addr, pte_t *ptep);
+ extern void contpte_wrprotect_ptes(struct mm_struct *mm, unsigned long addr,
+@@ -1858,16 +1860,22 @@ static inline pte_t ptep_get_and_clear(struct mm_struct *mm,
+ 	return __ptep_get_and_clear(mm, addr, ptep);
+ }
+ 
++#define test_and_clear_young_ptes test_and_clear_young_ptes
++static inline int test_and_clear_young_ptes(struct vm_area_struct *vma,
++					    unsigned long addr, pte_t *ptep,
++					    unsigned int nr)
++{
++	if (likely(nr == 1 && !pte_valid_cont(__ptep_get(ptep))))
++		return __ptep_test_and_clear_young(vma, addr, ptep);
++
++	return contpte_test_and_clear_young_ptes(vma, addr, ptep, nr);
++}
++
+ #define __HAVE_ARCH_PTEP_TEST_AND_CLEAR_YOUNG
+ static inline int ptep_test_and_clear_young(struct vm_area_struct *vma,
+ 				unsigned long addr, pte_t *ptep)
+ {
+-	pte_t orig_pte = __ptep_get(ptep);
+-
+-	if (likely(!pte_valid_cont(orig_pte)))
+-		return __ptep_test_and_clear_young(vma, addr, ptep);
+-
+-	return contpte_ptep_test_and_clear_young(vma, addr, ptep);
++	return test_and_clear_young_ptes(vma, addr, ptep, 1);
+ }
+ 
+ #define __HAVE_ARCH_PTEP_CLEAR_YOUNG_FLUSH
+diff --git a/arch/arm64/mm/contpte.c b/arch/arm64/mm/contpte.c
+index c39a290..6d5ea86 100644
+--- a/arch/arm64/mm/contpte.c
++++ b/arch/arm64/mm/contpte.c
+@@ -515,6 +515,25 @@ int contpte_ptep_test_and_clear_young(struct vm_area_struct *vma,
+ }
+ EXPORT_SYMBOL_GPL(contpte_ptep_test_and_clear_young);
+ 
++int contpte_test_and_clear_young_ptes(struct vm_area_struct *vma,
++					unsigned long addr, pte_t *ptep,
++					unsigned int nr)
++{
++	unsigned long end = addr + nr * PAGE_SIZE;
++	int young = 0;
++
++	if (pte_valid_cont(__ptep_get(ptep))) {
++		ptep = contpte_align_down(ptep);
++		addr = ALIGN_DOWN(addr, CONT_PTE_SIZE);
++		end = ALIGN(end, CONT_PTE_SIZE);
++	}
++
++	for (; addr != end; ptep++, addr += PAGE_SIZE)
++		young |= __ptep_test_and_clear_young(vma, addr, ptep);
++
++	return young;
++}
++
+ int contpte_ptep_clear_flush_young(struct vm_area_struct *vma,
+ 					unsigned long addr, pte_t *ptep)
+ {
+diff --git a/include/linux/mmu_notifier.h b/include/linux/mmu_notifier.h
+index 89f9d5f..3ca1143 100644
+--- a/include/linux/mmu_notifier.h
++++ b/include/linux/mmu_notifier.h
+@@ -525,54 +525,6 @@ static inline void mmu_notifier_range_init_owner(
+ 	range->owner = owner;
+ }
+ 
+-#define ptep_clear_flush_young_notify(__vma, __address, __ptep)		\
+-({									\
+-	int __young;							\
+-	struct vm_area_struct *___vma = __vma;				\
+-	unsigned long ___address = __address;				\
+-	__young = ptep_clear_flush_young(___vma, ___address, __ptep);	\
+-	__young |= mmu_notifier_clear_flush_young(___vma->vm_mm,	\
+-						  ___address,		\
+-						  ___address +		\
+-							PAGE_SIZE);	\
+-	__young;							\
+-})
+-
+-#define pmdp_clear_flush_young_notify(__vma, __address, __pmdp)		\
+-({									\
+-	int __young;							\
+-	struct vm_area_struct *___vma = __vma;				\
+-	unsigned long ___address = __address;				\
+-	__young = pmdp_clear_flush_young(___vma, ___address, __pmdp);	\
+-	__young |= mmu_notifier_clear_flush_young(___vma->vm_mm,	\
+-						  ___address,		\
+-						  ___address +		\
+-							PMD_SIZE);	\
+-	__young;							\
+-})
+-
+-#define ptep_clear_young_notify(__vma, __address, __ptep)		\
+-({									\
+-	int __young;							\
+-	struct vm_area_struct *___vma = __vma;				\
+-	unsigned long ___address = __address;				\
+-	__young = ptep_test_and_clear_young(___vma, ___address, __ptep);\
+-	__young |= mmu_notifier_clear_young(___vma->vm_mm, ___address,	\
+-					    ___address + PAGE_SIZE);	\
+-	__young;							\
+-})
+-
+-#define pmdp_clear_young_notify(__vma, __address, __pmdp)		\
+-({									\
+-	int __young;							\
+-	struct vm_area_struct *___vma = __vma;				\
+-	unsigned long ___address = __address;				\
+-	__young = pmdp_test_and_clear_young(___vma, ___address, __pmdp);\
+-	__young |= mmu_notifier_clear_young(___vma->vm_mm, ___address,	\
+-					    ___address + PMD_SIZE);	\
+-	__young;							\
+-})
+-
+ #else /* CONFIG_MMU_NOTIFIER */
+ 
+ struct mmu_notifier_range {
+@@ -660,11 +612,6 @@ static inline void mmu_notifier_subscriptions_destroy(struct mm_struct *mm)
+ 
+ #define mmu_notifier_range_update_to_read_only(r) false
+ 
+-#define ptep_clear_flush_young_notify ptep_clear_flush_young
+-#define pmdp_clear_flush_young_notify pmdp_clear_flush_young
+-#define ptep_clear_young_notify ptep_test_and_clear_young
+-#define pmdp_clear_young_notify pmdp_test_and_clear_young
+-
+ static inline void mmu_notifier_synchronize(void)
+ {
+ }
+diff --git a/include/linux/mmzone.h b/include/linux/mmzone.h
+index 04bc881..603725d 100644
+--- a/include/linux/mmzone.h
++++ b/include/linux/mmzone.h
+@@ -630,7 +630,7 @@ struct lru_gen_memcg {
+ 
+ void lru_gen_init_pgdat(struct pglist_data *pgdat);
+ void lru_gen_init_lruvec(struct lruvec *lruvec);
+-bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw);
++bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw, unsigned int nr);
+ 
+ void lru_gen_init_memcg(struct mem_cgroup *memcg);
+ void lru_gen_exit_memcg(struct mem_cgroup *memcg);
+@@ -649,7 +649,8 @@ static inline void lru_gen_init_lruvec(struct lruvec *lruvec)
+ {
+ }
+ 
+-static inline bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
++static inline bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw,
++		unsigned int nr)
+ {
+ 	return false;
+ }
+diff --git a/include/linux/pgtable.h b/include/linux/pgtable.h
+index e43dc23..6fe778f 100644
+--- a/include/linux/pgtable.h
++++ b/include/linux/pgtable.h
+@@ -415,6 +415,62 @@ int ptep_clear_flush_young(struct vm_area_struct *vma,
+ 			   unsigned long address, pte_t *ptep);
+ #endif
+ 
++#ifndef clear_flush_young_ptes
++static inline int clear_flush_young_ptes(struct vm_area_struct *vma,
++		unsigned long addr, pte_t *ptep, unsigned int nr)
++{
++	int young = 0;
++
++	for (;;) {
++		young |= ptep_clear_flush_young(vma, addr, ptep);
++		if (--nr == 0)
++			break;
++		ptep++;
++		addr += PAGE_SIZE;
++	}
++
++	return young;
++}
++#endif
++
++#ifndef test_and_clear_young_ptes
++/**
++ * test_and_clear_young_ptes - Mark PTEs that map consecutive pages of the same
++ *			       folio as old
++ * @vma: The virtual memory area the pages are mapped into.
++ * @addr: Address the first page is mapped at.
++ * @ptep: Page table pointer for the first entry.
++ * @nr: Number of entries to clear access bit.
++ *
++ * May be overridden by the architecture; otherwise, implemented as a simple
++ * loop over ptep_test_and_clear_young().
++ *
++ * Note that PTE bits in the PTE range besides the PFN can differ. For example,
++ * some PTEs might be write-protected.
++ *
++ * Context: The caller holds the page table lock.  The PTEs map consecutive
++ * pages that belong to the same folio.  The PTEs are all in the same PMD.
++ *
++ * Returns: whether any PTE was young.
++ */
++static inline int test_and_clear_young_ptes(struct vm_area_struct *vma,
++					    unsigned long addr, pte_t *ptep,
++					    unsigned int nr)
++{
++	int young = 0;
++
++	for (;;) {
++		young |= ptep_test_and_clear_young(vma, addr, ptep);
++		if (--nr == 0)
++			break;
++		ptep++;
++		addr += PAGE_SIZE;
++	}
++
++	return young;
++}
++#endif
++
+ #ifndef __HAVE_ARCH_PMDP_CLEAR_YOUNG_FLUSH
+ #ifdef CONFIG_TRANSPARENT_HUGEPAGE
+ extern int pmdp_clear_flush_young(struct vm_area_struct *vma,
+diff --git a/mm/damon/ops-common.c b/mm/damon/ops-common.c
+index 07759a5..f51f809 100644
+--- a/mm/damon/ops-common.c
++++ b/mm/damon/ops-common.c
+@@ -80,7 +80,7 @@ void damon_pmdp_mkold(pmd_t *pmd, struct vm_area_struct *vma, unsigned long addr
+ 	if (!folio)
+ 		return;
+ 
+-	if (pmdp_clear_young_notify(vma, addr, pmd))
++	if (pmdp_test_and_clear_young_notify(vma, addr, pmd))
+ 		folio_set_young(folio);
+ 
+ 	folio_set_idle(folio);
+diff --git a/mm/internal.h b/mm/internal.h
+index 428c2e1..7bffe07 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -11,6 +11,7 @@
+ #include <linux/khugepaged.h>
+ #include <linux/mm.h>
+ #include <linux/mm_inline.h>
++#include <linux/mmu_notifier.h>
+ #include <linux/pagemap.h>
+ #include <linux/pagewalk.h>
+ #include <linux/ptshare.h>
+@@ -1821,4 +1822,55 @@ static inline void mod_lruvec_state_memcg_only(struct lruvec *lruvec,
+ }
+ #endif /* CONFIG_MEMCG */
+ 
++#ifdef CONFIG_MMU_NOTIFIER
++static inline int clear_flush_young_ptes_notify(struct vm_area_struct *vma,
++		unsigned long addr, pte_t *ptep, unsigned int nr)
++{
++	int young;
++
++	young = clear_flush_young_ptes(vma, addr, ptep, nr);
++	young |= mmu_notifier_clear_flush_young(vma->vm_mm, addr,
++						addr + nr * PAGE_SIZE);
++	return young;
++}
++
++static inline int pmdp_clear_flush_young_notify(struct vm_area_struct *vma,
++		unsigned long addr, pmd_t *pmdp)
++{
++	int young;
++
++	young = pmdp_clear_flush_young(vma, addr, pmdp);
++	young |= mmu_notifier_clear_flush_young(vma->vm_mm, addr, addr + PMD_SIZE);
++	return young;
++}
++
++static inline int test_and_clear_young_ptes_notify(struct vm_area_struct *vma,
++		unsigned long addr, pte_t *ptep, unsigned int nr)
++{
++	int young;
++
++	young = test_and_clear_young_ptes(vma, addr, ptep, nr);
++	young |= mmu_notifier_clear_young(vma->vm_mm, addr, addr + nr * PAGE_SIZE);
++	return young;
++}
++
++static inline int pmdp_test_and_clear_young_notify(struct vm_area_struct *vma,
++		unsigned long addr, pmd_t *pmdp)
++{
++	int young;
++
++	young = pmdp_test_and_clear_young(vma, addr, pmdp);
++	young |= mmu_notifier_clear_young(vma->vm_mm, addr, addr + PMD_SIZE);
++	return young;
++}
++
++#else /* CONFIG_MMU_NOTIFIER */
++
++#define clear_flush_young_ptes_notify		clear_flush_young_ptes
++#define pmdp_clear_flush_young_notify		pmdp_clear_flush_young
++#define test_and_clear_young_ptes_notify	test_and_clear_young_ptes
++#define pmdp_test_and_clear_young_notify	pmdp_test_and_clear_young
++
++#endif /* CONFIG_MMU_NOTIFIER */
++
+ #endif	/* __MM_INTERNAL_H */
+diff --git a/mm/page_idle.c b/mm/page_idle.c
+index 9675b61..e2a3bd5 100644
+--- a/mm/page_idle.c
++++ b/mm/page_idle.c
+@@ -72,7 +72,7 @@ static bool page_idle_clear_pte_refs_one(struct folio *folio,
+ 				referenced |= ptep_test_and_clear_young(vma, addr, pvmw.pte);
+ 			referenced |= mmu_notifier_clear_young(vma->vm_mm, addr, addr + PAGE_SIZE);
+ 		} else if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)) {
+-			if (pmdp_clear_young_notify(vma, addr, pvmw.pmd))
++			if (pmdp_test_and_clear_young_notify(vma, addr, pvmw.pmd))
+ 				referenced = true;
+ 		} else {
+ 			/* unexpected pmd-mapped page? */
+diff --git a/mm/rmap.c b/mm/rmap.c
+index a101896..9f24b4c 100644
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -840,6 +840,7 @@ static bool folio_referenced_one(struct folio *folio,
+ 	struct folio_referenced_arg *pra = arg;
+ 	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, address, 0);
+ 	int ptes = 0, referenced = 0;
++	unsigned int nr;
+ 	pte_t pteval;
+ 
+ 	while (page_vma_mapped_walk(&pvmw)) {
+@@ -887,9 +888,17 @@ static bool folio_referenced_one(struct folio *folio,
+ 		if (pvmw.pte)
+ 			pteval = ptep_get(pvmw.pte);
+ 
++		nr = 1;
++		if (pvmw.pte && folio_test_large(folio) && pte_present(pteval)) {
++			const unsigned long end_addr = pmd_addr_end(address, vma->vm_end);
++			const unsigned int max_nr = (end_addr - address) >> PAGE_SHIFT;
++
++			nr = folio_pte_batch(folio, pvmw.pte, pteval, max_nr);
++		}
++
+ 		if (lru_gen_enabled() && pvmw.pte && pte_present(pteval)) {
+ 				trace_android_vh_look_around(&pvmw, folio, vma, &referenced);
+-			if (lru_gen_look_around(&pvmw))
++			if (lru_gen_look_around(&pvmw, nr))
+ 				referenced++;
+ 		} else if (pvmw.pte) {
+ 			bool young = false;
+@@ -900,9 +909,9 @@ static bool folio_referenced_one(struct folio *folio,
+ 			 * The MMU notifier takes care of any device aspects.
+ 			 */
+ 			if (pte_present(pteval))
+-				young = ptep_clear_flush_young(vma, address, pvmw.pte);
++				young = clear_flush_young_ptes(vma, address, pvmw.pte, nr);
+ 			young |= mmu_notifier_clear_flush_young(vma->vm_mm, address,
+-							      address + PAGE_SIZE);
++							      address + nr * PAGE_SIZE);
+ 			if (young)
+ 				referenced++;
+ 		} else if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)) {
+@@ -914,7 +923,8 @@ static bool folio_referenced_one(struct folio *folio,
+ 			WARN_ON_ONCE(1);
+ 		}
+ 
+-		pra->mapcount--;
++		ptes += nr;
++		pra->mapcount -= nr;
+ 	}
+ 
+ 	if (referenced)
+@@ -985,6 +995,7 @@ int folio_referenced(struct folio *folio, int is_locked,
+ 		.invalid_vma = invalid_folio_referenced_vma,
+ 	};
+ 
++	VM_WARN_ON_ONCE_FOLIO(folio_is_zone_device(folio), folio);
+ 	*vm_flags = 0;
+ 	if (!pra.mapcount)
+ 		return 0;
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index ab2d4af..90fe649 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -4319,6 +4319,7 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
+ 	struct pglist_data *pgdat = lruvec_pgdat(walk->lruvec);
+ 	DEFINE_MAX_SEQ(walk->lruvec);
+ 	int gen = lru_gen_from_seq(max_seq);
++	unsigned int nr;
+ 	pmd_t pmdval;
+ 
+ 	pte = pte_offset_map_rw_nolock(args->mm, pmd, start & PMD_MASK, &pmdval, &ptl);
+@@ -4337,11 +4338,13 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
+ 
+ 	arch_enter_lazy_mmu_mode();
+ restart:
+-	for (i = pte_index(start), addr = start; addr != end; i++, addr += PAGE_SIZE) {
++	for (i = pte_index(start), addr = start; addr != end; i += nr, addr += nr * PAGE_SIZE) {
+ 		unsigned long pfn;
+ 		struct folio *folio;
+-		pte_t ptent = ptep_get(pte + i);
++		pte_t *cur_pte = pte + i;
++		pte_t ptent = ptep_get(cur_pte);
+ 
++		nr = 1;
+ 		total++;
+ 		walk->mm_stats[MM_LEAF_TOTAL]++;
+ 
+@@ -4353,7 +4356,16 @@ restart:
+ 		if (!folio)
+ 			continue;
+ 
+-		if (!ptep_clear_young_notify(args->vma, addr, pte + i))
++		if (folio_test_large(folio)) {
++			const unsigned int max_nr = (end - addr) >> PAGE_SHIFT;
++
++			nr = folio_pte_batch_flags(folio, NULL, cur_pte, &ptent,
++						   max_nr, FPB_MERGE_YOUNG_DIRTY);
++			total += nr - 1;
++			walk->mm_stats[MM_LEAF_TOTAL] += nr - 1;
++		}
++
++		if (!test_and_clear_young_ptes_notify(args->vma, addr, cur_pte, nr))
+ 			continue;
+ 
+ 		if (last != folio) {
+@@ -4366,8 +4378,8 @@ restart:
+ 		if (pte_dirty(ptent))
+ 			dirty = true;
+ 
+-		young++;
+-		walk->mm_stats[MM_LEAF_YOUNG]++;
++		young += nr;
++		walk->mm_stats[MM_LEAF_YOUNG] += nr;
+ 	}
+ 
+ 	walk_update_folio(walk, args->vma, last, gen, dirty);
+@@ -4444,7 +4456,7 @@ static void walk_pmd_range_locked(pud_t *pud, unsigned long addr, struct vm_area
+ 		if (!folio)
+ 			goto next;
+ 
+-		if (!pmdp_clear_young_notify(vma, addr, pmd + i))
++		if (!pmdp_test_and_clear_young_notify(vma, addr, pmd + i))
+ 			goto next;
+ 
+ 		if (last != folio) {
+@@ -5016,7 +5028,7 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
+  * the PTE table to the Bloom filter. This forms a feedback loop between the
+  * eviction and the aging.
+  */
+-bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
++bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw, unsigned int nr)
+ {
+ 	int i;
+ 	bool dirty;
+@@ -5034,12 +5046,13 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
+ 	struct lruvec *lruvec = mem_cgroup_lruvec(memcg, pgdat);
+ 	struct lru_gen_mm_state *mm_state = get_mm_state(lruvec);
+ 	DEFINE_MAX_SEQ(lruvec);
++	pte_t *cur_pte;
+ 	int gen = lru_gen_from_seq(max_seq);
+ 
+ 	lockdep_assert_held(pvmw->ptl);
+ 	VM_WARN_ON_ONCE_FOLIO(folio_test_lru(folio), folio);
+ 
+-	if (!ptep_clear_young_notify(vma, addr, pte))
++	if (!test_and_clear_young_ptes_notify(vma, addr, pte, nr))
+ 		return false;
+ 
+ 	if (spin_is_contended(pvmw->ptl))
+@@ -5073,10 +5086,12 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
+ 
+ 	pte -= (addr - start) / PAGE_SIZE;
+ 
+-	for (i = 0, addr = start; addr != end; i++, addr += PAGE_SIZE) {
++	for (i = 0, addr = start, cur_pte = pte; addr != end;
++	     i += nr, cur_pte += nr, addr += nr * PAGE_SIZE) {
+ 		unsigned long pfn;
+-		pte_t ptent = ptep_get(pte + i);
++		pte_t ptent = ptep_get(cur_pte);
+ 
++		nr = 1;
+ 		pfn = get_pte_pfn(ptent, vma, addr, pgdat);
+ 		if (pfn == -1)
+ 			continue;
+@@ -5085,7 +5100,14 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
+ 		if (!folio)
+ 			continue;
+ 
+-		if (!ptep_clear_young_notify(vma, addr, pte + i))
++		if (folio_test_large(folio)) {
++			const unsigned int max_nr = (end - addr) >> PAGE_SHIFT;
++
++			nr = folio_pte_batch_flags(folio, NULL, cur_pte, &ptent,
++						   max_nr, FPB_MERGE_YOUNG_DIRTY);
++		}
++
++		if (!test_and_clear_young_ptes_notify(vma, addr, cur_pte, nr))
+ 			continue;
+ 
+ 		if (last != folio) {
+@@ -5098,7 +5120,7 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
+ 		if (pte_dirty(ptent))
+ 			dirty = true;
+ 
+-		young++;
++		young += nr;
+ 	}
+ 
+ 	walk_update_folio(walk, vma, last, gen, dirty);

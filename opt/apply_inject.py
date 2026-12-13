@@ -321,6 +321,14 @@ def mods_drop():
     # memcomp（OP13_MEMCOMP=1）：一加的 zram 与依赖它的模块一起去掉（opt/memcomp/mods-drop.txt）
     if os.environ.get("OP13_MEMCOMP", "0") == "1":
         files.append(root / "opt" / "memcomp" / "mods-drop.txt")
+    # 插桩 PGO（OP13_PGO=gen/use）：oplus_btuart_ux 把 kprobe 钉在
+    # __tty_insert_flip_string_flags 里的固定偏移（0x8c）上，靠那里的寄存器布局取
+    # tty_port；PGO + ThinLTO + -fsplit-machine-functions 重建后指令挪位，handler 把
+    # 野值当 tty_port 传给 tty_port_tty_get()，在 msm_geni_serial 的 RX 中断里 NULL
+    # 解引用 panic（c7cda6c 上机实崩）。只裁这个可选 UX 模块，蓝牙核心
+    # msm_geni_serial / btpower / bluetooth 不受影响（opt/pgo/mods-drop.txt）。
+    if os.environ.get("OP13_PGO", "off") != "off":
+        files.append(root / "opt" / "pgo" / "mods-drop.txt")
     return [ln.strip() for f in files for ln in f.read_text(encoding="utf-8").split("\n")
             if ln.strip() and not ln.strip().startswith("#")]
 

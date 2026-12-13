@@ -1,0 +1,648 @@
+From 0000000000000000000000000000000000000018 Mon Sep 17 00:00:01 2001
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 18:55:00 +0800
+Subject: [PATCH] mm/memcomp: dedup cold payloads by content
+
+在 0017（64 KB 字典 LZ4HC）之上做冷页内容级去重：后台重压缩拿到明文后先算 64 位 xxHash 指纹，
+命中候选必须再解压出 4 KB 与原页 memcmp 全等才认，随后把槽位指向同一个 zs 块，靠引用计数共享。
+
+标志位：新增 MC16_F_DEDUP = BIT(13)，MC16_RESERVED_MASK 收到 GENMASK(15, 14)，同步进
+MODIFIER_MASK / FLAGS_MASK。前台读路径零改动：去重槽位在 word / length / MC16_F_DICT 上与普通重压缩
+槽位完全一致，load.h 不需要知道有这张表。
+
+索引：mm/memcomp/dedup.h 维护两张 16384 桶哈希表（按 content_hash 查、按 handle 释放），共用
+struct mc16_dedup_entry。硬上限 65536 条（峰值元数据约 3.5 MB），满了之后新页不再入表，平稳退回 0017。
+锁序 T（memcomp_locks）-> mc16_dedup_lock，后者是叶锁：持锁期间不做任何分配、不碰 zsmalloc、不取 T。
+
+命中：候选先 refcount_inc_not_zero 钉住（解 dedup_lock 后）再 zs_obj_read_begin 解压到 rc->verify_buf
+做 memcmp；不等则记 dedup_collisions 并放回，最多试 4 个候选。全等才回当前槽位的 T 重校验
+state/word/length/REFRESH_PENDING，通过后把钉住的引用直接移交给槽位，旧块在 T 外按是否带 DEDUP 释放。
+
+未命中：原有 0017 压缩与 zs_malloc 不变；成功后预分配 entry，在 T 内复核通过时插入两张表并给槽位置
+DEDUP（插入失败就释放 entry，按普通槽位提交）。T 复核失败则回滚 mc16_dedup_put()。
+
+物理记账（防下溢）：mc16_release_resources() 改为返回 bool —— 共享块还被别人持有时返回 false，
+refs.h 只有拿到 true 才 memcomp_compressed_bytes_sub()；payload.h 覆盖写路径同理，旧块没真释放时
+反过来给新块补记一次 add。这样 stat 的 compressed 始终等于 zsmalloc 里真实存活块之和。
+
+sysfs：新增 dedup_enable（默认 1，写 0 只停新插入，已有条目照常释放）；recomp_stat 末尾追加
+dedup_hits / dedup_entries / dedup_collisions / dedup_saved_bytes，原有字段顺序与名称不变。
+
+Signed-off-by: whats_up <123578293+walunt236@users.noreply.github.com>
+---
+ mm/memcomp.c         |   1 +
+ mm/memcomp/access.h  |  20 ++++--
+ mm/memcomp/dedup.h   | 165 +++++++++++++++++++++++++++++++++++++++++++++++++
+ mm/memcomp/format.h  |   6 +-
+ mm/memcomp/payload.h |  15 ++++-
+ mm/memcomp/recomp.h  | 169 ++++++++++++++++++++++++++++++++++++++++++++++++---
+ mm/memcomp/refs.h    |   5 +-
+ 7 files changed, 360 insertions(+), 21 deletions(-)
+
+diff --git a/mm/memcomp.c b/mm/memcomp.c
+index 58b0bdf57..7287e0df8 100644
+--- a/mm/memcomp.c
++++ b/mm/memcomp.c
+@@ -848,6 +848,7 @@ static void memcomp_slot_put_packed(swp_entry_t swap)
+ 
+ #endif /* CONFIG_SWAP */
+ 
++#include "memcomp/dedup.h"
+ #include "memcomp/access.h"
+ #include "memcomp/fifo.h"
+ #include "memcomp/refs.h"
+diff --git a/mm/memcomp/access.h b/mm/memcomp/access.h
+index f9916937c..c7aef6428 100644
+--- a/mm/memcomp/access.h
++++ b/mm/memcomp/access.h
+@@ -86,33 +86,40 @@ mc16_owner_matches_locked(struct memcomp_ref *ref, struct folio *folio,
+  * helper, while the slot and cluster are still live. It frees the payload
+  * synchronously; the caller then invokes mc16_retire_slot() exactly once.
+  * No T is acquired, so PTL/atomic final puts remain legal.
++ *
++ * Returns false when a shared payload block outlives this slot, so the
++ * caller keeps its compressed bytes accounted.
+  */
+-static inline void mc16_release_resources(struct memcomp_ref *ref)
++static inline bool mc16_release_resources(struct memcomp_ref *ref)
+ {
+ 	struct mc16_view view;
+ 	struct obj_cgroup *objcg;
+ 	unsigned int state;
++	bool freed = true;
+ 	u32 charge = 0;
+ 
+ 	if (WARN_ON_ONCE(refcount_read(&ref->slot->refs)) ||
+ 	    !mc16_view_owned(ref, &view))
+-		return;
++		return true;
+ 	state = mc16_flags_state(*view.flags);
+ 	objcg = view.record ? view.record->objcg : ref->cluster->key->objcg;
+ 	if (view.member) {
+ 		charge = view.member->payload_charge;
+ 	} else if (objcg && (state == MC16_STORED || state == MC16_WRITEBACK)) {
+ 		if (WARN_ON_ONCE(!mc16_length_decode(*view.length, &charge)))
+-			return;
++			return true;
+ 	}
+ 	if (state == MC16_STORED || state == MC16_WRITEBACK) {
+-		memcomp_zs_free(0, *view.word);
++		if (*view.flags & MC16_F_DEDUP)
++			freed = mc16_dedup_put(0, *view.word);
++		else
++			memcomp_zs_free(0, *view.word);
+ 	} else if (state == MC16_SWAPPED) {
+ #ifdef CONFIG_SWAP
+ 		struct mc16_swap_fields swap;
+ 
+ 		if (WARN_ON_ONCE(!mc16_swap_decode(*view.word, *view.length, &swap)))
+-			return;
++			return true;
+ 		if (swap.packed)
+ 			memcomp_slot_put_packed(swp_entry(swap.type, swap.swap_offset));
+ 		else
+@@ -122,11 +129,12 @@ static inline void mc16_release_resources(struct memcomp_ref *ref)
+ 	memcomp_objcg_uncharge(objcg, charge);
+ 	if (*view.flags & MC16_F_RESIDENT) {
+ 		if (WARN_ON_ONCE(!view.member || !view.member->owner_folio))
+-			return;
++			return freed;
+ 		folio_put(view.member->owner_folio);
+ 	}
+ 	/* This is the final access to record/member by this owner. */
+ 	if (view.record)
+ 		mc16_record_member_put(view.record);
++	return freed;
+ }
+ #endif /* _MM_MEMCOMP_ACCESS_H */
+diff --git a/mm/memcomp/dedup.h b/mm/memcomp/dedup.h
+new file mode 100644
+index 000000000..ac7dd70d0
+--- /dev/null
++++ b/mm/memcomp/dedup.h
+@@ -0,0 +1,165 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _MM_MEMCOMP_DEDUP_H
++#define _MM_MEMCOMP_DEDUP_H
++
++/*
++ * Content level deduplication for cold payloads.
++ *
++ * The background recompressor already has the plaintext page in hand, so it
++ * indexes what it produced by a 64-bit fingerprint and lets another slot adopt
++ * the block instead of storing a second copy.  A candidate is handed over only
++ * after a full page memcmp, so a fingerprint collision costs work, never data.
++ *
++ * Two indexes share one entry: content_hash for lookups, handle for release.
++ * Lock order is T (memcomp_locks) -> mc16_dedup_lock, and the dedup lock is a
++ * leaf: nothing that sleeps, allocates or takes T may run while it is held.
++ */
++#include <linux/hashtable.h>
++#include <linux/refcount.h>
++#include <linux/string.h>
++#include <linux/xxhash.h>
++
++/* Peak metadata is 65536 * 56 B, and a full table only stops new inserts. */
++#define MC16_DEDUP_MAX_ENTRIES	65536
++#define MC16_DEDUP_HASH_BITS	14
++#define MC16_DEDUP_TRY		4
++
++struct mc16_dedup_entry {
++	struct hlist_node hash_node;
++	struct hlist_node handle_node;
++	u64 content_hash;
++	unsigned long handle;
++	u16 compr_len;
++	u16 compr_flags;
++	refcount_t refcnt;
++};
++
++static DEFINE_SPINLOCK(mc16_dedup_lock);
++static DECLARE_HASHTABLE(mc16_dedup_content_ht, MC16_DEDUP_HASH_BITS);
++static DECLARE_HASHTABLE(mc16_dedup_handle_ht, MC16_DEDUP_HASH_BITS);
++static unsigned int mc16_dedup_entries;
++static bool mc16_dedup_enabled = true;
++static atomic64_t mc16_dedup_hits = ATOMIC64_INIT(0);
++static atomic64_t mc16_dedup_collisions = ATOMIC64_INIT(0);
++static atomic64_t mc16_dedup_saved_bytes = ATOMIC64_INIT(0);
++
++static __maybe_unused bool mc16_dedup_active(void)
++{
++	return READ_ONCE(mc16_dedup_enabled);
++}
++
++static __maybe_unused u64 mc16_dedup_hash(const void *page)
++{
++	return xxh64(page, PAGE_SIZE, 0);
++}
++
++/*
++ * Pin one candidate for @hash, skipping the handles already tried.  The
++ * returned entry carries a reference the caller must drop with
++ * mc16_dedup_put(), which is also what releases a rejected candidate.
++ */
++static __maybe_unused struct mc16_dedup_entry *
++mc16_dedup_pin(u64 hash, const unsigned long *skip, unsigned int nr_skip)
++{
++	struct mc16_dedup_entry *entry;
++	unsigned int i;
++
++	spin_lock(&mc16_dedup_lock);
++	hash_for_each_possible(mc16_dedup_content_ht, entry, hash_node, hash) {
++		if (entry->content_hash != hash)
++			continue;
++		for (i = 0; i < nr_skip; i++) {
++			if (entry->handle == skip[i])
++				break;
++		}
++		if (i != nr_skip)
++			continue;
++		if (refcount_inc_not_zero(&entry->refcnt))
++			goto out;
++	}
++	entry = NULL;
++out:
++	spin_unlock(&mc16_dedup_lock);
++	return entry;
++}
++
++/* Allocate outside every lock; NULL is simply a table that stops growing. */
++static __maybe_unused struct mc16_dedup_entry *mc16_dedup_alloc(void)
++{
++	if (READ_ONCE(mc16_dedup_entries) >= MC16_DEDUP_MAX_ENTRIES)
++		return NULL;
++	return kzalloc(sizeof(struct mc16_dedup_entry),
++		       GFP_KERNEL | __GFP_NOWARN);
++}
++
++/*
++ * Publish @entry for a freshly allocated block.  Called under T, so the leaf
++ * lock is entered in the documented order.  The stored reference belongs to
++ * the slot that is about to adopt @handle.
++ */
++static __maybe_unused bool
++mc16_dedup_insert(struct mc16_dedup_entry *entry, u64 hash,
++		  unsigned long handle, u16 compr_len, u16 compr_flags)
++{
++	bool inserted = false;
++
++	spin_lock(&mc16_dedup_lock);
++	if (mc16_dedup_entries < MC16_DEDUP_MAX_ENTRIES) {
++		entry->content_hash = hash;
++		entry->handle = handle;
++		entry->compr_len = compr_len;
++		entry->compr_flags = compr_flags;
++		refcount_set(&entry->refcnt, 1);
++		hash_add(mc16_dedup_content_ht, &entry->hash_node,
++			 hash_64(hash, MC16_DEDUP_HASH_BITS));
++		hash_add(mc16_dedup_handle_ht, &entry->handle_node,
++			 hash_long(handle, MC16_DEDUP_HASH_BITS));
++		mc16_dedup_entries++;
++		inserted = true;
++	}
++	spin_unlock(&mc16_dedup_lock);
++	return inserted;
++}
++
++static __maybe_unused void mc16_dedup_free(struct mc16_dedup_entry *entry)
++{
++	kfree(entry);
++}
++
++/*
++ * Drop one reference held through @handle.  True is returned only by the call
++ * that removed the entry and gave the physical block back to zsmalloc; every
++ * other caller shares a block that is still live and must not account it out.
++ *
++ * The handle index is the release path's only source of truth, and an entry is
++ * unlinked before its block is freed, so a recycled zs handle can never inherit
++ * a stale entry.
++ */
++static noinline bool mc16_dedup_put(u8 pool_idx, unsigned long handle)
++{
++	struct mc16_dedup_entry *entry;
++
++	spin_lock(&mc16_dedup_lock);
++	hash_for_each_possible(mc16_dedup_handle_ht, entry, handle_node,
++			       hash_long(handle, MC16_DEDUP_HASH_BITS)) {
++		if (entry->handle != handle)
++			continue;
++		if (!refcount_dec_and_test(&entry->refcnt)) {
++			spin_unlock(&mc16_dedup_lock);
++			return false;
++		}
++		hash_del(&entry->hash_node);
++		hash_del(&entry->handle_node);
++		mc16_dedup_entries--;
++		spin_unlock(&mc16_dedup_lock);
++		kfree(entry);
++		memcomp_zs_free(pool_idx, handle);
++		return true;
++	}
++	spin_unlock(&mc16_dedup_lock);
++	/* A DEDUP slot always has an entry; never leak the block if it does not. */
++	WARN_ON_ONCE(1);
++	memcomp_zs_free(pool_idx, handle);
++	return true;
++}
++#endif /* _MM_MEMCOMP_DEDUP_H */
+diff --git a/mm/memcomp/format.h b/mm/memcomp/format.h
+index 8e655462a..5465c508b 100644
+--- a/mm/memcomp/format.h
++++ b/mm/memcomp/format.h
+@@ -38,13 +38,15 @@ enum mc16_state {
+ /* Only an attempt is recorded, so a scanned slot is never retried. */
+ #define MC16_F_RECOMPRESSED	BIT(11)
+ #define MC16_F_DICT		BIT(12)
+-#define MC16_RESERVED_MASK	GENMASK(15, 13)
++/* The payload block is shared with another slot; see memcomp/dedup.h. */
++#define MC16_F_DEDUP		BIT(13)
++#define MC16_RESERVED_MASK	GENMASK(15, 14)
+ #define MC16_MAX_ORDER		4
+ #define MC16_MAX_PAGES		BIT(MC16_MAX_ORDER)
+ #define MC16_MODIFIER_MASK	(MC16_F_OWNER | MC16_F_RESIDENT | \
+ 				 MC16_F_REFRESH_PENDING | MC16_F_REFERENCED | \
+ 				 MC16_F_INCOMPRESSIBLE | MC16_F_RECOMPRESSED | \
+-				 MC16_F_DICT)
++				 MC16_F_DICT | MC16_F_DEDUP)
+ #define MC16_FLAGS_MASK		(MC16_STATE_MASK | MC16_ORDER_MASK | \
+ 				 MC16_MODIFIER_MASK)
+ 
+diff --git a/mm/memcomp/payload.h b/mm/memcomp/payload.h
+index dab4fc92c..f16d9d344 100644
+--- a/mm/memcomp/payload.h
++++ b/mm/memcomp/payload.h
+@@ -106,7 +106,8 @@ mc16_payload_commit_locked(struct memcomp_ref *ref, struct folio *folio,
+ 		.length = *view.length, .flags = *view.flags,
+ 	};
+ 	flags = *view.flags & ~(MC16_STATE_MASK | MC16_F_RESIDENT |
+-				 MC16_F_REFRESH_PENDING | MC16_F_DICT);
++				 MC16_F_REFRESH_PENDING | MC16_F_DICT |
++				 MC16_F_DEDUP);
+ 	*view.word = payload->word;
+ 	*view.length = length;
+ 	*view.flags = flags | new_state;
+@@ -121,9 +122,13 @@ static inline void mc16_payload_finish(struct memcomp_ref *ref,
+ 				       struct mc16_payload_tail *tail)
+ {
+ 	unsigned int state = mc16_flags_state(tail->flags);
++	bool freed = true;
+ 
+ 	if (state == MC16_STORED) {
+-		memcomp_zs_free(0, tail->word);
++		if (tail->flags & MC16_F_DEDUP)
++			freed = mc16_dedup_put(0, tail->word);
++		else
++			memcomp_zs_free(0, tail->word);
+ 	} else if (state == MC16_SWAPPED) {
+ #ifdef CONFIG_SWAP
+ 		struct mc16_swap_fields swap;
+@@ -144,7 +149,11 @@ static inline void mc16_payload_finish(struct memcomp_ref *ref,
+ 		memcomp_debug_dec(&memcomp_pending_pages);
+ 	if (tail->new_bytes != tail->bytes) {
+ 		memcomp_compressed_bytes_add(tail->new_bytes);
+-		memcomp_compressed_bytes_sub(tail->bytes);
++		if (freed)
++			memcomp_compressed_bytes_sub(tail->bytes);
++	} else if (!freed) {
++		/* The shared block still counts, so the new one adds on top. */
++		memcomp_compressed_bytes_add(tail->new_bytes);
+ 	}
+ 	*tail = (struct mc16_payload_tail) { };
+ }
+diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
+index 8b84a9089..08485f9f3 100644
+--- a/mm/memcomp/recomp.h
++++ b/mm/memcomp/recomp.h
+@@ -43,6 +43,7 @@ struct memcomp_recomp {
+ 	void *hc_dict_tmpl;
+ 	u8 *cont_buf;
+ 	u8 *plain_buf;
++	u8 *verify_buf;
+ 	u8 *hc_buf;
+ 	unsigned int level;
+ 	unsigned int tmpl_level;
+@@ -83,7 +84,7 @@ static void memcomp_recomp_dict_refresh(unsigned int level)
+ static inline void
+ mc16_recomp_commit_locked(struct memcomp_ref *ref, struct mc16_view *view,
+ 			  unsigned long handle, u32 bytes, u32 delta,
+-			  bool use_dict)
++			  bool use_dict, bool dedup)
+ {
+ 	struct obj_cgroup *objcg = view->record ?
+ 		view->record->objcg : ref->cluster->key->objcg;
+@@ -95,6 +96,10 @@ mc16_recomp_commit_locked(struct memcomp_ref *ref, struct mc16_view *view,
+ 		*view->flags |= MC16_F_DICT;
+ 	else
+ 		*view->flags &= ~MC16_F_DICT;
++	if (dedup)
++		*view->flags |= MC16_F_DEDUP;
++	else
++		*view->flags &= ~MC16_F_DEDUP;
+ 	if (view->member) {
+ 		if (view->member->payload_charge >= delta) {
+ 			view->member->payload_charge -= delta;
+@@ -122,17 +127,106 @@ static inline bool mc16_recomp_mark(struct memcomp_ref *ref,
+ 	return marked;
+ }
+ 
++/*
++ * Try to hand @ref a block that already holds the same plaintext.  The page is
++ * decompressed and compared byte for byte, so a fingerprint collision only
++ * costs one decode.  True means the outcome is final; false means "no shared
++ * block, compress this one as usual".
++ */
++static bool
++memcomp_recomp_dedup(struct memcomp_ref *ref, struct memcomp_recomp *rc,
++		     unsigned long old_handle, u32 old_bytes, u64 hash,
++		     enum mc16_recomp_outcome *outcome)
++{
++	struct mc16_dedup_entry *entry;
++	struct mc16_view view;
++	struct mutex *lock = memcomp_lock_of(ref->token);
++	unsigned long tried[MC16_DEDUP_TRY], cand_handle;
++	unsigned int nr_tried = 0, i;
++	u16 cand_len, cand_flags;
++	u32 delta;
++	bool old_dedup, freed;
++	void *src;
++	int ret;
++
++	for (i = 0; i < MC16_DEDUP_TRY; i++) {
++		entry = mc16_dedup_pin(hash, tried, nr_tried);
++		if (!entry)
++			return false;
++		cand_handle = entry->handle;
++		cand_len = entry->compr_len;
++		cand_flags = entry->compr_flags;
++		tried[nr_tried++] = cand_handle;
++		if (cand_handle == old_handle || !cand_len ||
++		    cand_len > PAGE_SIZE) {
++			mc16_dedup_put(0, cand_handle);
++			continue;
++		}
++
++		local_lock(&memcomp_read_bufs.lock);
++		src = zs_obj_read_begin(memcomp_pools[0], cand_handle,
++					this_cpu_ptr(&memcomp_read_bufs)->buf);
++		ret = memcomp_decompress_payload(src, cand_len, rc->verify_buf,
++						 !!(cand_flags & MC16_F_DICT));
++		zs_obj_read_end(memcomp_pools[0], cand_handle, src);
++		local_unlock(&memcomp_read_bufs.lock);
++		if (ret || memcmp(rc->plain_buf, rc->verify_buf, PAGE_SIZE)) {
++			if (!ret)
++				atomic64_inc(&mc16_dedup_collisions);
++			mc16_dedup_put(0, cand_handle);
++			continue;
++		}
++
++		mutex_lock(lock);
++		if (!mc16_view_locked(ref, &view) ||
++		    !mc16_flags_valid(*view.flags) ||
++		    mc16_flags_state(*view.flags) != MC16_STORED ||
++		    *view.word != old_handle ||
++		    (u32)*view.length + 1 != old_bytes ||
++		    (*view.flags & MC16_F_REFRESH_PENDING)) {
++			mutex_unlock(lock);
++			mc16_dedup_put(0, cand_handle);
++			*outcome = MC16_RECOMP_ABORTED;
++			return true;
++		}
++		old_dedup = !!(*view.flags & MC16_F_DEDUP);
++		delta = old_bytes - cand_len;
++		/* The pinned reference becomes the slot's own reference. */
++		mc16_recomp_commit_locked(ref, &view, cand_handle, cand_len, delta,
++					  !!(cand_flags & MC16_F_DICT), true);
++		mutex_unlock(lock);
++
++		freed = true;
++		if (old_dedup)
++			freed = mc16_dedup_put(0, old_handle);
++		else
++			memcomp_zs_free(0, old_handle);
++		if (freed) {
++			memcomp_compressed_bytes_sub(old_bytes);
++			atomic64_add(old_bytes, &rc->saved_bytes);
++		}
++		atomic64_inc(&mc16_dedup_hits);
++		*outcome = MC16_RECOMP_DONE;
++		return true;
++	}
++	return false;
++}
++
+ static enum mc16_recomp_outcome memcomp_recomp_slot(struct memcomp_ref *ref)
+ {
+ 	struct memcomp_recomp *rc = &memcomp_recomp;
+ 	struct mc16_view view;
+ 	struct mutex *lock;
++	struct mc16_dedup_entry *entry;
++	enum mc16_recomp_outcome outcome = MC16_RECOMP_UNTOUCHED;
+ 	unsigned long old_handle, new_handle;
+ 	unsigned int huge;
+ 	u32 old_bytes, delta;
+ 	int level, new_len, ret;
+ 	LZ4_streamHC_t *dict_ctx;
++	bool old_dedup, dedup, freed;
+ 	bool use_dict = false;
++	u64 hash = 0;
+ 	void *src;
+ 
+ 	lock = memcomp_lock_of(ref->token);
+@@ -176,6 +270,13 @@ static enum mc16_recomp_outcome memcomp_recomp_slot(struct memcomp_ref *ref)
+ 	if (ret)
+ 		return MC16_RECOMP_ABORTED;
+ 
++	if (mc16_dedup_active()) {
++		hash = mc16_dedup_hash(rc->plain_buf);
++		if (memcomp_recomp_dedup(ref, rc, old_handle, old_bytes, hash,
++					 &outcome))
++			return outcome;
++	}
++
+ 	level = READ_ONCE(rc->level);
+ 	if (READ_ONCE(rc->dict_enabled) && rc->hc_dict_tmpl) {
+ 		if (READ_ONCE(rc->tmpl_level) != level)
+@@ -207,6 +308,7 @@ static enum mc16_recomp_outcome memcomp_recomp_slot(struct memcomp_ref *ref)
+ 	if (IS_ERR_VALUE(new_handle))
+ 		return MC16_RECOMP_ABORTED;
+ 	zs_obj_write(memcomp_pools[0], new_handle, rc->hc_buf, new_len);
++	entry = mc16_dedup_active() ? mc16_dedup_alloc() : NULL;
+ 
+ 	mutex_lock(lock);
+ 	if (!mc16_view_locked(ref, &view) || !mc16_flags_valid(*view.flags) ||
+@@ -214,15 +316,31 @@ static enum mc16_recomp_outcome memcomp_recomp_slot(struct memcomp_ref *ref)
+ 	    *view.word != old_handle || (u32)*view.length + 1 != old_bytes ||
+ 	    (*view.flags & MC16_F_REFRESH_PENDING)) {
+ 		mutex_unlock(lock);
++		mc16_dedup_free(entry);
+ 		memcomp_zs_free(0, new_handle);
+ 		return MC16_RECOMP_ABORTED;
+ 	}
++	old_dedup = !!(*view.flags & MC16_F_DEDUP);
++	dedup = entry && mc16_dedup_insert(entry, hash, new_handle, new_len,
++					   MC16_F_RECOMPRESSED |
++					   (use_dict ? MC16_F_DICT : 0));
++	if (entry && !dedup)
++		mc16_dedup_free(entry);
+ 	mc16_recomp_commit_locked(ref, &view, new_handle, new_len, delta,
+-				  use_dict);
++				  use_dict, dedup);
+ 	mutex_unlock(lock);
+-	memcomp_zs_free(0, old_handle);
+-	memcomp_compressed_bytes_sub(delta);
+-	atomic64_add(delta, &rc->saved_bytes);
++	freed = true;
++	if (old_dedup)
++		freed = mc16_dedup_put(0, old_handle);
++	else
++		memcomp_zs_free(0, old_handle);
++	if (freed) {
++		memcomp_compressed_bytes_sub(delta);
++		atomic64_add(delta, &rc->saved_bytes);
++	} else {
++		/* The old block is still shared, so the new one is extra. */
++		memcomp_compressed_bytes_add(new_len);
++	}
+ 	if (use_dict)
+ 		atomic64_inc(&rc->dict_recompressed);
+ 	return MC16_RECOMP_DONE;
+@@ -303,11 +421,13 @@ static void memcomp_recomp_start(void)
+ 	rc->hc_dict_tmpl = kvmalloc(LZ4HC_MEM_COMPRESS, GFP_KERNEL);
+ 	if (!rc->hc_dict_tmpl)
+ 		goto fail;
+-	rc->cont_buf = kvmalloc(sizeof(mc16_lz4_dict) + PAGE_SIZE, GFP_KERNEL);
++	rc->cont_buf = kvmalloc(sizeof(mc16_lz4_dict) + 2 * PAGE_SIZE,
++				GFP_KERNEL);
+ 	if (!rc->cont_buf)
+ 		goto fail;
+ 	memcpy(rc->cont_buf, mc16_lz4_dict, sizeof(mc16_lz4_dict));
+ 	rc->plain_buf = rc->cont_buf + sizeof(mc16_lz4_dict);
++	rc->verify_buf = rc->plain_buf + PAGE_SIZE;
+ 	memcomp_recomp_dict_refresh(rc->level);
+ 	rc->hc_buf = kvmalloc(MEMCOMP_MAX_COMPRESSED_SIZE, GFP_KERNEL);
+ 	if (!rc->hc_buf)
+@@ -326,6 +446,7 @@ static void memcomp_recomp_start(void)
+ 	kvfree(rc->cont_buf);
+ 	rc->cont_buf = NULL;
+ 	rc->plain_buf = NULL;
++	rc->verify_buf = NULL;
+ 	kvfree(rc->hc_buf);
+ 	rc->hc_buf = NULL;
+ 	pr_warn("cold recompression off: no workspace\n");
+@@ -415,25 +536,57 @@ static ssize_t recomp_stat_show(struct kobject *kobj,
+ 			  "dict_recompressed %llu\n"
+ 			  "skipped %llu\n"
+ 			  "aborted %llu\n"
+-			  "saved_bytes %llu\n",
++			  "saved_bytes %llu\n"
++			  "dedup_hits %llu\n"
++			  "dedup_entries %llu\n"
++			  "dedup_collisions %llu\n"
++			  "dedup_saved_bytes %llu\n",
+ 			  (u64)atomic64_read(&memcomp_recomp.scanned),
+ 			  (u64)atomic64_read(&memcomp_recomp.recompressed),
+ 			  (u64)atomic64_read(&memcomp_recomp.dict_recompressed),
+ 			  (u64)atomic64_read(&memcomp_recomp.skipped),
+ 			  (u64)atomic64_read(&memcomp_recomp.aborted),
+-			  (u64)atomic64_read(&memcomp_recomp.saved_bytes));
++			  (u64)atomic64_read(&memcomp_recomp.saved_bytes),
++			  (u64)atomic64_read(&mc16_dedup_hits),
++			  (u64)READ_ONCE(mc16_dedup_entries),
++			  (u64)atomic64_read(&mc16_dedup_collisions),
++			  (u64)atomic64_read(&mc16_dedup_saved_bytes));
+ }
+ 
+ static struct kobj_attribute recomp_enable_attr = __ATTR_RW(recomp_enable);
+ static struct kobj_attribute recomp_level_attr = __ATTR_RW(recomp_level);
++static ssize_t dedup_enable_show(struct kobject *kobj,
++				 struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(mc16_dedup_enabled) ? 1 : 0);
++}
++
++static ssize_t dedup_enable_store(struct kobject *kobj,
++				  struct kobj_attribute *attr,
++				  const char *buf, size_t count)
++{
++	bool enabled;
++	int ret;
++
++	ret = kstrtobool(buf, &enabled);
++	if (ret)
++		return ret;
++	WRITE_ONCE(mc16_dedup_enabled, enabled);
++	if (enabled)
++		memcomp_recomp_kick();
++	return count;
++}
++
+ static struct kobj_attribute recomp_dict_enable_attr =
+ 	__ATTR_RW(recomp_dict_enable);
++static struct kobj_attribute dedup_enable_attr = __ATTR_RW(dedup_enable);
+ static struct kobj_attribute recomp_stat_attr = __ATTR_RO(recomp_stat);
+ 
+ #define MEMCOMP_RECOMP_ATTRS						\
+ 	&recomp_enable_attr.attr,					\
+ 	&recomp_level_attr.attr,					\
+ 	&recomp_dict_enable_attr.attr,				\
++	&dedup_enable_attr.attr,				\
+ 	&recomp_stat_attr.attr,
+ #else
+ #define MEMCOMP_RECOMP_ATTRS
+diff --git a/mm/memcomp/refs.h b/mm/memcomp/refs.h
+index c7c3b6167..c2b73ac71 100644
+--- a/mm/memcomp/refs.h
++++ b/mm/memcomp/refs.h
+@@ -57,8 +57,9 @@ static inline void mc16_ref_release(struct memcomp_ref *ref)
+ 	else if (state == MC16_SWAPPED)
+ 		memcomp_debug_long_dec(&memcomp_swapped_entries);
+ 	memcomp_stored_bytes_dec();
+-	memcomp_compressed_bytes_sub(bytes);
+-	mc16_release_resources(ref);
++	/* A shared block stays accounted until its last owner drops it. */
++	if (mc16_release_resources(ref))
++		memcomp_compressed_bytes_sub(bytes);
+ 	mc16_retire_slot(ref);
+ }
+ 

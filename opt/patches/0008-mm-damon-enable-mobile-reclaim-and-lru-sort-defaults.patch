@@ -1,37 +1,38 @@
 From 0000000000000000000000000000000000000008 Mon Sep 17 00:00:01 2001
 From: whats_up <123578293+walunt236@users.noreply.github.com>
-Date: Sun, 13 Dec 2026 18:20:00 +0800
-Subject: [PATCH] mm/damon: start reclaim and lru_sort by default
+Date: Sun, 13 Dec 2026 18:40:00 +0800
+Subject: [PATCH] mm/damon: keep reclaim and lru_sort running from boot
 
-面向 16–24 GB 手机 + memcomp：damon_reclaim 与 damon_lru_sort 的 enabled 默认改为 true，initcall 从
-module_init(device_initcall) 推到 late_initcall，damon_start() 的 exclusive 参数改成 false，并在开机
-15 秒后挂一次性延迟自愈。
+面向 16–24 GB 手机 + memcomp，让 damon_reclaim / damon_lru_sort 开机即用，并在开机期掉线时自愈。
 
-真机（6.18.67）实测过两轮：只改 enabled=true 时开机后两个模块都是 enabled=N / kdamond_pid=-1；
-换成 late_initcall 也一样；但手动 echo Y 立刻成功（rc=0、kdamond_pid 非 0、[kdamond.0] 线程出现），
-说明默认值与运行时路径都正常，失败发生在开机期 init 内部（turn(true) 返回错误后被
-if (err && enabled) enabled = false 静默复位，内建 initcall 失败默认不打印）。同时实测 reclaim 在跑时
-给 lru_sort 写 Y 会返回 -EBUSY —— damon_start(ctx, 1, true) 是排他的，所以两个 tier 必须非排他启动。
-
-因此本版在 auto-start 路径加可观测性与自愈：
-1. init 里 turn(true) 之后 pr_info 打印 boot start 与 err；
-2. 失败时（且 ctx 已建立）schedule_delayed_work 15 s 后重试一次；
-3. 重试回调先查 !ctx 与 enabled()，用 __MOD___enable_lock 串行化，成功后 enabled=true 并 turn(true)，
-   结果同样 pr_info 打印；与用户态写 sysfs 的 enabled_store 之间靠该 mutex 避免同时 turn。
-
-其余参数保持上游低开销默认：min_age / cold_min_age 120 s；quota_ms 10 ms（单核上限 <1%）、
-quota_sz 128 MiB；reclaim wmarks 500/400/200、lru_sort wmarks 200/150/50。未给 monitor_region_start/end 时
+默认值：enabled = true；min_age / cold_min_age 120 s；quota_ms 10 ms（单核上限 <1%）；quota_sz 128 MiB；
+reclaim wmarks 500/400/200、lru_sort wmarks 200/150/50。未给 monitor_region_start/end 时
 damon_set_region_biggest_system_ram_default() 取最大 System RAM。需 CONFIG_DAMON_RECLAIM=y /
 CONFIG_DAMON_LRU_SORT=y（gki_defconfig 只有 CONFIG_DAMON=y，perf/gki.conf 打开这两个）。
 
+开机路径上的三处修正，都是真机实测逼出来的：
+1. initcall 从 module_init(device_initcall) 推到 late_initcall；
+2. damon_start(&ctx, 1, true) 改成非排他 —— 排他时 reclaim 在跑会给 lru_sort 写 Y 返回 -EBUSY，
+   两个 tier 永远只能有一个在线；
+3. init 里 turn(true) 之后 pr_info 打印 boot start 与 err，失败时 if (err && enabled) enabled = false
+   的静默复位才看得见。
+
+但 b17da13 的真机日志显示 0.95 s 两个模块都是 boot start ok (err=0)，随后 kdamond 自行退出，开机 26 s
+时 enabled=N / kdamond_pid=-1 / 无 kdamond 线程：失败不在 init 返回值上，只在“启动后能否存活”上，
+按 err != 0 重试覆盖不到。本版改成存活巡检：
+- init 出口只要 ctx 已建立就无条件挂一次性 delayed_work，延迟 25 s，跨过 kdamond 早退的窗口；
+- 回调先查 ctx，再查 enabled()：为真打印 boot check ok (already running) 后返回，否则加锁置
+  enabled = true 并 turn(true)，失败复位 enabled = false，结果打印 boot retry <结果> (err=<err>)；
+- enabled_store 与回调共用 __MOD___enable_lock，避免用户态写 sysfs 与自愈同时 turn。
+
 Signed-off-by: whats_up <123578293+walunt236@users.noreply.github.com>
 ---
- mm/damon/lru_sort.c | 42 +++++++++++++++++++++++++++++++++++++-----
- mm/damon/reclaim.c  | 42 +++++++++++++++++++++++++++++++++++++-----
- 2 files changed, 74 insertions(+), 10 deletions(-)
+ mm/damon/lru_sort.c | 71 ++++++++++++++++++++++++++++++++++++++++++++---------
+ mm/damon/reclaim.c  | 71 ++++++++++++++++++++++++++++++++++++++++++++---------
+ 2 files changed, 118 insertions(+), 24 deletions(-)
 
 diff --git a/mm/damon/lru_sort.c b/mm/damon/lru_sort.c
-index 9bf46627f..51b521342 100644
+index 9bf46627f..23bb88e5f 100644
 --- a/mm/damon/lru_sort.c
 +++ b/mm/damon/lru_sort.c
 @@ -10,6 +10,7 @@
@@ -60,7 +61,52 @@ index 9bf46627f..51b521342 100644
  	if (err)
  		return err;
  	return damon_call(ctx, &call_control);
-@@ -359,7 +360,7 @@ static const struct kernel_param_ops enabled_param_ops = {
+@@ -323,6 +324,8 @@ static bool damon_lru_sort_enabled(void)
+ 	return damon_is_running(ctx);
+ }
+ 
++static DEFINE_MUTEX(damon_lru_sort_enable_lock);
++
+ static int damon_lru_sort_enabled_store(const char *val,
+ 		const struct kernel_param *kp)
+ {
+@@ -332,18 +335,28 @@ static int damon_lru_sort_enabled_store(const char *val,
+ 	if (err)
+ 		return err;
+ 
+-	if (damon_lru_sort_enabled() == enabled)
+-		return 0;
++	mutex_lock(&damon_lru_sort_enable_lock);
++	if (damon_lru_sort_enabled() == enabled) {
++		err = 0;
++		goto out;
++	}
+ 
+ 	/* Called before init function.  The function will handle this. */
+-	if (!damon_initialized())
+-		return 0;
++	if (!damon_initialized()) {
++		err = 0;
++		goto out;
++	}
+ 
+ 	/* damon_modules_new_paddr_ctx_target() in the init function failed. */
+-	if (!ctx)
+-		return -ENOMEM;
++	if (!ctx) {
++		err = -ENOMEM;
++		goto out;
++	}
+ 
+-	return damon_lru_sort_turn(enabled);
++	err = damon_lru_sort_turn(enabled);
++out:
++	mutex_unlock(&damon_lru_sort_enable_lock);
++	return err;
+ }
+ 
+ static int damon_lru_sort_enabled_load(char *buffer,
+@@ -359,7 +372,7 @@ static const struct kernel_param_ops enabled_param_ops = {
  
  module_param_cb(enabled, &enabled_param_ops, &enabled, 0600);
  MODULE_PARM_DESC(enabled,
@@ -69,26 +115,29 @@ index 9bf46627f..51b521342 100644
  
  static int damon_lru_sort_kdamond_pid_store(const char *val,
  		const struct kernel_param *kp)
-@@ -397,6 +398,32 @@ static const struct kernel_param_ops kdamond_pid_param_ops = {
+@@ -397,6 +410,35 @@ static const struct kernel_param_ops kdamond_pid_param_ops = {
   */
  module_param_cb(kdamond_pid, &kdamond_pid_param_ops, NULL, 0400);
  
-+static DEFINE_MUTEX(damon_lru_sort_enable_lock);
-+
 +static void damon_lru_sort_boot_retry(struct work_struct *work);
 +
 +static DECLARE_DELAYED_WORK(damon_lru_sort_boot_retry_work, damon_lru_sort_boot_retry);
 +
 +/*
-+ * One shot 15 s after boot: the module init can fail while the memory
-+ * subsystem is still settling, so retry once the system is up.
++ * One shot 25 s after boot: the module may come up and then lose its
++ * kdamond before the memory subsystem has settled, so look again once
++ * the system is up and restart it when it is gone.
 + */
 +static void damon_lru_sort_boot_retry(struct work_struct *work)
 +{
 +	int err;
 +
-+	if (!ctx || damon_lru_sort_enabled())
++	if (!ctx)
 +		return;
++	if (damon_lru_sort_enabled()) {
++		pr_info("damon_lru_sort: boot check ok (already running)\n");
++		return;
++	}
 +
 +	mutex_lock(&damon_lru_sort_enable_lock);
 +	enabled = true;
@@ -102,7 +151,7 @@ index 9bf46627f..51b521342 100644
  static int __init damon_lru_sort_init(void)
  {
  	int err;
-@@ -412,13 +439,18 @@ static int __init damon_lru_sort_init(void)
+@@ -412,13 +454,18 @@ static int __init damon_lru_sort_init(void)
  	call_control.data = ctx;
  
  	/* 'enabled' has set before this function, probably via command line */
@@ -116,15 +165,15 @@ index 9bf46627f..51b521342 100644
  out:
  	if (err && enabled)
  		enabled = false;
-+	if (err && ctx)
-+		schedule_delayed_work(&damon_lru_sort_boot_retry_work, 15 * HZ);
++	if (ctx)
++		schedule_delayed_work(&damon_lru_sort_boot_retry_work, 25 * HZ);
  	return err;
  }
  
 -module_init(damon_lru_sort_init);
 +late_initcall(damon_lru_sort_init);
 diff --git a/mm/damon/reclaim.c b/mm/damon/reclaim.c
-index 48225eb43..6fa9fbda4 100644
+index 48225eb43..506774317 100644
 --- a/mm/damon/reclaim.c
 +++ b/mm/damon/reclaim.c
 @@ -10,6 +10,7 @@
@@ -153,7 +202,52 @@ index 48225eb43..6fa9fbda4 100644
  	if (err)
  		return err;
  	return damon_call(ctx, &call_control);
-@@ -363,7 +364,7 @@ static const struct kernel_param_ops enabled_param_ops = {
+@@ -327,6 +328,8 @@ static bool damon_reclaim_enabled(void)
+ 	return damon_is_running(ctx);
+ }
+ 
++static DEFINE_MUTEX(damon_reclaim_enable_lock);
++
+ static int damon_reclaim_enabled_store(const char *val,
+ 		const struct kernel_param *kp)
+ {
+@@ -336,18 +339,28 @@ static int damon_reclaim_enabled_store(const char *val,
+ 	if (err)
+ 		return err;
+ 
+-	if (damon_reclaim_enabled() == enabled)
+-		return 0;
++	mutex_lock(&damon_reclaim_enable_lock);
++	if (damon_reclaim_enabled() == enabled) {
++		err = 0;
++		goto out;
++	}
+ 
+ 	/* Called before init function.  The function will handle this. */
+-	if (!damon_initialized())
+-		return 0;
++	if (!damon_initialized()) {
++		err = 0;
++		goto out;
++	}
+ 
+ 	/* damon_modules_new_paddr_ctx_target() in the init function failed. */
+-	if (!ctx)
+-		return -ENOMEM;
++	if (!ctx) {
++		err = -ENOMEM;
++		goto out;
++	}
+ 
+-	return damon_reclaim_turn(enabled);
++	err = damon_reclaim_turn(enabled);
++out:
++	mutex_unlock(&damon_reclaim_enable_lock);
++	return err;
+ }
+ 
+ static int damon_reclaim_enabled_load(char *buffer,
+@@ -363,7 +376,7 @@ static const struct kernel_param_ops enabled_param_ops = {
  
  module_param_cb(enabled, &enabled_param_ops, &enabled, 0600);
  MODULE_PARM_DESC(enabled,
@@ -162,26 +256,29 @@ index 48225eb43..6fa9fbda4 100644
  
  static int damon_reclaim_kdamond_pid_store(const char *val,
  		const struct kernel_param *kp)
-@@ -401,6 +402,32 @@ static const struct kernel_param_ops kdamond_pid_param_ops = {
+@@ -401,6 +414,35 @@ static const struct kernel_param_ops kdamond_pid_param_ops = {
   */
  module_param_cb(kdamond_pid, &kdamond_pid_param_ops, NULL, 0400);
  
-+static DEFINE_MUTEX(damon_reclaim_enable_lock);
-+
 +static void damon_reclaim_boot_retry(struct work_struct *work);
 +
 +static DECLARE_DELAYED_WORK(damon_reclaim_boot_retry_work, damon_reclaim_boot_retry);
 +
 +/*
-+ * One shot 15 s after boot: the module init can fail while the memory
-+ * subsystem is still settling, so retry once the system is up.
++ * One shot 25 s after boot: the module may come up and then lose its
++ * kdamond before the memory subsystem has settled, so look again once
++ * the system is up and restart it when it is gone.
 + */
 +static void damon_reclaim_boot_retry(struct work_struct *work)
 +{
 +	int err;
 +
-+	if (!ctx || damon_reclaim_enabled())
++	if (!ctx)
 +		return;
++	if (damon_reclaim_enabled()) {
++		pr_info("damon_reclaim: boot check ok (already running)\n");
++		return;
++	}
 +
 +	mutex_lock(&damon_reclaim_enable_lock);
 +	enabled = true;
@@ -195,7 +292,7 @@ index 48225eb43..6fa9fbda4 100644
  static int __init damon_reclaim_init(void)
  {
  	int err;
-@@ -416,13 +443,18 @@ static int __init damon_reclaim_init(void)
+@@ -416,13 +458,18 @@ static int __init damon_reclaim_init(void)
  	call_control.data = ctx;
  
  	/* 'enabled' has set before this function, probably via command line */
@@ -209,8 +306,8 @@ index 48225eb43..6fa9fbda4 100644
  out:
  	if (err && enabled)
  		enabled = false;
-+	if (err && ctx)
-+		schedule_delayed_work(&damon_reclaim_boot_retry_work, 15 * HZ);
++	if (ctx)
++		schedule_delayed_work(&damon_reclaim_boot_retry_work, 25 * HZ);
  	return err;
  }
  

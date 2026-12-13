@@ -78,10 +78,9 @@ O3 = "-O3 -mno-global-merge"	# LLVM's GlobalMerge at -O3 breaks the per-CPU vari
 
 def codegen():
     tune = ("-mcpu=oryon-1 -Xclang -target-feature -Xclang -spe -fno-semantic-interposition "
-            "-fno-math-errno -falign-loops=32 -mllvm -enable-ext-tsp-block-placement=1 "
-            "-mllvm -inline-threshold=300 -mllvm -inlinehint-threshold=500 -mllvm -unroll-threshold=300 "
+            "-fno-math-errno -falign-loops=16 -mllvm -enable-ext-tsp-block-placement=1 "
             "-mllvm -partial-unrolling-threshold=16 -mllvm -enable-load-pre -mllvm -enable-constraint-elimination "
-            "-mllvm -align-all-nofallthru-blocks=5 -mllvm -enable-misched=true -mllvm -misched-postra=true "
+            "-mllvm -enable-misched=true -mllvm -misched-postra=true "
             "-mllvm -enable-aarch64-lsr-cost-opt -mllvm -enable-aarch64-or-like-select "
             "-mllvm -enable-loop-distribute -mllvm -vectorizer-min-trip-count=2")
     if not clang_takes(*tune.split()):

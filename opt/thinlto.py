@@ -37,9 +37,11 @@ edit("init/Kconfig", "depends on !DEBUG_INFO_BTF || (PAHOLE_HAS_LANG_EXCLUDE && 
      "depends on !DEBUG_INFO_BTF || PAHOLE_HAS_LANG_EXCLUDE")
 
 # The LTO backend, split by mode so a switch back to THIN stays one line in opt/gki.conf.
-# Upstream's shared "-mllvm -import-instr-limit=5" is what we replace: under THIN we keep the Oryon
-# tuning's cross-TU inlining (import-instr-limit=300), under FULL the whole module is in one unit so
-# import-instr-limit is meaningless (ThinLTO-only), and what matters is the codegen flags.
+# Upstream's shared "-mllvm -import-instr-limit=5" is what we replace: under THIN we keep a bounded
+# amount of cross-TU inlining (import-instr-limit=60, enough for the Oryon tuning's hot helpers
+# without pulling every cold pointer-chasing loop into its caller and thinning the L1 I-cache), under
+# FULL the whole module is in one unit so import-instr-limit is meaningless (ThinLTO-only), and what
+# matters is the codegen flags.
 # --lto-O3/--lto-CGO3/--lto-partitions=1 are vmlinux-only (not for external modules: the vendor .ko's
 # stack). Full LTO merges everything into one unit, so --lto-partitions=1 is a no-op there; it is kept
 # for symmetry with the THIN branch, where it does cap how many backends run at once.
@@ -51,17 +53,15 @@ edit("Makefile",
      "KBUILD_LDFLAGS += --thinlto-cache-dir=$(objtree)/.thinlto-cache --thinlto-cache-policy=cache_size_bytes=8g "
      "$(if $(OP13_LTO_JOBS),--thinlto-jobs=$(OP13_LTO_JOBS)) "
      "$(if $(KBUILD_EXTMOD),,--lto-CGO3) "
-     "-mllvm -import-instr-limit=300 -mllvm -inline-threshold=300 -mllvm -inlinehint-threshold=500 "
-     "-mllvm -unroll-threshold=300 -mllvm -partial-unrolling-threshold=16 "
-     "-mllvm -enable-ext-tsp-block-placement=1 -mllvm -align-all-nofallthru-blocks=5 "
+     "-mllvm -import-instr-limit=60 -mllvm -partial-unrolling-threshold=16 "
+     "-mllvm -enable-ext-tsp-block-placement=1 "
      "-mllvm -enable-misched=true -mllvm -misched-postra=true -mllvm -enable-aarch64-lsr-cost-opt "
      "-mllvm -enable-aarch64-or-like-select -mllvm -enable-loop-distribute -mllvm -vectorizer-min-trip-count=2 "
      "-mllvm -enable-global-merge=false -mllvm -aarch64-enable-global-merge=false\n"
      "else\n"
      "KBUILD_LDFLAGS += $(if $(KBUILD_EXTMOD),,--lto-O3 --lto-CGO3 --lto-partitions=1) "
-     "-mllvm -inline-threshold=300 -mllvm -inlinehint-threshold=500 "
-     "-mllvm -unroll-threshold=300 -mllvm -partial-unrolling-threshold=16 "
-     "-mllvm -enable-ext-tsp-block-placement=1 -mllvm -align-all-nofallthru-blocks=5 "
+     "-mllvm -partial-unrolling-threshold=16 "
+     "-mllvm -enable-ext-tsp-block-placement=1 "
      "-mllvm -enable-misched=true -mllvm -misched-postra=true -mllvm -enable-aarch64-lsr-cost-opt "
      "-mllvm -enable-aarch64-or-like-select -mllvm -enable-loop-distribute -mllvm -vectorizer-min-trip-count=2 "
      "-mllvm -enable-global-merge=false -mllvm -aarch64-enable-global-merge=false\n"

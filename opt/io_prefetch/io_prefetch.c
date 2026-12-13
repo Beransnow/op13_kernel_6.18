@@ -17,6 +17,7 @@
 #include <sys/syscall.h>
 #include <sys/mman.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 
 #if defined(__has_include)
 #  if __has_include(<linux/io_uring.h>)
@@ -97,6 +98,12 @@ _Static_assert(sizeof(struct ip_params) == 120, "params layout");
 #define COOLDOWN_MS 10000
 #define LOG_MAX_BYTES 102400
 #define LOG_KEEP_BYTES 51200
+#define LEARN_UID_MIN 10000
+#define LEARN_COOLDOWN_MS 1800000
+#define LEARN_MAX_PROFILES 64
+#define LEARN_MIN_BYTES (1UL << 20)
+#define LEARN_MIN_EXTENTS 5
+#define LEARN_DURATION_MS 4000
 #define PM_CAP 32768
 #define TS_CAP 65536
 #define SCAN_INTERVAL_MS 250
@@ -156,10 +163,17 @@ struct cool {
 	uint64_t last_ms;
 };
 
+struct child {
+	pid_t pid;
+	int is_record;
+};
+
 static volatile sig_atomic_t g_stop;
 static char g_inst[PATH_MAX];
 static struct pmap g_pm[PM_CAP];
 static int32_t g_ts[TS_CAP];
+
+static void log_append(const char *fmt, ...);
 
 static void on_sig(int s)
 {
@@ -535,11 +549,22 @@ static struct frec *frec_find(struct frec *fs, size_t n, const char *path)
 static int cmd_record(int argc, char **argv)
 {
 	if (argc < 2) {
-		fprintf(stderr, "usage: io_prefetch record <pkg> [duration_ms]\n");
+		fprintf(stderr, "usage: io_prefetch record <pkg> [duration_ms] [--profile-dir <d>] [--discard-weak]\n");
 		return 1;
 	}
 	const char *pkg = argv[1];
-	uint64_t dur = argc >= 3 ? (uint64_t)strtoull(argv[2], NULL, 10) : 4000;
+	const char *pdir = PROF_DIR;
+	uint64_t dur = LEARN_DURATION_MS;
+	int discard_weak = 0;
+
+	for (int i = 2; i < argc; i++) {
+		if (!strcmp(argv[i], "--profile-dir") && i + 1 < argc)
+			pdir = argv[++i];
+		else if (!strcmp(argv[i], "--discard-weak"))
+			discard_weak = 1;
+		else if (argv[i][0] != '-')
+			dur = (uint64_t)strtoull(argv[i], NULL, 10);
+	}
 
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
@@ -680,27 +705,44 @@ static int cmd_record(int argc, char **argv)
 	qsort(fs, nfs, sizeof(*fs), cmp_frec);
 
 	mkdir(MODDIR, 0755);
-	mkdir(PROF_DIR, 0755);
+	mkdir(pdir, 0755);
 	char prof[PATH_MAX];
-	snprintf(prof, sizeof prof, "%s/%s.prof", PROF_DIR, pkg);
+	snprintf(prof, sizeof prof, "%s/%s.prof", pdir, pkg);
+
+	for (size_t i = 0; i < nfs; i++) {
+		for (size_t k = 0; k < fs[i].ne; k++) {
+			if (total + fs[i].e[k].len > MAX_PREFETCH_BYTES)
+				continue;
+			total += fs[i].e[k].len;
+			next++;
+		}
+		total_bytes += fs[i].bytes;
+	}
+
+	if (discard_weak && (total < LEARN_MIN_BYTES || next < LEARN_MIN_EXTENTS)) {
+		printf("record pkg=%s events=%zu kept=%zu files=%zu extents=%zu bytes=%llu (%.2f MB) procs=%d discarded=weak\n",
+		       pkg, nev, nkeep, nfs, next, (unsigned long long)total,
+		       (double)total / 1048576.0, nproc);
+		return 0;
+	}
+
 	FILE *out = fopen(prof, "w");
 	if (!out) {
 		fprintf(stderr, "write %s: %s\n", prof, strerror(errno));
 		return 1;
 	}
 
+	uint64_t written = 0;
 	for (size_t i = 0; i < nfs; i++) {
 		for (size_t k = 0; k < fs[i].ne; k++) {
-			if (total + fs[i].e[k].len > MAX_PREFETCH_BYTES)
+			if (written + fs[i].e[k].len > MAX_PREFETCH_BYTES)
 				continue;
 			fprintf(out, "%llu %llu %s\n",
 				(unsigned long long)fs[i].e[k].off,
 				(unsigned long long)fs[i].e[k].len,
 				fs[i].path);
-			total += fs[i].e[k].len;
-			next++;
+			written += fs[i].e[k].len;
 		}
-		total_bytes += fs[i].bytes;
 	}
 	fclose(out);
 
@@ -880,6 +922,24 @@ static int cmd_replay(int argc, char **argv)
 	for (size_t i = 0; i < npe; i++)
 		total += pe[i].len;
 
+	char **up = NULL;
+	size_t nup = 0, ucap = 0;
+	for (size_t i = 0; i < npe; i++) {
+		int seen = 0;
+		for (size_t k = 0; k < nup; k++)
+			if (!strcmp(up[k], pe[i].path)) {
+				seen = 1;
+				break;
+			}
+		if (seen)
+			continue;
+		if (nup == ucap) {
+			ucap = ucap ? ucap * 2 : 128;
+			up = xrealloc(up, ucap * sizeof(*up));
+		}
+		up[nup++] = pe[i].path;
+	}
+
 	struct ring r;
 	int use_uring = (ring_setup(&r, RING_ENTRIES) == 0);
 	const char *mode = use_uring ? "io_uring" : "fallback";
@@ -891,12 +951,14 @@ static int cmd_replay(int argc, char **argv)
 	uint32_t nb = 0;
 	uint64_t t0 = now_ms();
 
+	for (size_t i = 0; i < nup; i++)
+		if (fd_get(cache, &ncache, up[i], &nopens) < 0)
+			open_fail++;
+
 	for (size_t i = 0; i < npe; i++) {
 		int fd = fd_get(cache, &ncache, pe[i].path, &nopens);
-		if (fd < 0) {
-			open_fail++;
+		if (fd < 0)
 			continue;
-		}
 		uint64_t off = pe[i].off, len = pe[i].len;
 		struct stat st;
 		if (!fstat(fd, &st) && S_ISREG(st.st_mode)) {
@@ -935,10 +997,19 @@ static int cmd_replay(int argc, char **argv)
 	if (use_uring)
 		ring_free(&r);
 
-	printf("replay pkg=%s mode=%s files=%d extents=%zu bytes=%llu (%.2f MB) elapsed_ms=%llu failed_sqe=%llu open_fail=%llu\n",
-	       pkg, mode, nopens, npe, (unsigned long long)total,
+	printf("replay pkg=%s mode=%s files=%d unique_files=%zu extents=%zu bytes=%llu (%.2f MB) elapsed_ms=%llu failed_sqe=%llu open_fail=%llu\n",
+	       pkg, mode, nopens, nup, npe, (unsigned long long)total,
 	       (double)total / 1048576.0, (unsigned long long)el,
 	       (unsigned long long)failed, (unsigned long long)open_fail);
+
+	if (nup >= 4 && open_fail * 2 > (uint64_t)nup) {
+		if (!unlink(prof))
+			log_append("stale profile removed pkg=%s (open_fail=%llu/%zu)",
+				   pkg, (unsigned long long)open_fail, nup);
+		else
+			log_append("stale profile unlink failed pkg=%s: %s", pkg, strerror(errno));
+	}
+	free(up);
 	return 0;
 }
 
@@ -1059,19 +1130,82 @@ static int prof_exists(const char *dir, const char *proc, char *out, size_t outs
 	return 0;
 }
 
+static int count_profiles(const char *dir)
+{
+	DIR *d = opendir(dir);
+	if (!d)
+		return 0;
+	int n = 0;
+	struct dirent *de;
+	while ((de = readdir(d))) {
+		size_t l = strlen(de->d_name);
+		if (l > 5 && !strcmp(de->d_name + l - 5, ".prof"))
+			n++;
+	}
+	closedir(d);
+	return n;
+}
+
+static uint64_t *cool_slot(struct cool **cs, size_t *ncs, size_t *ccap, const char *pkg)
+{
+	for (size_t i = 0; i < *ncs; i++)
+		if (!strcmp((*cs)[i].pkg, pkg))
+			return &(*cs)[i].last_ms;
+	if (*ncs == *ccap) {
+		*ccap = *ccap ? *ccap * 2 : 32;
+		*cs = xrealloc(*cs, *ccap * sizeof(**cs));
+	}
+	(*cs)[*ncs].pkg = xstrdup(pkg);
+	(*cs)[*ncs].last_ms = 0;
+	(*ncs)++;
+	return &(*cs)[*ncs - 1].last_ms;
+}
+
+static void kid_add(struct child **kids, size_t *nk, size_t *kcap, pid_t pid, int is_record)
+{
+	if (*nk == *kcap) {
+		*kcap = *kcap ? *kcap * 2 : 16;
+		*kids = xrealloc(*kids, *kcap * sizeof(**kids));
+	}
+	(*kids)[*nk].pid = pid;
+	(*kids)[*nk].is_record = is_record;
+	(*nk)++;
+}
+
+static pid_t reap_kids(struct child *kids, size_t *nk, pid_t record_child)
+{
+	pid_t alive_record = record_child;
+
+	for (size_t i = 0; i < *nk;) {
+		int st;
+		pid_t r = waitpid(kids[i].pid, &st, WNOHANG);
+		if (r == kids[i].pid || (r < 0 && errno == ECHILD)) {
+			if (kids[i].pid == alive_record)
+				alive_record = 0;
+			kids[i] = kids[--(*nk)];
+			continue;
+		}
+		i++;
+	}
+	return alive_record;
+}
+
 static int cmd_daemon(int argc, char **argv)
 {
 	const char *pdir = PROF_DIR;
+	int auto_learn = 0;
 
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--profile-dir") && i + 1 < argc)
 			pdir = argv[++i];
+		else if (!strcmp(argv[i], "--auto-learn"))
+			auto_learn = 1;
 	}
 
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
 	signal(SIGHUP, on_sig);
-	signal(SIGCHLD, SIG_IGN);
+	signal(SIGCHLD, SIG_DFL);
 
 	char self[PATH_MAX];
 	ssize_t l = readlink("/proc/self/exe", self, sizeof self - 1);
@@ -1087,13 +1221,18 @@ static int cmd_daemon(int argc, char **argv)
 		return 1;
 	}
 
-	struct cool *cs = NULL;
-	size_t ncs = 0, ccap = 0;
+	struct cool *cs = NULL, *ls = NULL;
+	size_t ncs = 0, ccap = 0, nls = 0, lcap = 0;
+	struct child *kids = NULL;
+	size_t nk = 0, kcap = 0;
+	pid_t record_child = 0;
 	char line[8192];
 
-	log_append("daemon start profile_dir=%s", pdir);
+	log_append("daemon start profile_dir=%s auto_learn=%d", pdir, auto_learn);
 
 	while (!g_stop && fgets(line, sizeof line, fp)) {
+		record_child = reap_kids(kids, &nk, record_child);
+
 		char *p = strstr(line, "am_proc_start");
 		if (!p)
 			continue;
@@ -1112,38 +1251,65 @@ static int cmd_daemon(int argc, char **argv)
 		if (nt < 4)
 			continue;
 		char *proc = tok[3];
+		if (!*proc)
+			continue;
 
 		char base[PATH_MAX];
-		if (!prof_exists(pdir, proc, base, sizeof base))
+		if (prof_exists(pdir, proc, base, sizeof base)) {
+			uint64_t now = now_ms();
+			uint64_t *slot = cool_slot(&cs, &ncs, &ccap, base);
+			if (*slot && now - *slot < COOLDOWN_MS) {
+				*slot = now;
+				continue;
+			}
+			*slot = now;
+
+			pid_t pid = fork();
+			if (pid == 0) {
+				int fd = open(LOGFILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
+				if (fd >= 0) {
+					dup2(fd, 1);
+					dup2(fd, 2);
+					close(fd);
+				}
+				execl(self, self, "replay", base, (char *)NULL);
+				_exit(127);
+			}
+			if (pid > 0)
+				kid_add(&kids, &nk, &kcap, pid, 0);
+			log_append("am_proc_start proc=%s base=%s replay_pid=%d", proc, base, (int)pid);
+			continue;
+		}
+
+		if (!auto_learn)
+			continue;
+		if (nt < 5)
+			continue;
+		long uid = strtol(tok[2], NULL, 10);
+		const char *htype = tok[4];
+		if (uid < LEARN_UID_MIN)
+			continue;
+		if (!strstr(htype, "activity"))
+			continue;
+		if (strchr(proc, ':'))
+			continue;
+
+		if (record_child) {
+			int st;
+			pid_t r = waitpid(record_child, &st, WNOHANG);
+			if (r == record_child || (r < 0 && errno == ECHILD))
+				record_child = 0;
+			else
+				continue;
+		}
+		if (count_profiles(pdir) >= LEARN_MAX_PROFILES)
 			continue;
 
 		uint64_t now = now_ms();
-		int skip = 0;
-		for (size_t i = 0; i < ncs; i++) {
-			if (!strcmp(cs[i].pkg, base)) {
-				if (now - cs[i].last_ms < COOLDOWN_MS)
-					skip = 1;
-				cs[i].last_ms = now;
-				break;
-			}
-		}
-		if (skip)
+		uint64_t *lslot = cool_slot(&ls, &nls, &lcap, proc);
+		if (*lslot && now - *lslot < LEARN_COOLDOWN_MS)
 			continue;
-		int found = 0;
-		for (size_t i = 0; i < ncs; i++)
-			if (!strcmp(cs[i].pkg, base)) {
-				found = 1;
-				break;
-			}
-		if (!found) {
-			if (ncs == ccap) {
-				ccap = ccap ? ccap * 2 : 32;
-				cs = xrealloc(cs, ccap * sizeof(*cs));
-			}
-			cs[ncs].pkg = xstrdup(base);
-			cs[ncs].last_ms = now;
-			ncs++;
-		}
+		*lslot = now;
 
 		pid_t pid = fork();
 		if (pid == 0) {
@@ -1153,13 +1319,28 @@ static int cmd_daemon(int argc, char **argv)
 				dup2(fd, 2);
 				close(fd);
 			}
-			execl(self, self, "replay", base, (char *)NULL);
+			char dur[32];
+			snprintf(dur, sizeof dur, "%d", LEARN_DURATION_MS);
+			execl(self, self, "record", proc, dur, "--profile-dir", pdir,
+			      "--discard-weak", (char *)NULL);
 			_exit(127);
 		}
-		log_append("am_proc_start proc=%s base=%s replay_pid=%d", proc, base, (int)pid);
+		if (pid > 0) {
+			record_child = pid;
+			kid_add(&kids, &nk, &kcap, pid, 1);
+		}
+		log_append("auto-learn proc=%s uid=%ld hosting=%s record_pid=%d", proc, uid, htype, (int)pid);
 	}
 
 	pclose(fp);
+	while (nk) {
+		int st;
+		pid_t r = waitpid(kids[0].pid, &st, WNOHANG);
+		if (r == kids[0].pid || (r < 0 && errno == ECHILD))
+			kids[0] = kids[--nk];
+		else
+			break;
+	}
 	log_append("daemon stop");
 	return 0;
 }
@@ -1168,12 +1349,19 @@ static void usage(void)
 {
 	printf("io_prefetch - cold-start I/O record + io_uring prefetch engine\n"
 	       "usage:\n"
-	       "  io_prefetch record <pkg> [duration_ms]   record a cold-start profile (default 4000 ms)\n"
+	       "  io_prefetch record <pkg> [duration_ms] [--profile-dir <d>] [--discard-weak]\n"
 	       "  io_prefetch replay <pkg>                 replay <pkg>.prof via io_uring fadvise\n"
-	       "  io_prefetch daemon [--profile-dir <d>]   watch am_proc_start and auto-replay\n"
+	       "  io_prefetch daemon [--profile-dir <d>] [--auto-learn]\n"
+	       "                                             watch am_proc_start, auto-replay known\n"
+	       "                                             profiles, auto-record new user apps\n"
 	       "  io_prefetch confirm                      io_uring self check\n"
 	       "  io_prefetch --help                       this text\n"
-	       "paths: profiles=%s log=%s\n", PROF_DIR, LOGFILE);
+	       "auto-learn: uid>=%d, hostingType contains activity, no ':' in process name,\n"
+	       "            single record child, <%d profiles, %d s per-package cooldown,\n"
+	       "            discard profiles under %lu MiB or %d extents\n"
+	       "paths: profiles=%s log=%s\n",
+	       LEARN_UID_MIN, LEARN_MAX_PROFILES, LEARN_COOLDOWN_MS / 1000,
+	       LEARN_MIN_BYTES >> 20, LEARN_MIN_EXTENTS, PROF_DIR, LOGFILE);
 }
 
 int main(int argc, char **argv)

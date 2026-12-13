@@ -1,26 +1,34 @@
 From 0000000000000000000000000000000000000008 Mon Sep 17 00:00:01 2001
 From: whats_up <123578293+walunt236@users.noreply.github.com>
-Date: Sun, 13 Dec 2026 16:55:00 +0800
+Date: Sun, 13 Dec 2026 17:40:00 +0800
 Subject: [PATCH] mm/damon: start reclaim and lru_sort by default
 
-面向 16–24 GB 手机 + memcomp：damon_reclaim 与 damon_lru_sort 的 enabled 默认改为 true，开机即拉起
-kdamond，把真冷页在内存压力到来前交给回收/memcomp。两者的其余参数仍是 module_param，
-/sys/module/damon_reclaim/parameters/ 与 /sys/module/damon_lru_sort/parameters/ 下随时可写 N 关闭或调参。
+面向 16–24 GB 手机 + memcomp：damon_reclaim 与 damon_lru_sort 的 enabled 默认改为 true，并把两者的
+initcall 从 module_init(device_initcall) 推到 late_initcall，同时把 damon_start() 的 exclusive 参数从
+true 改成 false。
 
-保留上游默认值（对手机已是低开销）：min_age / cold_min_age 120 s；quota_ms 10 ms（单核上限 <1%）、
-quota_sz 128 MiB；reclaim 的 wmarks 500/400/200（空闲率 20–50% 区间工作，<20% 让位给 kswapd）、
-lru_sort 的 wmarks 200/150/50（5–20% 区间才排序 LRU）。未给 monitor_region_start/end 时
-damon_set_region_biggest_system_ram_default() 取最大 System RAM，init 不会走 EINVAL。
-需 CONFIG_DAMON_RECLAIM=y / CONFIG_DAMON_LRU_SORT=y（gki_defconfig 只有 CONFIG_DAMON=y）。
+真机（2dfa1d2，6.18.67）实测：开机后两个模块都是 enabled=N / kdamond_pid=-1 / 无 kdamond 线程，但手动
+echo Y 到 damon_reclaim 立即成功（rc=0、kdamond_pid 非 0、[kdamond.0] 线程出现），说明默认值本身没问题，
+失败点在开机早期的 init 时机（device_initcall 期 damon 上下文/参数提交所需的分配与子系统尚未完全就绪，
+init 失败后 if (err && enabled) enabled = false 会静默关掉，内建 initcall 失败默认不打印）。
+
+另一处实测：reclaim 在跑时对 damon_lru_sort 写 Y 返回 rc=1（-EBUSY）——damon_start(ctx, 1, true) 是排他
+的，同一时刻只允许一个 exclusive 上下文。0008 想同时提供 20–50%（reclaim）与 5–20%（lru_sort）两层，
+必须用非排他启动，否则第二个永远起不来且会被重置成 enabled=false。
+
+其余参数保持上游低开销默认：min_age / cold_min_age 120 s；quota_ms 10 ms（单核上限 <1%）、
+quota_sz 128 MiB；reclaim wmarks 500/400/200、lru_sort wmarks 200/150/50。未给 monitor_region_start/end 时
+damon_set_region_biggest_system_ram_default() 取最大 System RAM。需 CONFIG_DAMON_RECLAIM=y /
+CONFIG_DAMON_LRU_SORT=y（gki_defconfig 只有 CONFIG_DAMON=y，perf/gki.conf 打开这两个）。
 
 Signed-off-by: whats_up <123578293+walunt236@users.noreply.github.com>
 ---
- mm/damon/lru_sort.c | 4 ++--
- mm/damon/reclaim.c  | 4 ++--
- 2 files changed, 4 insertions(+), 4 deletions(-)
+ mm/damon/lru_sort.c | 8 ++++----
+ mm/damon/reclaim.c  | 8 ++++----
+ 2 files changed, 8 insertions(+), 8 deletions(-)
 
 diff --git a/mm/damon/lru_sort.c b/mm/damon/lru_sort.c
-index 9bf4662..35f2423 100644
+index 9bf4662..3890075 100644
 --- a/mm/damon/lru_sort.c
 +++ b/mm/damon/lru_sort.c
 @@ -27,7 +27,7 @@
@@ -32,6 +40,15 @@ index 9bf4662..35f2423 100644
  
  /*
   * Make DAMON_LRU_SORT reads the input parameters again, except ``enabled``.
+@@ -286,7 +286,7 @@ static int damon_lru_sort_turn(bool on)
+ 	if (err)
+ 		return err;
+ 
+-	err = damon_start(&ctx, 1, true);
++	err = damon_start(&ctx, 1, false);
+ 	if (err)
+ 		return err;
+ 	return damon_call(ctx, &call_control);
 @@ -359,7 +359,7 @@ static const struct kernel_param_ops enabled_param_ops = {
  
  module_param_cb(enabled, &enabled_param_ops, &enabled, 0600);
@@ -41,8 +58,14 @@ index 9bf4662..35f2423 100644
  
  static int damon_lru_sort_kdamond_pid_store(const char *val,
  		const struct kernel_param *kp)
+@@ -421,4 +421,4 @@ static int __init damon_lru_sort_init(void)
+ 	return err;
+ }
+ 
+-module_init(damon_lru_sort_init);
++late_initcall(damon_lru_sort_init);
 diff --git a/mm/damon/reclaim.c b/mm/damon/reclaim.c
-index 48225eb..9086e88 100644
+index 48225eb..8f1d14e 100644
 --- a/mm/damon/reclaim.c
 +++ b/mm/damon/reclaim.c
 @@ -27,7 +27,7 @@
@@ -54,6 +77,15 @@ index 48225eb..9086e88 100644
  
  /*
   * Make DAMON_RECLAIM reads the input parameters again, except ``enabled``.
+@@ -290,7 +290,7 @@ static int damon_reclaim_turn(bool on)
+ 	if (err)
+ 		return err;
+ 
+-	err = damon_start(&ctx, 1, true);
++	err = damon_start(&ctx, 1, false);
+ 	if (err)
+ 		return err;
+ 	return damon_call(ctx, &call_control);
 @@ -363,7 +363,7 @@ static const struct kernel_param_ops enabled_param_ops = {
  
  module_param_cb(enabled, &enabled_param_ops, &enabled, 0600);
@@ -63,6 +95,9 @@ index 48225eb..9086e88 100644
  
  static int damon_reclaim_kdamond_pid_store(const char *val,
  		const struct kernel_param *kp)
--- 
-2.43.0
-
+@@ -425,4 +425,4 @@ static int __init damon_reclaim_init(void)
+ 	return err;
+ }
+ 
+-module_init(damon_reclaim_init);
++late_initcall(damon_reclaim_init);

@@ -1,0 +1,44 @@
+From a67fe41e214fcfd8b66dfb73d3abe4b7a4b3751d Mon Sep 17 00:00:01 2001
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 15:20:00 +0800
+Subject: [PATCH] mm/rmap: support batched unmapping for file large folios
+
+Backport of upstream a67fe41e214fcfd8b66dfb73d3abe4b7a4b3751d (Baolin Wang, v7.0). 放开文件大 folio 的批量 unmap，并按 nr_pages 扣减文件页计数。
+
+Signed-off-by: whats_up <123578293+walunt236@users.noreply.github.com>
+---
+ mm/rmap.c | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/mm/rmap.c b/mm/rmap.c
+index 7be317cb3ee7..92ca9db68f58 100644
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -1859,12 +1859,16 @@ static inline unsigned int folio_unmap_p
+ 	end_addr = pte_table_clamped_end(addr, vma->vm_end);
+ 	max_nr = (end_addr - addr) >> PAGE_SHIFT;
+ 
+-	/* We only support lazyfree batching for now ... */
+-	if (!folio_test_anon(folio) || folio_test_swapbacked(folio))
++	/* We only support lazyfree or file folios batching for now ... */
++	if (folio_test_anon(folio) && folio_test_swapbacked(folio))
+ 		return 1;
++
+ 	if (pte_unused(pte))
+ 		return 1;
+ 
++	if (userfaultfd_wp(vma))
++		return 1;
++
+ 	/*
+ 	 * If unmap fails, we need to restore the ptes. To avoid accidentally
+ 	 * upgrading write permissions for ptes that were not originally
+@@ -2229,7 +2233,7 @@ static bool try_to_unmap_one(struct foli
+ 			 *
+ 			 * See Documentation/mm/mmu_notifier.rst
+ 			 */
+-			dec_mm_counter(mm, mm_counter_file(folio));
++			add_mm_counter(mm, mm_counter_file(folio), -nr_pages);
+ 		}
+ discard:
+ 		if (unlikely(folio_test_hugetlb(folio))) {

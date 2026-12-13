@@ -4,7 +4,7 @@ tools/prep_common.sh with OP13_PERF=1 (its configuration: perf/gki.conf, tools/c
 From walunt236/op13_kernel_6.18 (opt/apply_inject.py), on 6.18.67:
 
 - ADIOS (I/O scheduler) and BBRv3 (TCP congestion control), perf/patches
-- code generation for the OnePlus 13's Oryon cores (-mtune=oryon-1, armv8.6-a), -O3 on the hot
+- code generation for the OnePlus 13's Oryon cores (-mcpu=oryon-1), -O3 on the hot
   paths of the kernel and of 17 vendor modules, 16-byte function alignment, AutoFDO without
   machine-function splitting (not the fork's ThinLTO: GitHub's runner ran out of memory linking it)
 - LZ4 decompression with NEON (EROFS, zram), perf/lz4armv8.S
@@ -77,7 +77,7 @@ O3 = "-O3 -mno-global-merge"	# LLVM's GlobalMerge at -O3 breaks the per-CPU vari
 
 
 def codegen():
-    tune = ("-mtune=oryon-1 -march=armv8.6-a+crc+lse+rcpc+rng+ssbs -fno-semantic-interposition "
+    tune = ("-mcpu=oryon-1 -Xclang -target-feature -Xclang -spe -fno-semantic-interposition "
             "-fno-math-errno -falign-loops=32 -mllvm -enable-ext-tsp-block-placement=1 "
             "-mllvm -inline-threshold=300 -mllvm -inlinehint-threshold=500 -mllvm -unroll-threshold=300 "
             "-mllvm -partial-unrolling-threshold=16 -mllvm -enable-load-pre -mllvm -enable-constraint-elimination "
@@ -90,9 +90,20 @@ def codegen():
     if not polly:
         print("perf_tune: the compiler has no Polly: its loop optimisations left out")
     # arch/arm64/Makefile: for the kernel and every module built against it
-    edit("arch/arm64/Makefile", "CC_FLAGS_NO_FPU\t:= -mgeneral-regs-only\n",
-         "CC_FLAGS_NO_FPU\t:= -mgeneral-regs-only\n# op13 perf: Oryon (tools/perf_tune.py)\n"
-         f"KBUILD_CFLAGS += {tune}\n", done="# op13 perf: Oryon")
+    rel = "arch/arm64/Makefile"
+    block = "# op13 perf: Oryon (tools/perf_tune.py)\n"
+    new = block + f"KBUILD_CFLAGS += {tune}\n"
+    t = read(rel)
+    if new not in t:
+        old = re.search(r"^# op13 perf: Oryon[^\n]*\nKBUILD_CFLAGS \+= [^\n]*\n", t, re.M)
+        base = "CC_FLAGS_NO_FPU\t:= -mgeneral-regs-only\n"
+        if old:
+            t = t[:old.start()] + new + t[old.end():]
+        elif t.count(base) == 1:
+            t = t.replace(base, base + new, 1)
+        else:
+            sys.exit(f"perf_tune: {rel}: anchor found {t.count(base)} times: {base!r}")
+        write(rel, t)
 
     # -O3 on the hot paths (per object, or the whole directory)
     o3 = {

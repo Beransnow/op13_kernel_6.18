@@ -46,6 +46,18 @@ on:
         description: '把 96 MiB 直刷镜像也传进 artifact（上行约 85 KB/s，多 5~10 分钟）；不勾时镜像在编译机 out-runs/，scp 取'
         type: boolean
         default: false
+      pgo:
+        description: '插桩 PGO（opt/pgo.py）：off=不用；gen=CONFIG_PGO_CLANG 收集 /proc/pgo_profraw；use=用 pgo_profile 的 .profdata（-fprofile-use）'
+        type: choice
+        options:
+          - off
+          - gen
+          - use
+        default: off
+      pgo_profile:
+        description: 'use 模式读取的合并 profile（llvm-profdata merge 产物）'
+        type: string
+        default: '/home/dev/k618/pgo/vmlinux.profdata'
 
 concurrency:
   group: kbuild-618
@@ -71,6 +83,9 @@ jobs:
       KERNEL_SUFFIX: ${{ inputs.kernel_suffix || 'oneplus13-4k-aosp17' }}
       # memcomp（opt/memcomp）：opt/apply.sh 打补丁、并入 opt/memcomp/gki.conf 与 opt/memcomp/mods-drop.txt
       OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
+      # 插桩 PGO（opt/pgo.py，tools/config_gki.sh 注入开关）：gen 收集、use 反馈
+      OP13_PGO: ${{ inputs.pgo }}
+      OP13_PGO_PROFILE: ${{ inputs.pgo_profile }}
     steps:
       # clean: false —— 保留热工作区里的 src/、ref_8550/ 与 out/
       - uses: actions/checkout@v4

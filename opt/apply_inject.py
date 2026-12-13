@@ -72,6 +72,12 @@ OP13_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # memcomp（workflow 的 memcomp 输入）：opt/memcomp/gki.conf 一起生效、一起核对
 OP13_FORK_CONF=("$OP13_ROOT/opt/gki.conf")
 [ "${OP13_MEMCOMP:-0}" = 1 ] && OP13_FORK_CONF+=("$OP13_ROOT/opt/memcomp/gki.conf")
+# 插桩 PGO（workflow 的 pgo 输入）：gen 打开 CONFIG_PGO_CLANG（-fprofile-generate 收集计数），
+# use 关掉插桩、由 opt/pgo.py 注入 -fprofile-use；两种模式都关 AutoFDO，避免两套 profile 打架
+case "${OP13_PGO:-off}" in
+gen) printf -- '-e PGO_CLANG\n-d AUTOFDO_CLANG\n' > "$O/../pgo-gki.conf"; OP13_FORK_CONF+=("$O/../pgo-gki.conf") ;;
+use) printf -- '-d PGO_CLANG\n-d AUTOFDO_CLANG\n' > "$O/../pgo-gki.conf"; OP13_FORK_CONF+=("$O/../pgo-gki.conf") ;;
+esac
 OP13_FORK_SW=$(cat "${OP13_FORK_CONF[@]}" | grep -vE '^[[:space:]]*(#|$)' | tr '\n' ' ')
 [ -n "$OP13_FORK_SW" ] && $C/scripts/config --file "$O/.config" $OP13_FORK_SW
 '''
@@ -111,6 +117,11 @@ if [ "${PERF:-1}" = 1 ] && ls "$ROOT"/opt/patches/*.patch >/dev/null 2>&1; then
 		git -C "$C" apply "$p" || { echo "patches: $(basename "$p") does not apply"; exit 1; }
 	done
 	echo "patches: $(ls "$ROOT"/opt/patches/*.patch | wc -l) patches applied to src/common"
+fi
+# ---- op13 fork: 插桩 PGO 的 use 侧（opt/pgo.py：-fprofile-use 与函数分裂，仅内核本身）----
+# 必须在 thinlto.py 之后：两者都改顶层 Makefile，pgo.py 追加在文件末尾的 ifndef KBUILD_EXTMOD 里
+if [ "${OP13_PGO:-off}" = use ]; then
+	python3 -I "$ROOT/opt/pgo.py" "$C" || exit 1
 fi
 # ---- op13 fork: 对 GKI 源码的小修改（opt/common_fix.py）----
 python3 -I "$ROOT/opt/common_fix.py" "$C"
@@ -322,6 +333,15 @@ def patch_env_sh():
         print("[opt] env.sh: KBUILD_BUILD_HOST/USER -> ubuntu-build/OnePlus")
     elif new_id not in s:
         raise SystemExit("[opt] env.sh: 未找到 KBUILD_BUILD_HOST/USER 行")
+    afdo = 'if [ "${OP13_PERF:-1}" = 1 ]; then AFDO=(CLANG_AUTOFDO_PROFILE="$ROOT/perf/kernel.afdo"); fi'
+    pgo = ('# op13 fork: 插桩 PGO（workflow 的 pgo 输入）：gen/use 都不用 AutoFDO 的 kernel.afdo\n'
+           'if [ "${OP13_PGO:-off}" != off ]; then AFDO=(); fi\n')
+    if "op13 fork: 插桩 PGO" not in s:
+        if afdo not in s:
+            raise SystemExit("[opt] env.sh: 未找到 AFDO 行")
+        s = s.replace(afdo, afdo + "\n" + pgo, 1)
+        changed = True
+        print("[opt] env.sh: PGO 模式清空 AutoFDO 的 AFDO")
     if changed:
         write(rel, s)
 

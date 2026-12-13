@@ -1,0 +1,597 @@
+From 0000000000000000000000000000000000000001 Mon Sep 17 00:00:00 2001
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Date: Sat, 13 Dec 2026 21:40:00 +0800
+Subject: [PATCH] pgo: add LLVM 22 instrumented PGO (profraw v10)
+
+Clang's instrumentation based PGO for the kernel image: CONFIG_PGO_CLANG
+compiles every kernel object (never an external module) with
+-fprofile-generate and -mllvm -disable-vp=true, and kernel/pgo/ exposes the
+collected counters as an LLVM raw profile through /proc/pgo_profraw
+(v10 header with 64-byte data records re-pointed at the counters and the
+compiler's __llvm_prf_names blob copied verbatim) plus /proc/pgo_reset to
+zero them. kernel/pgo/instrument.c provides the runtime symbols
+libclang_rt.profile would normally supply.
+
+The __llvm_prf_* sections are kept by the linker script. Early and
+separate-address-space code (vdso, pi, kvm hyp, efi stub, head,
+idreg-override, kaslr, kasan_init) opts out with PGO_PROFILE := n.
+
+The raw format was checked against LLVM 22.1.2 (InstrProfData.inc: version
+10, 128-byte header, 64-byte data record, alignment 8) and the emitted
+profile merges with llvm-profdata.
+---
+
+diff --git a/arch/Kconfig b/arch/Kconfig
+index 5471f7e..6cfb0be 100644
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -882,6 +882,23 @@ config AUTOFDO_CLANG
+ 
+ 	  If unsure, say N.
+ 
++config ARCH_SUPPORTS_PGO_CLANG
++	bool
++
++config PGO_CLANG
++	bool "Enable Clang's instrumented PGO build"
++	depends on CC_IS_CLANG
++	depends on ARCH_SUPPORTS_PGO_CLANG
++	depends on !AUTOFDO_CLANG
++	help
++	  Build the kernel with Clang's instrumentation-based PGO: every kernel
++	  object (but never an external module) is compiled with
++	  -fprofile-generate, and the collected counters are exported through
++	  /proc/pgo_profraw as an LLVM raw profile (v10) that a later build can
++	  feed back with -fprofile-use=<merged profile>.
++
++	  If unsure, say N.
++
+ config PROPELLER_CLANG
+ 	bool "Enable Clang's Propeller build"
+ 	depends on CC_IS_CLANG && CLANG_VERSION >= 190000
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index b1acfae..92716ed 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -30,6 +30,7 @@ config ARM64
+ 	select ARCH_HAS_FAST_MULTIPLIER
+ 	select ARCH_HAS_FORTIFY_SOURCE
+ 	select ARCH_HAS_GCOV_PROFILE_ALL
++	select ARCH_SUPPORTS_PGO_CLANG
+ 	select ARCH_HAS_GIGANTIC_PAGE
+ 	select ARCH_HAS_KCOV
+ 	select ARCH_HAS_KERNEL_FPU_SUPPORT if KERNEL_MODE_NEON
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+index 0be75a2..972959f 100644
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -91,3 +91,8 @@ subdir- += vdso vdso32
+ # op13 perf: -O3 (tools/perf_tune.py)
+ CFLAGS_syscall.o += -O3 -mno-global-merge
+ CFLAGS_ptrace.o += -O3 -mno-global-merge
++
++# Clang PGO: early boot code that runs before the PGO runtime is usable
++PGO_PROFILE_head.o := n
++PGO_PROFILE_idreg-override.o := n
++PGO_PROFILE_kaslr.o := n
+diff --git a/arch/arm64/kernel/pi/Makefile b/arch/arm64/kernel/pi/Makefile
+index 96243c2..d2063a7 100644
+--- a/arch/arm64/kernel/pi/Makefile
++++ b/arch/arm64/kernel/pi/Makefile
+@@ -43,3 +43,6 @@ obj-$(CONFIG_RELOCATABLE)		+= relocate.pi.o
+ obj-$(CONFIG_RANDOMIZE_BASE)		+= kaslr_early.pi.o
+ obj-$(CONFIG_UNWIND_PATCH_PAC_INTO_SCS)	+= patch-scs.pi.o
+ targets					:= $(patsubst %.pi.o,%.o,$(obj-y))
++
++# Clang PGO: identity-mapped early boot
++PGO_PROFILE := n
+diff --git a/arch/arm64/kernel/vdso/Makefile b/arch/arm64/kernel/vdso/Makefile
+index f6619e1..8a07983 100644
+--- a/arch/arm64/kernel/vdso/Makefile
++++ b/arch/arm64/kernel/vdso/Makefile
+@@ -80,3 +80,6 @@ include/generated/vdso-offsets.h: $(obj)/vdso.so.dbg FORCE
+ # Actual build commands
+ quiet_cmd_vdsold_and_vdso_check = LD      $@
+       cmd_vdsold_and_vdso_check = $(cmd_ld); $(cmd_vdso_check)
++
++# Clang PGO: user-space image
++PGO_PROFILE := n
+diff --git a/arch/arm64/kernel/vdso32/Makefile b/arch/arm64/kernel/vdso32/Makefile
+index 1b3b1c7..21b2966 100644
+--- a/arch/arm64/kernel/vdso32/Makefile
++++ b/arch/arm64/kernel/vdso32/Makefile
+@@ -155,3 +155,6 @@ quiet_cmd_vdsoas = AS32    $@
+ 
+ quiet_cmd_vdsomunge = MUNGE   $@
+       cmd_vdsomunge = $(obj)/$(munge) $< $@
++
++# Clang PGO: user-space image
++PGO_PROFILE := n
+diff --git a/arch/arm64/kernel/vmlinux.lds.S b/arch/arm64/kernel/vmlinux.lds.S
+index 5bdfbdb..95ba101 100644
+--- a/arch/arm64/kernel/vmlinux.lds.S
++++ b/arch/arm64/kernel/vmlinux.lds.S
+@@ -215,6 +215,10 @@ SECTIONS
+ 	/* everything from this point to __init_begin will be marked RO NX */
+ 	RO_DATA(PAGE_SIZE)
+ 
++#ifdef CONFIG_PGO_CLANG
++	PGO_RODATA(8)
++#endif
++
+ 	HYPERVISOR_RODATA_SECTIONS
+ 
+ 	.got : { *(.got) }
+@@ -332,6 +336,10 @@ SECTIONS
+ 	_sdata = .;
+ 	RW_DATA(L1_CACHE_BYTES, PAGE_SIZE, THREAD_ALIGN)
+ 
++#ifdef CONFIG_PGO_CLANG
++	PGO_DATA(L1_CACHE_BYTES)
++#endif
++
+ 	HYPERVISOR_DATA_SECTION
+ 
+ 	/*
+diff --git a/arch/arm64/kvm/hyp/nvhe/Makefile b/arch/arm64/kvm/hyp/nvhe/Makefile
+index 423d5fd..0b7c000 100644
+--- a/arch/arm64/kvm/hyp/nvhe/Makefile
++++ b/arch/arm64/kvm/hyp/nvhe/Makefile
+@@ -59,3 +59,6 @@ UBSAN_SANITIZE := y
+ # Always use brk and not hooks
+ ccflags-y += $(CFLAGS_UBSAN_TRAP)
+ endif
++
++# Clang PGO: EL2 execution environment
++PGO_PROFILE := n
+diff --git a/arch/arm64/kvm/hyp/vhe/Makefile b/arch/arm64/kvm/hyp/vhe/Makefile
+index afc4aed..fc64388 100644
+--- a/arch/arm64/kvm/hyp/vhe/Makefile
++++ b/arch/arm64/kvm/hyp/vhe/Makefile
+@@ -11,3 +11,6 @@ CFLAGS_switch.o += -Wno-override-init
+ obj-y := timer-sr.o sysreg-sr.o debug-sr.o switch.o tlb.o
+ obj-y += ../vgic-v3-sr.o ../aarch32.o ../vgic-v2-cpuif-proxy.o ../entry.o \
+ 	 ../fpsimd.o ../hyp-entry.o ../exception.o
++
++# Clang PGO: EL2 execution environment
++PGO_PROFILE := n
+diff --git a/arch/arm64/mm/Makefile b/arch/arm64/mm/Makefile
+index e7f782e..b9f15c7 100644
+--- a/arch/arm64/mm/Makefile
++++ b/arch/arm64/mm/Makefile
+@@ -18,3 +18,6 @@ obj-$(CONFIG_KASAN)		+= kasan_init.o
+ KASAN_SANITIZE_kasan_init.o	:= n
+ # op13 perf: -O3 (tools/perf_tune.py)
+ CFLAGS_fault.o += -O3 -mno-global-merge
++
++# Clang PGO: KASAN init runs too early
++PGO_PROFILE_kasan_init.o := n
+diff --git a/drivers/firmware/efi/libstub/Makefile b/drivers/firmware/efi/libstub/Makefile
+index c532ba5..411c6ba 100644
+--- a/drivers/firmware/efi/libstub/Makefile
++++ b/drivers/firmware/efi/libstub/Makefile
+@@ -170,3 +170,6 @@ quiet_cmd_stubcopy = STUBCPY $@
+ 		/bin/false;						\
+ 	fi;								\
+ 	$(OBJCOPY) $(STUBCOPY_FLAGS-y) $< $@
++
++# Clang PGO: firmware stub, independent address space
++PGO_PROFILE := n
+diff --git a/include/asm-generic/vmlinux.lds.h b/include/asm-generic/vmlinux.lds.h
+index 55b94bd..78ebf78 100644
+--- a/include/asm-generic/vmlinux.lds.h
++++ b/include/asm-generic/vmlinux.lds.h
+@@ -1162,3 +1162,11 @@
+ 	BSS(bss_align)							\
+ 	. = ALIGN(stop_align);						\
+ 	__bss_stop = .;
++
++/*
++ * Clang instrumented PGO sections (CONFIG_PGO_CLANG). The runtime finds them
++ * through the __start/__stop symbols, so they must survive --gc-sections.
++ */
++#define PGO_DATA(align)								. = ALIGN(align);							__start___llvm_prf_data = .;						KEEP(*(__llvm_prf_data))						__stop___llvm_prf_data = .;						__start___llvm_prf_cnts = .;						KEEP(*(__llvm_prf_cnts))						__stop___llvm_prf_cnts = .;						__start___llvm_prf_bits = .;						KEEP(*(__llvm_prf_bits))						__stop___llvm_prf_bits = .;
++
++#define PGO_RODATA(align)							. = ALIGN(align);							__start___llvm_prf_names = .;						KEEP(*(__llvm_prf_names))						__stop___llvm_prf_names = .;						__start___llvm_prf_vnds = .;						KEEP(*(__llvm_prf_vnds))						__stop___llvm_prf_vnds = .;
+diff --git a/kernel/Makefile b/kernel/Makefile
+index 91bc644..e7de1af 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -13,6 +13,7 @@ obj-y     = fork.o exec_domain.o panic.o \
+ 	    async.o range.o smpboot.o ucount.o regset.o ksyms_common.o
+ 
+ obj-$(CONFIG_MULTIUSER) += groups.o
++obj-$(CONFIG_PGO_CLANG) += pgo/
+ obj-$(CONFIG_VHOST_TASK) += vhost_task.o
+ 
+ ifdef CONFIG_FUNCTION_TRACER
+diff --git a/kernel/pgo/Kconfig b/kernel/pgo/Kconfig
+new file mode 100644
+index 0000000..92fc8d5
+--- /dev/null
++++ b/kernel/pgo/Kconfig
+@@ -0,0 +1,14 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config PGO_CLANG
++	bool "Enable Clang's instrumented PGO build"
++	depends on CC_IS_CLANG
++	depends on ARCH_SUPPORTS_PGO_CLANG
++	depends on !AUTOFDO_CLANG
++	help
++	  Build the kernel with Clang's instrumentation-based Profile Guided
++	  Optimization. Every kernel object (never an external module) gets
++	  -fprofile-generate, the collected counters are exported through
++	  /proc/pgo_profraw as a raw LLVM profile (v10), and a later build with
++	  CONFIG_PGO_CLANG=n and -fprofile-use=<merged profile> can use it.
++
++	  Say N unless you are producing a profile for a follow-up build.
+diff --git a/kernel/pgo/Makefile b/kernel/pgo/Makefile
+new file mode 100644
+index 0000000..d0333f6
+--- /dev/null
++++ b/kernel/pgo/Makefile
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++# The runtime must never instrument itself.
++PGO_PROFILE := n
++
++obj-y += instrument.o
++obj-y += fs.o
+diff --git a/kernel/pgo/fs.c b/kernel/pgo/fs.c
+new file mode 100644
+index 0000000..8e51f8a
+--- /dev/null
++++ b/kernel/pgo/fs.c
+@@ -0,0 +1,175 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * /proc/pgo_profraw: the LLVM raw instrumented profile (profraw v10) of the
++ * running kernel, assembled from the __llvm_prf_* sections Clang emitted.
++ * /proc/pgo_reset: zero the counters so a new profile can be collected.
++ *
++ * The raw file is laid out exactly as LLVM's RawInstrProfReader expects:
++ *
++ *   header | data records | counters | bitmaps | names | vtable names
++ *
++ * and every data record is re-pointed into this snapshot: counter_ptr and
++ * bitmap_ptr become byte offsets, with counters_delta/bitmap_delta left at 0.
++ */
++#define pr_fmt(fmt) "pgo: " fmt
++
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/mm.h>
++#include <linux/proc_fs.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/vmalloc.h>
++
++#include "pgo.h"
++
++#define PGO_ALIGN(x)		ALIGN(x, 8)
++
++struct pgo_buffer {
++	char *data;
++	size_t size;
++};
++
++static int pgo_build(struct pgo_buffer *buf)
++{
++	const size_t data_size = pgo_prf_data_size();
++	const size_t cnts_size = pgo_prf_cnts_size();
++	const size_t bits_size = pgo_prf_bits_size();
++	const size_t names_size = pgo_prf_names_size();
++	const size_t pad_bits = PGO_ALIGN(bits_size) - bits_size;
++	const unsigned int num_data = data_size / sizeof(struct llvm_prf_data);
++	const size_t unaligned = sizeof(struct llvm_prf_header) + data_size +
++				 cnts_size + pad_bits + names_size;
++	const size_t size = PGO_ALIGN(unaligned);
++	struct llvm_prf_header *h;
++	struct llvm_prf_data *rec;
++	size_t off;
++	unsigned int i;
++	u64 counter_off = 0;
++	u64 bitmap_off = 0;
++
++	buf->data = vmalloc(size);
++	if (!buf->data)
++		return -ENOMEM;
++	memset(buf->data, 0, size);
++	buf->size = size;
++
++	h = (struct llvm_prf_header *)buf->data;
++	h->magic = PGO_RAW_MAGIC_64;
++	h->version = PGO_RAW_VERSION_IR;
++	h->num_data = num_data;
++	h->num_counters = cnts_size / sizeof(u64);
++	h->num_bitmap_bytes = bits_size;
++	h->padding_bytes_after_bitmap_bytes = pad_bits;
++	h->names_size = names_size;
++	h->value_kind_last = PGO_VALUE_KIND_LAST;
++
++	off = sizeof(*h);
++	memcpy(buf->data + off, __start___llvm_prf_data, data_size);
++	for (i = 0; i < num_data; i++) {
++		rec = (struct llvm_prf_data *)(buf->data + off +
++					       i * sizeof(*rec));
++		/*
++		 * The reader advances CountersDelta/BitmapDelta by
++		 * sizeof(*rec) per record, so a plain byte offset is stored
++		 * relative to the record itself.
++		 */
++		rec->counter_ptr = (s64)counter_off - (s64)i * sizeof(*rec);
++		counter_off += (u64)rec->num_counters * sizeof(u64);
++		rec->bitmap_ptr = (s64)bitmap_off - (s64)i * sizeof(*rec);
++		bitmap_off += rec->num_bitmap_bytes;
++	}
++	off += data_size;
++
++	memcpy(buf->data + off, __start___llvm_prf_cnts, cnts_size);
++	off += cnts_size;
++
++	if (bits_size)
++		memcpy(buf->data + off, __start___llvm_prf_bits, bits_size);
++	off += bits_size + pad_bits;
++
++	if (names_size)
++		memcpy(buf->data + off, __start___llvm_prf_names, names_size);
++
++	return 0;
++}
++
++static void pgo_free(struct pgo_buffer *buf)
++{
++	vfree(buf->data);
++	kfree(buf);
++}
++
++static int pgo_profraw_open(struct inode *inode, struct file *file)
++{
++	struct pgo_buffer *buf;
++
++	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++	if (pgo_build(buf)) {
++		kfree(buf);
++		return -ENOMEM;
++	}
++	file->private_data = buf;
++	return 0;
++}
++
++static ssize_t pgo_profraw_read(struct file *file, char __user *ubuf,
++				size_t count, loff_t *ppos)
++{
++	struct pgo_buffer *buf = file->private_data;
++
++	if (*ppos >= buf->size)
++		return 0;
++	if (count > buf->size - *ppos)
++		count = buf->size - *ppos;
++	if (copy_to_user(ubuf, buf->data + *ppos, count))
++		return -EFAULT;
++	*ppos += count;
++	return count;
++}
++
++static int pgo_profraw_release(struct inode *inode, struct file *file)
++{
++	pgo_free(file->private_data);
++	return 0;
++}
++
++static const struct proc_ops pgo_profraw_proc_ops = {
++	.proc_open	= pgo_profraw_open,
++	.proc_read	= pgo_profraw_read,
++	.proc_release	= pgo_profraw_release,
++	.proc_lseek	= noop_llseek,
++};
++
++static ssize_t pgo_reset_write(struct file *file, const char __user *ubuf,
++			       size_t count, loff_t *ppos)
++{
++	memset(__start___llvm_prf_cnts, 0, pgo_prf_cnts_size());
++	if (pgo_prf_bits_size())
++		memset(__start___llvm_prf_bits, 0, pgo_prf_bits_size());
++	pr_info("counters reset\n");
++	return count;
++}
++
++static const struct proc_ops pgo_reset_proc_ops = {
++	.proc_write	= pgo_reset_write,
++	.proc_lseek	= noop_llseek,
++};
++
++static int __init pgo_init(void)
++{
++	if (!proc_create("pgo_profraw", 0400, NULL, &pgo_profraw_proc_ops))
++		return -ENOMEM;
++	if (!proc_create("pgo_reset", 0200, NULL, &pgo_reset_proc_ops))
++		return -ENOMEM;
++
++	pr_info("instrumented PGO: %u functions, %zu counters, %zu name bytes\n",
++		(unsigned int)(pgo_prf_data_size() / sizeof(struct llvm_prf_data)),
++		pgo_prf_cnts_size() / sizeof(u64), pgo_prf_names_size());
++	return 0;
++}
++late_initcall(pgo_init);
+diff --git a/kernel/pgo/instrument.c b/kernel/pgo/instrument.c
+new file mode 100644
+index 0000000..c9b15b8
+--- /dev/null
++++ b/kernel/pgo/instrument.c
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Minimal runtime for Clang's instrumented PGO.
++ *
++ * Instrumented objects are normally linked against libclang_rt.profile, which
++ * does not exist for the kernel. The counters themselves live in the
++ * __llvm_prf_cnts section and are exported by /proc/pgo_profraw, so only the
++ * symbols the instrumented code (or the linker) may reference have to be
++ * provided here.
++ */
++#include <linux/types.h>
++
++#include "pgo.h"
++
++/* Satisfies the reference the compiler emits when -fprofile-generate is used */
++int __llvm_profile_runtime = 0;
++
++/* Value profiling is disabled (-mllvm -disable-vp=true); keep the ABI symbols
++ * so an object built without that flag can still be linked. */
++void __llvm_profile_instrument_target(u64 target_value, void *data, u32 index)
++{
++}
++
++void __llvm_profile_instrument_memop(u64 target_value, void *data, u32 index)
++{
++}
++
++void __llvm_profile_register_function(void *data)
++{
++}
++
++void __llvm_profile_register_names_function(void *data)
++{
++}
+diff --git a/kernel/pgo/pgo.h b/kernel/pgo/pgo.h
+new file mode 100644
+index 0000000..c541bd7
+--- /dev/null
++++ b/kernel/pgo/pgo.h
+@@ -0,0 +1,85 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Layout of the LLVM raw instrumented profile (profraw v10) and the
++ * boundaries of the sections Clang emits. The numbers below were verified
++ * against LLVM 22.1.2 (InstrProfData.inc: INSTR_PROF_RAW_VERSION 10,
++ * INSTR_PROF_RAW_HEADER, INSTR_PROF_DATA, INSTR_PROF_DATA_ALIGNMENT 8).
++ */
++#ifndef _KERNEL_PGO_H
++#define _KERNEL_PGO_H
++
++#include <linux/types.h>
++
++#define PGO_RAW_MAGIC_64	0xff6c70726f667281ULL
++#define PGO_RAW_VERSION		10ULL
++/* bit 56 marks an IR-level (not frontend) instrumented profile */
++#define PGO_RAW_VERSION_IR	(PGO_RAW_VERSION | (1ULL << 56))
++#define PGO_VALUE_KIND_LAST	2
++
++/* 16 x u64, 128 bytes, in the order of INSTR_PROF_RAW_HEADER */
++struct llvm_prf_header {
++	u64 magic;
++	u64 version;
++	u64 binary_ids_size;
++	u64 num_data;
++	u64 padding_bytes_before_counters;
++	u64 num_counters;
++	u64 padding_bytes_after_counters;
++	u64 num_bitmap_bytes;
++	u64 padding_bytes_after_bitmap_bytes;
++	u64 names_size;
++	u64 counters_delta;
++	u64 bitmap_delta;
++	u64 names_delta;
++	u64 num_vtables;
++	u64 vnames_size;
++	u64 value_kind_last;
++};
++
++/* 64 bytes, 8 byte aligned; offsets match INSTR_PROF_DATA */
++struct llvm_prf_data {
++	u64 name_ref;			/* 0  */
++	u64 func_hash;			/* 8  */
++	s64 counter_ptr;		/* 16 */
++	s64 bitmap_ptr;			/* 24 */
++	u64 function_pointer;		/* 32 */
++	u64 values;			/* 40 */
++	u32 num_counters;		/* 48 */
++	u16 num_value_sites[3];		/* 52 */
++	u32 num_bitmap_bytes;		/* 60 */
++} __aligned(8);
++
++/* Minimal runtime symbols (kernel/pgo/instrument.c); declared here so the
++ * stub definitions do not trip -Wmissing-prototypes. */
++extern int __llvm_profile_runtime;
++void __llvm_profile_instrument_target(u64 target_value, void *data, u32 index);
++void __llvm_profile_instrument_memop(u64 target_value, void *data, u32 index);
++void __llvm_profile_register_function(void *data);
++void __llvm_profile_register_names_function(void *data);
++
++extern char __start___llvm_prf_cnts[], __stop___llvm_prf_cnts[];
++extern char __start___llvm_prf_data[], __stop___llvm_prf_data[];
++extern char __start___llvm_prf_names[], __stop___llvm_prf_names[];
++extern char __start___llvm_prf_bits[], __stop___llvm_prf_bits[];
++
++static inline size_t pgo_prf_cnts_size(void)
++{
++	return __stop___llvm_prf_cnts - __start___llvm_prf_cnts;
++}
++
++static inline size_t pgo_prf_data_size(void)
++{
++	return __stop___llvm_prf_data - __start___llvm_prf_data;
++}
++
++static inline size_t pgo_prf_names_size(void)
++{
++	return __stop___llvm_prf_names - __start___llvm_prf_names;
++}
++
++static inline size_t pgo_prf_bits_size(void)
++{
++	return __stop___llvm_prf_bits - __start___llvm_prf_bits;
++}
++
++#endif /* _KERNEL_PGO_H */
+diff --git a/scripts/Makefile.lib b/scripts/Makefile.lib
+index 9b8e2ec..176c40e 100644
+--- a/scripts/Makefile.lib
++++ b/scripts/Makefile.lib
+@@ -53,6 +53,18 @@ _c_flags += $(if $(patsubst n%,, \
+ 		$(CFLAGS_GCOV))
+ endif
+ 
++#
++# Enable Clang's instrumented PGO (CONFIG_PGO_CLANG) for kernel objects only:
++# external modules are built with KBUILD_EXTMOD set and never get the flags.
++# A file or directory opts out with PGO_PROFILE_obj.o := n / PGO_PROFILE := n.
++#
++ifeq ($(CONFIG_PGO_CLANG),y)
++ifndef KBUILD_EXTMOD
++include $(srctree)/scripts/Makefile.pgo
++_c_flags += $(if $(filter n,$(PGO_PROFILE_$(target-stem).o)$(PGO_PROFILE)),,$(CFLAGS_PGO_CLANG))
++endif
++endif
++
+ #
+ # Enable address sanitizer flags for kernel except some files or directories
+ # we don't want to check (depends on variables KASAN_SANITIZE_obj.o, KASAN_SANITIZE)
+diff --git a/scripts/Makefile.pgo b/scripts/Makefile.pgo
+new file mode 100644
+index 0000000..ac5796c
+--- /dev/null
++++ b/scripts/Makefile.pgo
+@@ -0,0 +1,16 @@
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# Compile flags for Clang's instrumented PGO (CONFIG_PGO_CLANG). Included from
++# scripts/Makefile.lib for kernel objects only: KBUILD_EXTMOD builds (the
++# vendor modules) never get these flags.
++#
++# -fprofile-update=atomic keeps concurrent counter updates from being lost.
++# -mllvm -disable-vp=true turns value profiling off: the indirect-call target
++# tables are what would otherwise pull in the whole libclang_rt.profile ABI.
++#
++# A file or directory opts out with PGO_PROFILE := n (or PGO_PROFILE_<name>.o := n),
++# the same shape as GCOV_PROFILE.
++
++ifdef CONFIG_PGO_CLANG
++CFLAGS_PGO_CLANG := -fprofile-generate -fprofile-update=atomic -mllvm -disable-vp=true
++endif

@@ -14,6 +14,7 @@ instead of failing the build with -Werror=unused-command-line-argument.
 import os
 import subprocess
 import sys
+import tempfile
 
 C = os.path.abspath(sys.argv[1])
 PROFILE = os.environ.get("OP13_PGO_PROFILE", "")
@@ -28,12 +29,32 @@ def clang_ok(*flags):
     return r.returncode == 0
 
 
-def lld_ok(flag):
-    try:
-        out = subprocess.run(["ld.lld", "--help"], capture_output=True, text=True)
-    except FileNotFoundError:
+def lld_lto_flag_ok(flag_args):
+    """Probe an LTO backend option by doing the real thing.
+
+    Compile a tiny ThinLTO bitcode object with clang and relink it with
+    "ld.lld -r <flag_args>". "ld.lld --help" only lists driver options, never
+    the LLVM backend options forwarded through -mllvm/-plugin-opt, so grepping
+    it always reported "no" for -split-machine-functions and the kernel link
+    silently lost the cold block splitting.
+    """
+    with tempfile.TemporaryDirectory(prefix="pgo-probe-") as tmp:
+        c_src = os.path.join(tmp, "probe.c")
+        obj = os.path.join(tmp, "probe.o")
+        out = os.path.join(tmp, "probe.split.o")
+        with open(c_src, "w") as f:
+            f.write("int pgo_probe(int x) { if (x > 0) return x + 1; return x - 1; }\n")
+        r = subprocess.run(["clang", "--target=aarch64-linux-gnu", "-O2",
+                            "-flto=thin", "-x", "c", "-c", c_src, "-o", obj],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            return False
+        r = subprocess.run(["ld.lld", "-m", "aarch64linux", "-r", *flag_args,
+                            obj, "-o", out], capture_output=True, text=True)
+    if r.returncode != 0:
         return False
-    return flag in (out.stdout + out.stderr)
+    err = (r.stdout + r.stderr).lower()
+    return not any(w in err for w in ("unknown", "unsupported", "error:"))
 
 
 def main():
@@ -56,9 +77,18 @@ def main():
         print("pgo: -fsplit-machine-functions: not accepted by clang, left out")
 
     ldflags = []
-    if lld_ok("split-machine-functions"):
-        # the split itself happens in the LTO backend; harmless without LTO
-        ldflags.append("-plugin-opt=-split-machine-functions")
+    # The split itself happens in the LTO backend, so the option has to reach
+    # ld.lld; both spellings are equivalent in LLVM 22, prefer the -mllvm one
+    # the rest of the fork's LTO flags use.
+    for flag_args in (["-mllvm", "-split-machine-functions"],
+                      ["-plugin-opt=-split-machine-functions"]):
+        if lld_lto_flag_ok(flag_args):
+            ldflags.append(" ".join(flag_args))
+            print("pgo: LTO backend split-machine-functions: accepted as '%s'"
+                  % " ".join(flag_args))
+            break
+    else:
+        print("pgo: LTO backend split-machine-functions: not accepted, left out")
 
     rel = "Makefile"
     t = open(os.path.join(C, rel), encoding="utf-8", errors="surrogateescape").read()

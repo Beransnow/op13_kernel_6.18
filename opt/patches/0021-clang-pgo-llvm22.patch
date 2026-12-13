@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000001 Mon Sep 17 00:00:00 2001
 From: whats_up <123578293+walunt236@users.noreply.github.com>
-Date: Sat, 13 Dec 2026 21:40:00 +0800
+Date: Sat, 13 Dec 2026 21:55:00 +0800
 Subject: [PATCH] pgo: add LLVM 22 instrumented PGO (profraw v10)
 
 Clang's instrumentation based PGO for the kernel image: CONFIG_PGO_CLANG
@@ -240,10 +240,10 @@ index 0000000..d0333f6
 +obj-y += fs.o
 diff --git a/kernel/pgo/fs.c b/kernel/pgo/fs.c
 new file mode 100644
-index 0000000..8e51f8a
+index 0000000..9f5f8b3
 --- /dev/null
 +++ b/kernel/pgo/fs.c
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,221 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * /proc/pgo_profraw: the LLVM raw instrumented profile (profraw v10) of the
@@ -278,6 +278,37 @@ index 0000000..8e51f8a
 +	size_t size;
 +};
 +
++/*
++ * Resolve one of the record-relative pointers the compiler leaves in
++ * __llvm_prf_data into an offset inside the raw profile. The reader expects
++ * CounterPtr/BitmapPtr to be relative to their own record (it advances the
++ * section delta by sizeof(record) per record), so the plain offset inside the
++ * section has sizeof(record) * i subtracted again.
++ *
++ * Using the section contents instead of assuming dense packing keeps every
++ * record pointed at its own counters when the linker inserts alignment padding
++ * or ThinLTO reorders the __llvm_prf_* inputs.
++ *
++ * Returns the value to store, or -ERANGE when it does not fit the section.
++ */
++static s64 pgo_record_offset(const struct llvm_prf_data *orig, unsigned int i,
++			     s64 rel, size_t len, char *begin, size_t section_size)
++{
++	s64 off;
++
++	if (rel == 0) {
++		pr_err("record %u: no offset recorded\n", i);
++		return -ERANGE;
++	}
++	off = (s64)((u64)(uintptr_t)&orig[i] + rel) - (s64)(uintptr_t)begin;
++	if (off < 0 || (size_t)off + len > section_size) {
++		pr_warn("record %u: offset %lld + %zu exceeds section %zu\n",
++			i, (long long)off, len, section_size);
++		return -ERANGE;
++	}
++	return off - (s64)i * (s64)sizeof(*orig);
++}
++
 +static int pgo_build(struct pgo_buffer *buf)
 +{
 +	const size_t data_size = pgo_prf_data_size();
@@ -289,12 +320,12 @@ index 0000000..8e51f8a
 +	const size_t unaligned = sizeof(struct llvm_prf_header) + data_size +
 +				 cnts_size + pad_bits + names_size;
 +	const size_t size = PGO_ALIGN(unaligned);
++	const struct llvm_prf_data *orig =
++		(const struct llvm_prf_data *)__start___llvm_prf_data;
 +	struct llvm_prf_header *h;
 +	struct llvm_prf_data *rec;
 +	size_t off;
 +	unsigned int i;
-+	u64 counter_off = 0;
-+	u64 bitmap_off = 0;
 +
 +	buf->data = vmalloc(size);
 +	if (!buf->data)
@@ -317,15 +348,28 @@ index 0000000..8e51f8a
 +	for (i = 0; i < num_data; i++) {
 +		rec = (struct llvm_prf_data *)(buf->data + off +
 +					       i * sizeof(*rec));
-+		/*
-+		 * The reader advances CountersDelta/BitmapDelta by
-+		 * sizeof(*rec) per record, so a plain byte offset is stored
-+		 * relative to the record itself.
-+		 */
-+		rec->counter_ptr = (s64)counter_off - (s64)i * sizeof(*rec);
-+		counter_off += (u64)rec->num_counters * sizeof(u64);
-+		rec->bitmap_ptr = (s64)bitmap_off - (s64)i * sizeof(*rec);
-+		bitmap_off += rec->num_bitmap_bytes;
++
++		if (rec->num_counters) {
++			rec->counter_ptr = pgo_record_offset(orig, i,
++					orig[i].counter_ptr,
++					(size_t)rec->num_counters * sizeof(u64),
++					__start___llvm_prf_cnts, cnts_size);
++			if (rec->counter_ptr == -ERANGE)
++				return -ERANGE;
++		} else {
++			rec->counter_ptr = -(s64)i * (s64)sizeof(*rec);
++		}
++
++		if (rec->num_bitmap_bytes && bits_size) {
++			rec->bitmap_ptr = pgo_record_offset(orig, i,
++					orig[i].bitmap_ptr,
++					rec->num_bitmap_bytes,
++					__start___llvm_prf_bits, bits_size);
++			if (rec->bitmap_ptr == -ERANGE)
++				return -ERANGE;
++		} else {
++			rec->bitmap_ptr = -(s64)i * (s64)sizeof(*rec);
++		}
 +	}
 +	off += data_size;
 +
@@ -351,13 +395,15 @@ index 0000000..8e51f8a
 +static int pgo_profraw_open(struct inode *inode, struct file *file)
 +{
 +	struct pgo_buffer *buf;
++	int ret;
 +
 +	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
 +	if (!buf)
 +		return -ENOMEM;
-+	if (pgo_build(buf)) {
++	ret = pgo_build(buf);
++	if (ret) {
 +		kfree(buf);
-+		return -ENOMEM;
++		return ret;
 +	}
 +	file->private_data = buf;
 +	return 0;

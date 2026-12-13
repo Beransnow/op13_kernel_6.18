@@ -22,6 +22,7 @@ profile merges with llvm-profdata.
 ---
 
 
+
 diff --git a/arch/Kconfig b/arch/Kconfig
 index 5471f7e..6cfb0be 100644
 --- a/arch/Kconfig
@@ -179,10 +180,10 @@ index c532ba5..411c6ba 100644
 +# Clang PGO: firmware stub, independent address space
 +PGO_PROFILE := n
 diff --git a/include/asm-generic/vmlinux.lds.h b/include/asm-generic/vmlinux.lds.h
-index 55b94bd..78ebf78 100644
+index 55b94bd..b665ccd 100644
 --- a/include/asm-generic/vmlinux.lds.h
 +++ b/include/asm-generic/vmlinux.lds.h
-@@ -1162,3 +1162,11 @@
+@@ -1162,3 +1162,33 @@
  	BSS(bss_align)							\
  	. = ALIGN(stop_align);						\
  	__bss_stop = .;
@@ -190,10 +191,32 @@ index 55b94bd..78ebf78 100644
 +/*
 + * Clang instrumented PGO sections (CONFIG_PGO_CLANG). The runtime finds them
 + * through the __start/__stop symbols, so they must survive --gc-sections.
++ * They need their own output sections: KEEP() is only valid inside one.
 + */
-+#define PGO_DATA(align)								. = ALIGN(align);							__start___llvm_prf_data = .;						KEEP(*(__llvm_prf_data))						__stop___llvm_prf_data = .;						__start___llvm_prf_cnts = .;						KEEP(*(__llvm_prf_cnts))						__stop___llvm_prf_cnts = .;						__start___llvm_prf_bits = .;						KEEP(*(__llvm_prf_bits))						__stop___llvm_prf_bits = .;
++#define PGO_DATA(align)\
++	.pgo_data : {\
++		. = ALIGN(align);\
++		__start___llvm_prf_data = .;\
++		KEEP(*(__llvm_prf_data))\
++		__stop___llvm_prf_data = .;\
++		__start___llvm_prf_cnts = .;\
++		KEEP(*(__llvm_prf_cnts))\
++		__stop___llvm_prf_cnts = .;\
++		__start___llvm_prf_bits = .;\
++		KEEP(*(__llvm_prf_bits))\
++		__stop___llvm_prf_bits = .;\
++	}
 +
-+#define PGO_RODATA(align)							. = ALIGN(align);							__start___llvm_prf_names = .;						KEEP(*(__llvm_prf_names))						__stop___llvm_prf_names = .;						__start___llvm_prf_vnds = .;						KEEP(*(__llvm_prf_vnds))						__stop___llvm_prf_vnds = .;
++#define PGO_RODATA(align)\
++	.pgo_rodata : {\
++		. = ALIGN(align);\
++		__start___llvm_prf_names = .;\
++		KEEP(*(__llvm_prf_names))\
++		__stop___llvm_prf_names = .;\
++		__start___llvm_prf_vnds = .;\
++		KEEP(*(__llvm_prf_vnds))\
++		__stop___llvm_prf_vnds = .;\
++	}
 diff --git a/kernel/Makefile b/kernel/Makefile
 index 91bc644..e7de1af 100644
 --- a/kernel/Makefile
@@ -607,10 +630,10 @@ index 0000000..c541bd7
 +
 +#endif /* _KERNEL_PGO_H */
 diff --git a/scripts/Makefile.lib b/scripts/Makefile.lib
-index 9b8e2ec..176c40e 100644
+index 9b8e2ec..eac1571 100644
 --- a/scripts/Makefile.lib
 +++ b/scripts/Makefile.lib
-@@ -53,6 +53,18 @@ _c_flags += $(if $(patsubst n%,, \
+@@ -53,6 +53,21 @@ _c_flags += $(if $(patsubst n%,, \
  		$(CFLAGS_GCOV))
  endif
  
@@ -622,7 +645,10 @@ index 9b8e2ec..176c40e 100644
 +ifeq ($(CONFIG_PGO_CLANG),y)
 +ifndef KBUILD_EXTMOD
 +include $(srctree)/scripts/Makefile.pgo
-+_c_flags += $(if $(filter n,$(PGO_PROFILE_$(target-stem).o)$(PGO_PROFILE)),,$(CFLAGS_PGO_CLANG))
++# Only built-in objects (vmlinux): in-tree modules must not reference the PGO
++# runtime that lives in the kernel image, which modpost would report as an
++# undefined symbol.
++_c_flags += $(if $(part-of-module),,$(if $(filter n,$(PGO_PROFILE_$(target-stem).o)$(PGO_PROFILE)),,$(CFLAGS_PGO_CLANG)))
 +endif
 +endif
 +

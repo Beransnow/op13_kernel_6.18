@@ -64,12 +64,18 @@ def main():
     if not PROFILE or not os.path.isfile(PROFILE) or os.path.getsize(PROFILE) == 0:
         sys.exit("pgo: OP13_PGO=use but OP13_PGO_PROFILE '%s' is missing or empty" % PROFILE)
 
-    cflags = ["-fprofile-use=" + PROFILE,
+    # The instrumented image is built with -mllvm -disable-vp=true
+    # (scripts/Makefile.pgo), so its profile carries no value-profile sites.
+    # Without the same flag here the backend stops with "Inconsistent number of
+    # value sites ... possibly due to the use of a stale profile"
+    # (-Werror,-Wbackend-plugin) on every file holding an indirect call or a
+    # memory intrinsic size site.
+    cflags = ["-mllvm", "-disable-vp=true",
+              "-fprofile-use=" + PROFILE,
               "-Wno-profile-instr-out-of-date",
               "-Wno-profile-instr-unprofiled"]
-    dropped = [f for f in cflags if not clang_ok(*cflags[:cflags.index(f) + 1])]
-    if dropped:
-        sys.exit("pgo: clang rejects %s" % " ".join(dropped))
+    if not clang_ok(*cflags):
+        sys.exit("pgo: clang rejects the profile-use flags: %s" % " ".join(cflags))
     if clang_ok(*cflags, "-fsplit-machine-functions"):
         cflags.append("-fsplit-machine-functions")
         print("pgo: -fsplit-machine-functions: accepted by clang")

@@ -70,7 +70,14 @@ def main():
     # value sites ... possibly due to the use of a stale profile"
     # (-Werror,-Wbackend-plugin) on every file holding an indirect call or a
     # memory intrinsic size site.
+    # -no-pgo-warn-mismatch: a handful of functions (arch_bpf_stack_walk,
+    # __efi_soft_reserve_enabled here) have a CFG hash different from the
+    # instrumented image, which the backend turns into a hard error through
+    # -Werror,-Wbackend-plugin "function control flow change detected". Their
+    # profile counts are zero anyway, so discarding them costs nothing; the
+    # rest of the profile still applies.
     cflags = ["-mllvm", "-disable-vp=true",
+              "-mllvm", "-no-pgo-warn-mismatch",
               "-fprofile-use=" + PROFILE,
               "-Wno-profile-instr-out-of-date",
               "-Wno-profile-instr-unprofiled"]
@@ -82,7 +89,9 @@ def main():
     else:
         print("pgo: -fsplit-machine-functions: not accepted by clang, left out")
 
-    ldflags = []
+    # The mismatch check runs again in the ThinLTO backend, so silence it there
+    # too, where the code is actually generated.
+    ldflags = ["-mllvm -no-pgo-warn-mismatch"]
     # The split itself happens in the LTO backend, so the option has to reach
     # ld.lld; both spellings are equivalent in LLVM 22, prefer the -mllvm one
     # the rest of the fork's LTO flags use.

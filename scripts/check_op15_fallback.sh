@@ -10,11 +10,12 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SUMMARY=${1:-$ROOT/out/vendor-log/summary.txt}
 # the OnePlus 15's is the OnePlus 13's, ported to 6.12: kmsg_wb, last_boot_reason, kswapd_opt,
-# proactive_compact. The Wi-Fi driver builds (qca_cld3_*): the OnePlus 13's do not build on 6.18,
-# and Wi-Fi runs on the OnePlus 15's. memleak_detect: built, but left out of the image
-# (build_bootimg.sh)
+# proactive_compact. memleak_detect: built, but left out of the image (build_bootimg.sh). Not the
+# Wi-Fi driver (qca_cld3_*) any more: the OnePlus 13's builds (scripts/vendor_fix618.py), and the
+# OnePlus 15's is a newer qcacld than the OnePlus 13's firmware and Wi-Fi configuration were made
+# for (suspected in the failed suspends of #5)
 ACCEPTED="oplus_bsp_dfr_kmsg_wb oplus_bsp_dfr_last_boot_reason oplus_bsp_kswapd_opt oplus_bsp_proactive_compact
-	qca_cld3_peach_v2 qca_cld3_peach qca_cld3_kiwi_v2 oplus_bsp_memleak_detect"
+	oplus_bsp_memleak_detect"
 
 [ -f "$SUMMARY" ] || { echo "check_op15_fallback: no $SUMMARY (build_vendor.sh did not run)"; exit 1; }
 split=$(grep -n '^build_vendor: pass 1 built' "$SUMMARY" | head -1 | cut -d: -f1 || true)

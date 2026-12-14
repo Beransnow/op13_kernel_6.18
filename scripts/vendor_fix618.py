@@ -21,6 +21,8 @@ every .c/.h under the directories. Each rule is a kernel change between 6.6 and 
                          per-stream allocators in .streams
   snd_soc_unregister_component   a macro now (dev only): a function pointer to it goes through a
                          small wrapper
+  Wi-Fi (qcacld)         the OnePlus 13's: page_frag_cache's encoded page (6.13), set_monitor_channel's
+                         net_device (6.13), no link id for its get_tx_power
   missing includes       vmalloc/vfree, platform_device_id, devm_gpio_request: headers 6.6
                          pulled in indirectly and 6.18 does not
 
@@ -448,6 +450,45 @@ def required_literal(pattern):
 RULE_LITERALS = [required_literal(rx.pattern) for _n, rx, _r in RULES]
 
 
+# Wi-Fi: the OnePlus 13's own qcacld (the OnePlus 15's has these behind LINUX_VERSION_CODE checks)
+QDF_DRAIN_OLD = ("void __qdf_frag_cache_drain(qdf_frag_cache_t *pf_cache)\n{\n\tstruct page *page;\n\n"
+	"\tif (!pf_cache->va)\n\t\treturn;\n\n\tpage  = virt_to_page(pf_cache->va);\n"
+	"\t__page_frag_cache_drain(page, pf_cache->pagecnt_bias);\n\tmemset(pf_cache, 0, sizeof(*pf_cache));\n}\n")
+QDF_DRAIN_NEW = ("void __qdf_frag_cache_drain(qdf_frag_cache_t *pf_cache)\n{\n"
+	"\t/* 6.13: the cache keeps an encoded page, not .va; the kernel drains it (vendor_fix618.py) */\n"
+	"\tpage_frag_cache_drain(pf_cache);\n\tmemset(pf_cache, 0, sizeof(*pf_cache));\n}\n")
+SET_MON_CH_OLD = ("static int wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,\n"
+	"\t\t\t\t       struct cfg80211_chan_def *chandef)\n{")
+SET_MON_CH_NEW = ("static int wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,\n"
+	"\t\t\t\t       struct net_device *dev,\t/* 6.13 (vendor_fix618.py) */\n"
+	"\t\t\t\t       struct cfg80211_chan_def *chandef)\n{")
+GET_TXPOWER_CALL = "return wlan_hdd_cfg80211_get_txpower(wiphy, wdev, link_id, dbm);"
+
+
+def fix_qcacld(path, text):
+	"""the three 6.13+ changes the OnePlus 13's qcacld meets: struct page_frag_cache lost .va (an
+	encoded page instead: page_frag_cache_drain() does what its drain did), cfg80211's
+	set_monitor_channel takes the net_device, and tp_fix.py's get_tx_power wrapper passes a link id
+	this release's handler does not take (it predates MLO TX power: one value per interface)."""
+	if path.endswith("/qdf/linux/src/qdf_nbuf_frag.c") and QDF_DRAIN_OLD in text and "encoded_page" not in text:
+		text = text.replace(QDF_DRAIN_OLD, QDF_DRAIN_NEW)
+		note(path, "page_frag_cache drain")
+	if path.endswith("/core/hdd/src/wlan_hdd_cfg80211.c"):
+		if SET_MON_CH_OLD in text and "KERNEL_VERSION(6, 13, 0)" not in text:
+			text = text.replace(SET_MON_CH_OLD, SET_MON_CH_NEW)
+			note(path, "set_monitor_channel net_device")
+		if GET_TXPOWER_CALL in text:
+			h = os.path.join(os.path.dirname(path), "..", "inc", "wlan_hdd_power.h")
+			try:
+				decls = re.findall(r"int wlan_hdd_cfg80211_get_txpower\(([^)]*)\);", open(h, encoding="utf-8", errors="surrogateescape").read())
+			except OSError:
+				decls = []
+			if decls and not any("link_id" in d for d in decls):
+				text = text.replace(GET_TXPOWER_CALL, "return wlan_hdd_cfg80211_get_txpower(wiphy, wdev, dbm);\t/* no link id here (vendor_fix618.py) */")
+				note(path, "get_tx_power link id")
+	return text
+
+
 def fix(path):
 	try:
 		text = open(path, encoding="utf-8", errors="surrogateescape").read()
@@ -831,6 +872,7 @@ def fix(path):
 			text = text[:m.end()] + "\n#include <soc/oplus/system/oplus_project.h> /* k618: oplus_project.h */" + text[m.end():]
 			note(path, "oplus_project.h")
 	if path.endswith(".c"):
+		text = fix_qcacld(path, text)
 		text = fix_callbacks(path, text)
 		if re.search(r"\bdevm_gpio_request\s*\(", text) and "k618_devm_gpio_request" not in text:
 			text = re.sub(r"\bdevm_gpio_request\s*\(", "k618_devm_gpio_request(", text)

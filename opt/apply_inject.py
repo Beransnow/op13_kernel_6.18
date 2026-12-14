@@ -86,10 +86,13 @@ OP13_FORK_SW=$(cat "${OP13_FORK_CONF[@]}" | grep -vE '^[[:space:]]*(#|$)' | tr '
 # OP13_MEMCOMP=1 时 perf 开关取自去掉 ZRAM_* 行的副本，设置和核对都用它（run #57）
 PERF_MEMCOMP = r'''# ---- op13 fork: memcomp / 插桩 PGO 时 perf/gki.conf 用过滤副本（opt/apply.sh 注入）----
 # memcomp 没有 zram（ZRAM_* 开关不可能生效）；插桩 PGO（OP13_PGO=gen/use）必定关掉 AutoFDO
-# （PGO_CLANG 与 AUTOFDO_CLANG 互斥），设置和末尾逐条核对都必须读同一份过滤后的文件，
-# 否则 perf/gki.conf 的 -e AUTOFDO_CLANG 会被判成 "did not take"
+# （PGO_CLANG 与 AUTOFDO_CLANG 互斥）；DAMON 被 opt/gki.conf 的 -d DAMON 关掉时，它下面的
+# DAMON_RECLAIM / DAMON_LRU_SORT 也起不来。设置和末尾逐条核对都必须读同一份过滤后的文件，
+# 否则这些被反设的开关会被判成 "did not take"
 OP13_PERF_CONF=$ROOT/perf/gki.conf
-if [ "${OP13_MEMCOMP:-0}" = 1 ] || [ "${OP13_PGO:-off}" != off ]; then
+OP13_DAMON_OFF=0
+grep -qx -- '-d DAMON' "$ROOT/opt/gki.conf" 2>/dev/null && OP13_DAMON_OFF=1
+if [ "${OP13_MEMCOMP:-0}" = 1 ] || [ "${OP13_PGO:-off}" != off ] || [ "$OP13_DAMON_OFF" = 1 ]; then
 	OP13_PERF_CONF=$O/../perf-gki.filtered.conf
 	cp "$ROOT/perf/gki.conf" "$OP13_PERF_CONF"
 	if [ "${OP13_MEMCOMP:-0}" = 1 ]; then
@@ -101,6 +104,11 @@ if [ "${OP13_MEMCOMP:-0}" = 1 ] || [ "${OP13_PGO:-off}" != off ]; then
 		grep -vE '^[[:space:]]*-[-a-z]+[[:space:]]+AUTOFDO_CLANG([[:space:]]|$)' "$OP13_PERF_CONF" > "$OP13_PERF_CONF.tmp"
 		mv "$OP13_PERF_CONF.tmp" "$OP13_PERF_CONF"
 		echo "config_gki: PGO ($OP13_PGO): perf/gki.conf without AUTOFDO_CLANG"
+	fi
+	if [ "$OP13_DAMON_OFF" = 1 ]; then
+		grep -vE '^[[:space:]]*-[-a-z]+[[:space:]]+DAMON(_RECLAIM|_LRU_SORT)?([[:space:]]|$)' "$OP13_PERF_CONF" > "$OP13_PERF_CONF.tmp"
+		mv "$OP13_PERF_CONF.tmp" "$OP13_PERF_CONF"
+		echo "config_gki: DAMON off in opt/gki.conf: perf/gki.conf without its DAMON_* switches"
 	fi
 fi
 '''

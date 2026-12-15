@@ -313,9 +313,9 @@ index 428c2e1..7bffe07 100644
  #include <linux/pagemap.h>
  #include <linux/pagewalk.h>
  #include <linux/ptshare.h>
-@@ -1821,4 +1822,55 @@ static inline void mod_lruvec_state_memcg_only(struct lruvec *lruvec,
- }
- #endif /* CONFIG_MEMCG */
+@@ -1824,4 +1825,55 @@ static inline void mod_lruvec_state_memcg_only(struct lruvec *lruvec,
+ /* mmap_lock.c */
+ void mmdrop_async(struct mm_struct *mm);
  
 +#ifdef CONFIG_MMU_NOTIFIER
 +static inline int clear_flush_young_ptes_notify(struct vm_area_struct *vma,

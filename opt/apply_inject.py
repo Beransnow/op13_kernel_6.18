@@ -556,11 +556,44 @@ def patch_build_bootimg():
     write(rel, s)
 
 
+def patch_perf_tune():
+    """Allow perf/patches/*.patch to fall back to git apply -C1 on minor LTS context drift
+    (e.g. 6.18.68 inet_connection_sock.h trailing context in upstream 0002-bbr3.patch)
+    without modifying upstream perf/."""
+    rel = "tools/perf_tune.py"
+    s = read(rel)
+    if "op13 fork: -C1 fallback" in s:
+        return
+    old = (
+        '        r = subprocess.run(git + ["--check", pp], capture_output=True, text=True)\n'
+        '        if r.returncode:\n'
+        '            sys.exit(f"perf_tune: {p} does not apply:\\n{r.stderr[-1500:]}")\n'
+        '        subprocess.run(git + [pp], check=True)\n'
+    )
+    new = (
+        '        r = subprocess.run(git + ["--check", pp], capture_output=True, text=True)\n'
+        '        if r.returncode:\n'
+        '            # op13 fork: -C1 fallback for minor LTS trailing-context drift (opt/apply_inject.py)\n'
+        '            r1 = subprocess.run(git + ["-C1", "--check", pp], capture_output=True, text=True)\n'
+        '            if r1.returncode == 0:\n'
+        '                subprocess.run(git + ["-C1", pp], check=True)\n'
+        '                changed.append(p)\n'
+        '                continue\n'
+        '            sys.exit(f"perf_tune: {p} does not apply:\\n{r.stderr[-1500:]}")\n'
+        '        subprocess.run(git + [pp], check=True)\n'
+    )
+    if s.count(old) != 1:
+        raise SystemExit("[opt] perf_tune.py: patches() anchor count != 1")
+    write(rel, s.replace(old, new, 1))
+    print("[opt] perf_tune.py: 注入补丁 -C1 上下文回退（适配 6.18.68）")
+
+
 if __name__ == "__main__":
     patch_env_sh()
     patch_config_gki()
     patch_build_gki()
     patch_prep_common()
+    patch_perf_tune()
     patch_build_vendor()
     patch_build_bootimg()
     print("[opt] apply_inject 完成")

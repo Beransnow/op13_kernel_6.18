@@ -9337,10 +9337,10 @@ index dedade754..16b9b3595 100644
  		}
  
  		/*
-@@ -1548,7 +1799,15 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
- 			 * starts and then write it out here.
- 			 */
- 			try_to_unmap_flush_dirty();
+@@ -1527,7 +1778,15 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 			if (!sc->may_writepage)
+ 				goto keep_locked;
+ 
 +#ifdef CONFIG_MEMCOMP
 +			{
 +				pageout_t pout;

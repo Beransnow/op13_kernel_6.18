@@ -73,9 +73,11 @@ OP13_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 OP13_FORK_CONF=("$OP13_ROOT/opt/gki.conf")
 [ "${OP13_MEMCOMP:-0}" = 1 ] && OP13_FORK_CONF+=("$OP13_ROOT/opt/memcomp/gki.conf")
 # LTO 模式（workflow 的 lto 输入：thin / full / none，默认 thin）
+# full 模式下全程序跨文件内联（叠加 PGO）会让个别独立 kthread（如 f2fs issue_checkpoint_thread，
+# 栈帧 2128 B）略超默认 2048 B；arm64 内核栈为 16 KB，与上游 perf_tune.py 对外置模块一致放宽到 3072 B。
 case "${OP13_LTO:-thin}" in
 thin) printf -- '-d LTO_NONE\n-d LTO_CLANG_FULL\n-e LTO_CLANG_THIN\n' > "$O/../lto-gki.conf"; OP13_FORK_CONF+=("$O/../lto-gki.conf") ;;
-full) printf -- '-d LTO_NONE\n-d LTO_CLANG_THIN\n-e LTO_CLANG_FULL\n' > "$O/../lto-gki.conf"; OP13_FORK_CONF+=("$O/../lto-gki.conf") ;;
+full) printf -- '-d LTO_NONE\n-d LTO_CLANG_THIN\n-e LTO_CLANG_FULL\n--set-val FRAME_WARN 3072\n' > "$O/../lto-gki.conf"; OP13_FORK_CONF+=("$O/../lto-gki.conf") ;;
 none) printf -- '-e LTO_NONE\n-d LTO_CLANG_THIN\n-d LTO_CLANG_FULL\n' > "$O/../lto-gki.conf"; OP13_FORK_CONF+=("$O/../lto-gki.conf") ;;
 *) echo "config_gki: invalid OP13_LTO=${OP13_LTO}"; exit 1 ;;
 esac

@@ -306,4 +306,47 @@ edit("lib/radix-tree.c",
      "\t\t\t&radix_tree_node_args,\n"
      "\t\t\tSLAB_PANIC | SLAB_RECLAIM_ACCOUNT);\n")
 
+# bootloader/vendor_boot 在 CONFIG_CMDLINE_EXTEND 尾部追加了两条“背刺”参数，
+# 会覆盖内核/CONFIG_CMDLINE 的设置，只能在这里中和：
+# 1) nohugevmalloc：高通/一加 vendor_boot 传入后把 vmap_allow_huge 关掉，
+#    导致 >=2MB 的 vmalloc/kvzalloc（如 f2fs_build_segment_manager 52 MB、
+#    bpf_map_area_alloc 8 MB 等，真机共 88 条 / 805 MB）退回 4K 页、推高 dTLB miss。
+#    本 fork 已启用 Oryon BBML2 与 vmalloc/vmap v12 CONT_PTE，忽略 bootloader 的 nohugevmalloc。
+edit("mm/vmalloc.c",
+     "static int __init set_nohugevmalloc(char *str)\n"
+     "{\n"
+     "\tvmap_allow_huge = false;\n"
+     "\treturn 0;\n"
+     "}\n"
+     "early_param(\"nohugevmalloc\", set_nohugevmalloc);\n",
+     "static int __init set_nohugevmalloc(char *str)\n"
+     "{\n"
+     "\t/* op13 fork: ignore bootloader nohugevmalloc (opt/common_fix.py) */\n"
+     "\tpr_info(\"vmalloc: ignoring bootloader nohugevmalloc (vmap_allow_huge=%d)\\n\", vmap_allow_huge);\n"
+     "\treturn 0;\n"
+     "}\n"
+     "early_param(\"nohugevmalloc\", set_nohugevmalloc);\n")
+
+# 2) stack_depot_disable=off：gki_defconfig 的 CONFIG_CMDLINE 前段已经传了
+#    stack_depot_disable=on，但一加 bootloader 在尾部拼了 stack_depot_disable=off 把它翻回去，
+#    开机白白 via memblock 划走 16 MB 连续线性内存（order: 12 哈希表）和 8192 个池槽位。
+#    改为只允许设为禁用（=on），忽略后续 bootloader 传来的 =off。
+edit("lib/stackdepot.c",
+     "static int __init disable_stack_depot(char *str)\n"
+     "{\n"
+     "\treturn kstrtobool(str, &stack_depot_disabled);\n"
+     "}\n"
+     "early_param(\"stack_depot_disable\", disable_stack_depot);\n",
+     "static int __init disable_stack_depot(char *str)\n"
+     "{\n"
+     "\t/* op13 fork: keep stack_depot_disable=on; ignore later bootloader =off (opt/common_fix.py) */\n"
+     "\tbool val;\n"
+     "\tint ret = kstrtobool(str, &val);\n"
+     "\n"
+     "\tif (!ret && val)\n"
+     "\t\tstack_depot_disabled = true;\n"
+     "\treturn ret;\n"
+     "}\n"
+     "early_param(\"stack_depot_disable\", disable_stack_depot);\n")
+
 print(f"common_fix: {len(changed)} changes" + (f" ({', '.join(changed)})" if changed else ""))

@@ -1,24 +1,29 @@
 From 0000000000000000000000000000000000000001 Mon Sep 17 00:00:00 2001
 From: whats_up <123578293+walunt236@users.noreply.github.com>
 Date: Sat, 13 Dec 2026 21:55:00 +0800
-Subject: [PATCH] pgo: add LLVM 22 instrumented PGO (profraw v10)
+Subject: [PATCH] pgo: add LLVM 22 instrumented PGO (profraw v10 + value profiling)
 
 Clang's instrumentation based PGO for the kernel image: CONFIG_PGO_CLANG
-compiles every kernel object (never an external module) with
--fprofile-generate and -mllvm -disable-vp=true, and kernel/pgo/ exposes the
-collected counters as an LLVM raw profile through /proc/pgo_profraw
-(v10 header with 64-byte data records re-pointed at the counters and the
-compiler's __llvm_prf_names blob copied verbatim) plus /proc/pgo_reset to
-zero them. kernel/pgo/instrument.c provides the runtime symbols
-libclang_rt.profile would normally supply.
+compiles every built-in kernel object (never an external module) with
+-fprofile-generate -fprofile-update=atomic -mllvm -vp-static-alloc=true,
+and kernel/pgo/ exposes the collected counters and value-profiling data
+(indirect call targets + memop sizes) as an LLVM raw profile through
+/proc/pgo_profraw (v10 header with 64-byte data records re-pointed at
+the counters, __llvm_prf_names copied verbatim, and trailing per-function
+ValueProfData blocks) plus /proc/pgo_reset to zero them.
+kernel/pgo/instrument.c provides the lock-free runtime symbols
+libclang_rt.profile would normally supply, backed by a .bss value-node
+pool (0 bytes on disk in Image).
 
-The __llvm_prf_* sections are kept by the linker script. Early and
-separate-address-space code (vdso, pi, kvm hyp, efi stub, head,
-idreg-override, kaslr, kasan_init) opts out with PGO_PROFILE := n.
+The __llvm_prf_* sections are kept by the linker script (all writable
+sections including __llvm_prf_vals and __llvm_prf_vnds in PGO_DATA,
+read-only __llvm_prf_names in PGO_RODATA). Early and separate-address-space
+code (vdso, pi, kvm hyp, efi stub, head, idreg-override, kaslr, kasan_init)
+opts out with PGO_PROFILE := n.
 
 The raw format was checked against LLVM 22.1.2 (InstrProfData.inc: version
-10, 128-byte header, 64-byte data record, alignment 8) and the emitted
-profile merges with llvm-profdata.
+10, 128-byte header, 64-byte data record, alignment 8, ValueProfData /
+ValueProfRecord / InstrProfValueData layout) and merges with llvm-profdata.
 ---
 
 
@@ -183,7 +188,7 @@ diff --git a/include/asm-generic/vmlinux.lds.h b/include/asm-generic/vmlinux.lds
 index 55b94bd..b665ccd 100644
 --- a/include/asm-generic/vmlinux.lds.h
 +++ b/include/asm-generic/vmlinux.lds.h
-@@ -1162,3 +1162,33 @@
+@@ -1162,3 +1162,39 @@
  	BSS(bss_align)							\
  	. = ALIGN(stop_align);						\
  	__bss_stop = .;
@@ -192,6 +197,7 @@ index 55b94bd..b665ccd 100644
 + * Clang instrumented PGO sections (CONFIG_PGO_CLANG). The runtime finds them
 + * through the __start/__stop symbols, so they must survive --gc-sections.
 + * They need their own output sections: KEEP() is only valid inside one.
++ * Writable sections (__llvm_prf_vals, __llvm_prf_vnds) must live in PGO_DATA.
 + */
 +#define PGO_DATA(align)\
 +	.pgo_data : {\
@@ -205,6 +211,14 @@ index 55b94bd..b665ccd 100644
 +		__start___llvm_prf_bits = .;\
 +		KEEP(*(__llvm_prf_bits))\
 +		__stop___llvm_prf_bits = .;\
++		. = ALIGN(8);\
++		__start___llvm_prf_vals = .;\
++		KEEP(*(__llvm_prf_vals))\
++		__stop___llvm_prf_vals = .;\
++		. = ALIGN(8);\
++		__start___llvm_prf_vnds = .;\
++		KEEP(*(__llvm_prf_vnds))\
++		__stop___llvm_prf_vnds = .;\
 +	}
 +
 +#define PGO_RODATA(align)\
@@ -213,9 +227,6 @@ index 55b94bd..b665ccd 100644
 +		__start___llvm_prf_names = .;\
 +		KEEP(*(__llvm_prf_names))\
 +		__stop___llvm_prf_names = .;\
-+		__start___llvm_prf_vnds = .;\
-+		KEEP(*(__llvm_prf_vnds))\
-+		__stop___llvm_prf_vnds = .;\
 +	}
 diff --git a/kernel/Makefile b/kernel/Makefile
 index 91bc644..e7de1af 100644
@@ -264,38 +275,45 @@ index 0000000..d0333f6
 +obj-y += fs.o
 diff --git a/kernel/pgo/fs.c b/kernel/pgo/fs.c
 new file mode 100644
-index 0000000..812e068
+index 0000000..1111111
 --- /dev/null
 +++ b/kernel/pgo/fs.c
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,389 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * /proc/pgo_profraw: the LLVM raw instrumented profile (profraw v10) of the
-+ * running kernel, assembled from the __llvm_prf_* sections Clang emitted.
-+ * /proc/pgo_reset: zero the counters so a new profile can be collected.
++ * running kernel, assembled from the __llvm_prf_* sections Clang emitted plus
++ * per-function ValueProfData blocks (indirect call targets and memop sizes).
++ * /proc/pgo_reset: zero the counters and value-profile pools.
 + *
 + * The raw file is laid out exactly as LLVM's RawInstrProfReader expects:
 + *
-+ *   header | data records | counters | bitmaps | names | vtable names
++ *   header | data records | counters | bitmaps | names (8B-aligned) |
++ *   value profile data (per function with non-zero num_value_sites)
 + *
-+ * and every data record is re-pointed into this snapshot: counter_ptr and
++ * Every data record is re-pointed into this snapshot: counter_ptr and
 + * bitmap_ptr become byte offsets, with counters_delta/bitmap_delta left at 0.
 + */
 +#define pr_fmt(fmt) "pgo: " fmt
 +
++#include <linux/delay.h>
 +#include <linux/fs.h>
 +#include <linux/init.h>
 +#include <linux/kernel.h>
 +#include <linux/mm.h>
++#include <linux/mutex.h>
 +#include <linux/proc_fs.h>
 +#include <linux/slab.h>
 +#include <linux/string.h>
 +#include <linux/uaccess.h>
 +#include <linux/vmalloc.h>
++#include <asm/barrier.h>
 +
 +#include "pgo.h"
 +
 +#define PGO_ALIGN(x)		ALIGN(x, 8)
++
++static DEFINE_MUTEX(pgo_lock);
 +
 +struct pgo_buffer {
 +	char *data;
@@ -336,6 +354,111 @@ index 0000000..812e068
 +	return 0;
 +}
 +
++/* Matches InstrProfData.inc:getValueProfRecordHeaderSize(). */
++static inline size_t pgo_vpr_header_size(u32 num_sites)
++{
++	return PGO_ALIGN(sizeof(struct llvm_value_prof_record) + num_sites);
++}
++
++/*
++ * Compute the serialized ValueProfData byte size for one function record.
++ * RawInstrProfReader::readValueProfilingData() reads a ValueProfData block
++ * whenever at least one value kind has num_value_sites[k] != 0, even if zero
++ * runtime targets were observed yet.
++ */
++static size_t pgo_func_vpd_size(const struct llvm_prf_data *d, u32 *out_num_vk)
++{
++	struct pgo_value_node **values =
++		(struct pgo_value_node **)(uintptr_t)READ_ONCE(d->values);
++	u32 num_vk = 0;
++	u32 site_base = 0;
++	size_t total = 0;
++	u32 k, s;
++
++	for (k = 0; k < PGO_VALUE_KIND_COUNT; k++) {
++		u32 ns = d->num_value_sites[k];
++		u32 kind_nodes = 0;
++
++		if (!ns)
++			continue;
++		num_vk++;
++		if (values) {
++			for (s = 0; s < ns; s++) {
++				struct pgo_value_node *cur =
++					smp_load_acquire(&values[site_base + s]);
++				u32 c = 0;
++
++				while (cur && c < PGO_MAX_VALS_PER_SITE) {
++					c++;
++					cur = smp_load_acquire(&cur->next);
++				}
++				kind_nodes += c;
++			}
++		}
++		total += pgo_vpr_header_size(ns) +
++			 (size_t)kind_nodes * sizeof(struct llvm_instr_prof_value_data);
++		site_base += ns;
++	}
++
++	if (out_num_vk)
++		*out_num_vk = num_vk;
++	if (!num_vk)
++		return 0;
++	return sizeof(struct llvm_value_prof_data) + total;
++}
++
++static int pgo_func_vpd_write(const struct llvm_prf_data *d, char *dst,
++			      size_t expected_size)
++{
++	struct pgo_value_node **values =
++		(struct pgo_value_node **)(uintptr_t)READ_ONCE(d->values);
++	struct llvm_value_prof_data *vpd = (struct llvm_value_prof_data *)dst;
++	char *p = dst + sizeof(*vpd);
++	u32 num_vk = 0;
++	u32 site_base = 0;
++	u32 k, s;
++
++	for (k = 0; k < PGO_VALUE_KIND_COUNT; k++) {
++		u32 ns = d->num_value_sites[k];
++		struct llvm_value_prof_record *vpr;
++		struct llvm_instr_prof_value_data *vd;
++
++		if (!ns)
++			continue;
++		num_vk++;
++		vpr = (struct llvm_value_prof_record *)p;
++		vpr->kind = k;
++		vpr->num_value_sites = ns;
++		vd = (struct llvm_instr_prof_value_data *)(p + pgo_vpr_header_size(ns));
++
++		for (s = 0; s < ns; s++) {
++			struct pgo_value_node *cur =
++				values ? smp_load_acquire(&values[site_base + s]) : NULL;
++			u32 c = 0;
++
++			while (cur && c < PGO_MAX_VALS_PER_SITE) {
++				vd->value = READ_ONCE(cur->value);
++				vd->count = READ_ONCE(cur->count);
++				vd++;
++				c++;
++				cur = smp_load_acquire(&cur->next);
++			}
++			vpr->site_count_array[s] = (u8)c;
++		}
++		p = (char *)vd;
++		site_base += ns;
++	}
++
++	vpd->total_size = (u32)expected_size;
++	vpd->num_value_kinds = num_vk;
++	if ((size_t)(p - dst) != expected_size) {
++		pr_err("value profile size mismatch: wrote %zu, expected %zu\n",
++		       (size_t)(p - dst), expected_size);
++		return -ERANGE;
++	}
++	return 0;
++}
++
 +static int pgo_build(struct pgo_buffer *buf)
 +{
 +	const size_t data_size = pgo_prf_data_size();
@@ -344,19 +467,33 @@ index 0000000..812e068
 +	const size_t names_size = pgo_prf_names_size();
 +	const size_t pad_bits = PGO_ALIGN(bits_size) - bits_size;
 +	const unsigned int num_data = data_size / sizeof(struct llvm_prf_data);
-+	const size_t unaligned = sizeof(struct llvm_prf_header) + data_size +
-+				 cnts_size + bits_size + pad_bits + names_size;
-+	const size_t size = PGO_ALIGN(unaligned);
++	const size_t base_unaligned = sizeof(struct llvm_prf_header) + data_size +
++				      cnts_size + bits_size + pad_bits + names_size;
++	const size_t base_size = PGO_ALIGN(base_unaligned);
 +	const struct llvm_prf_data *orig =
 +		(const struct llvm_prf_data *)__start___llvm_prf_data;
 +	struct llvm_prf_header *h;
 +	struct llvm_prf_data *rec;
-+	size_t off;
++	size_t vdata_size = 0;
++	size_t size, off;
 +	unsigned int i;
++	int ret = 0;
 +
++	mutex_lock(&pgo_lock);
++	/* Freeze value-node insertions briefly so pass 1 and pass 2 match. */
++	WRITE_ONCE(pgo_vp_paused, 1);
++	smp_mb();
++	msleep(5);
++
++	for (i = 0; i < num_data; i++)
++		vdata_size += pgo_func_vpd_size(&orig[i], NULL);
++
++	size = base_size + vdata_size;
 +	buf->data = vmalloc(size);
-+	if (!buf->data)
-+		return -ENOMEM;
++	if (!buf->data) {
++		ret = -ENOMEM;
++		goto out_unlock;
++	}
 +	memset(buf->data, 0, size);
 +	buf->size = size;
 +
@@ -375,31 +512,28 @@ index 0000000..812e068
 +	for (i = 0; i < num_data; i++) {
 +		rec = (struct llvm_prf_data *)(buf->data + off +
 +					       i * sizeof(*rec));
++		rec->values = 0;
 +
 +		if (rec->num_counters) {
-+			if (pgo_record_offset(orig, i,
++			ret = pgo_record_offset(orig, i,
 +					orig[i].counter_ptr,
 +					(size_t)rec->num_counters * sizeof(u64),
 +					__start___llvm_prf_cnts, cnts_size,
-+					&rec->counter_ptr)) {
-+				vfree(buf->data);
-+				buf->data = NULL;
-+				return -ERANGE;
-+			}
++					&rec->counter_ptr);
++			if (ret)
++				goto out_free;
 +		} else {
 +			rec->counter_ptr = -(s64)i * (s64)sizeof(*rec);
 +		}
 +
 +		if (rec->num_bitmap_bytes && bits_size) {
-+			if (pgo_record_offset(orig, i,
++			ret = pgo_record_offset(orig, i,
 +					orig[i].bitmap_ptr,
 +					rec->num_bitmap_bytes,
 +					__start___llvm_prf_bits, bits_size,
-+					&rec->bitmap_ptr)) {
-+				vfree(buf->data);
-+				buf->data = NULL;
-+				return -ERANGE;
-+			}
++					&rec->bitmap_ptr);
++			if (ret)
++				goto out_free;
 +		} else {
 +			rec->bitmap_ptr = -(s64)i * (s64)sizeof(*rec);
 +		}
@@ -416,7 +550,31 @@ index 0000000..812e068
 +	if (names_size)
 +		memcpy(buf->data + off, __start___llvm_prf_names, names_size);
 +
-+	return 0;
++	off = base_size;
++	for (i = 0; i < num_data; i++) {
++		size_t vpd_size = pgo_func_vpd_size(&orig[i], NULL);
++
++		if (!vpd_size)
++			continue;
++		ret = pgo_func_vpd_write(&orig[i], buf->data + off, vpd_size);
++		if (ret)
++			goto out_free;
++		off += vpd_size;
++	}
++
++	pr_info("snapshot: %zu bytes (%zu vp bytes, %u/%u vnodes used)\n",
++		size, vdata_size, pgo_vp_nodes_used(), PGO_BSS_VNODES);
++	goto out_unlock;
++
++out_free:
++	vfree(buf->data);
++	buf->data = NULL;
++	buf->size = 0;
++out_unlock:
++	smp_wmb();
++	WRITE_ONCE(pgo_vp_paused, 0);
++	mutex_unlock(&pgo_lock);
++	return ret;
 +}
 +
 +static void pgo_free(struct pgo_buffer *buf)
@@ -473,10 +631,21 @@ index 0000000..812e068
 +static ssize_t pgo_reset_write(struct file *file, const char __user *ubuf,
 +			       size_t count, loff_t *ppos)
 +{
++	mutex_lock(&pgo_lock);
++	WRITE_ONCE(pgo_vp_paused, 1);
++	smp_mb();
++	msleep(50);
++
++	pgo_vp_reset();
 +	memset(__start___llvm_prf_cnts, 0, pgo_prf_cnts_size());
 +	if (pgo_prf_bits_size())
 +		memset(__start___llvm_prf_bits, 0, pgo_prf_bits_size());
-+	pr_info("counters reset\n");
++
++	smp_wmb();
++	WRITE_ONCE(pgo_vp_paused, 0);
++	mutex_unlock(&pgo_lock);
++
++	pr_info("counters and value-profile pools reset\n");
 +	return count;
 +}
 +
@@ -492,43 +661,179 @@ index 0000000..812e068
 +	if (!proc_create("pgo_reset", 0200, NULL, &pgo_reset_proc_ops))
 +		return -ENOMEM;
 +
-+	pr_info("instrumented PGO: %u functions, %zu counters, %zu name bytes\n",
++	pr_info("instrumented PGO (VP enabled): %u functions, %zu counters, %zu name bytes, %zu vp sites\n",
 +		(unsigned int)(pgo_prf_data_size() / sizeof(struct llvm_prf_data)),
-+		pgo_prf_cnts_size() / sizeof(u64), pgo_prf_names_size());
++		pgo_prf_cnts_size() / sizeof(u64), pgo_prf_names_size(),
++		pgo_prf_vals_size() / sizeof(void *));
 +	return 0;
 +}
 +late_initcall(pgo_init);
 diff --git a/kernel/pgo/instrument.c b/kernel/pgo/instrument.c
 new file mode 100644
-index 0000000..c9b15b8
+index 0000000..1111111
 --- /dev/null
 +++ b/kernel/pgo/instrument.c
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,169 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
-+ * Minimal runtime for Clang's instrumented PGO.
++ * Lock-free runtime for Clang's instrumented PGO + Value Profiling.
 + *
 + * Instrumented objects are normally linked against libclang_rt.profile, which
-+ * does not exist for the kernel. The counters themselves live in the
-+ * __llvm_prf_cnts section and are exported by /proc/pgo_profraw, so only the
-+ * symbols the instrumented code (or the linker) may reference have to be
-+ * provided here.
++ * does not exist for the kernel. Counters live in __llvm_prf_cnts; value-site
++ * head arrays live in __llvm_prf_vals (statically bound via -vp-static-alloc);
++ * value nodes are bump-allocated lock-free from a static .bss pool (zero bytes
++ * on disk in Image, safe in early boot, IRQ, NMI, and spinlock contexts).
 + */
++#include <linux/atomic.h>
++#include <linux/compiler.h>
++#include <linux/limits.h>
++#include <linux/log2.h>
++#include <linux/minmax.h>
++#include <linux/string.h>
 +#include <linux/types.h>
++#include <asm/barrier.h>
++#include <asm/cmpxchg.h>
 +
 +#include "pgo.h"
 +
 +/* Satisfies the reference the compiler emits when -fprofile-generate is used */
 +int __llvm_profile_runtime = 0;
 +
-+/* Value profiling is disabled (-mllvm -disable-vp=true); keep the ABI symbols
-+ * so an object built without that flag can still be linked. */
++/* Briefly set during /proc/pgo_profraw snapshot and /proc/pgo_reset */
++int pgo_vp_paused = 0;
++
++static struct pgo_value_node pgo_bss_vnodes[PGO_BSS_VNODES];
++static atomic_t pgo_vnode_next = ATOMIC_INIT(0);
++
++static struct pgo_value_node *pgo_alloc_vnode(void)
++{
++	int idx;
++
++	if (unlikely(atomic_read(&pgo_vnode_next) >= PGO_BSS_VNODES))
++		return NULL;
++
++	idx = atomic_fetch_add_relaxed(1, &pgo_vnode_next);
++	if (unlikely(idx < 0 || idx >= PGO_BSS_VNODES))
++		return NULL;
++
++	return &pgo_bss_vnodes[idx];
++}
++
++void pgo_vp_reset(void)
++{
++	if (pgo_prf_vals_size())
++		memset(__start___llvm_prf_vals, 0, pgo_prf_vals_size());
++	memset(pgo_bss_vnodes, 0, sizeof(pgo_bss_vnodes));
++	atomic_set(&pgo_vnode_next, 0);
++}
++
++u32 pgo_vp_nodes_used(void)
++{
++	int n = atomic_read(&pgo_vnode_next);
++
++	if (n <= 0)
++		return 0;
++	return min_t(u32, (u32)n, PGO_BSS_VNODES);
++}
++
++/* Matches LLVM 22 InstrProfData.inc:InstrProfGetRangeRepValue(). */
++static inline u64 pgo_memop_range_rep(u64 val)
++{
++	if (val <= 8)
++		return val;
++	if (val >= 513)
++		return 513;
++	if (is_power_of_2((unsigned long)val))
++		return val;
++	return (1ULL << (63 - __builtin_clzll(val))) + 1;
++}
++
++static void instrument_target_impl(u64 target_value, void *data, u32 index,
++				   u64 count_value)
++{
++	struct llvm_prf_data *pdata = data;
++	struct pgo_value_node **values;
++	struct pgo_value_node *cur, *prev = NULL, *min_node = NULL, *node;
++	u64 min_count = U64_MAX;
++	u32 total_sites, n = 0;
++
++	if (unlikely(READ_ONCE(pgo_vp_paused) || !pdata || !count_value))
++		return;
++
++	values = (struct pgo_value_node **)(uintptr_t)READ_ONCE(pdata->values);
++	if (unlikely(!values))
++		return;
++
++	total_sites = (u32)pdata->num_value_sites[0] +
++		      (u32)pdata->num_value_sites[1] +
++		      (u32)pdata->num_value_sites[2];
++	if (unlikely(index >= total_sites))
++		return;
++
++	cur = smp_load_acquire(&values[index]);
++	while (cur && n < PGO_MAX_VALS_PER_SITE) {
++		u64 cnt;
++
++		if (READ_ONCE(cur->value) == target_value) {
++			WRITE_ONCE(cur->count, READ_ONCE(cur->count) + count_value);
++			return;
++		}
++		cnt = READ_ONCE(cur->count);
++		if (cnt < min_count) {
++			min_count = cnt;
++			min_node = cur;
++		}
++		prev = cur;
++		cur = smp_load_acquire(&cur->next);
++		n++;
++	}
++
++	/*
++	 * Matches compiler-rt's adaptive min-count eviction so dominant
++	 * targets survive warmup without unbounded per-site linked lists.
++	 */
++	if (n >= PGO_MAX_VALS_PER_SITE) {
++		if (min_node) {
++			u64 mc = READ_ONCE(min_node->count);
++
++			if (mc <= count_value) {
++				WRITE_ONCE(min_node->value, target_value);
++				WRITE_ONCE(min_node->count, count_value);
++			} else {
++				WRITE_ONCE(min_node->count, mc - count_value);
++			}
++		}
++		return;
++	}
++
++	node = pgo_alloc_vnode();
++	if (!node)
++		return;
++
++	WRITE_ONCE(node->value, target_value);
++	WRITE_ONCE(node->count, count_value);
++	WRITE_ONCE(node->next, NULL);
++
++	if (!prev)
++		(void)cmpxchg_release(&values[index], NULL, node);
++	else
++		(void)cmpxchg_release(&prev->next, NULL, node);
++}
++
 +void __llvm_profile_instrument_target(u64 target_value, void *data, u32 index)
 +{
++	instrument_target_impl(target_value, data, index, 1);
++}
++
++void __llvm_profile_instrument_target_value(u64 target_value, void *data,
++					    u32 index, u64 count_value)
++{
++	instrument_target_impl(target_value, data, index, count_value);
 +}
 +
 +void __llvm_profile_instrument_memop(u64 target_value, void *data, u32 index)
 +{
++	instrument_target_impl(pgo_memop_range_rep(target_value), data, index, 1);
 +}
 +
 +void __llvm_profile_register_function(void *data)
@@ -540,16 +845,17 @@ index 0000000..c9b15b8
 +}
 diff --git a/kernel/pgo/pgo.h b/kernel/pgo/pgo.h
 new file mode 100644
-index 0000000..c541bd7
+index 0000000..1111111
 --- /dev/null
 +++ b/kernel/pgo/pgo.h
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,125 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
-+ * Layout of the LLVM raw instrumented profile (profraw v10) and the
-+ * boundaries of the sections Clang emits. The numbers below were verified
-+ * against LLVM 22.1.2 (InstrProfData.inc: INSTR_PROF_RAW_VERSION 10,
-+ * INSTR_PROF_RAW_HEADER, INSTR_PROF_DATA, INSTR_PROF_DATA_ALIGNMENT 8).
++ * Layout of the LLVM raw instrumented profile (profraw v10) including
++ * Value Profiling (indirect call targets + memop sizes), and the boundaries
++ * of the sections Clang emits. Verified against LLVM 22.1.2
++ * (InstrProfData.inc: INSTR_PROF_RAW_VERSION 10, INSTR_PROF_RAW_HEADER,
++ * INSTR_PROF_DATA, ValueProfData, ValueProfRecord, InstrProfValueData).
 + */
 +#ifndef _KERNEL_PGO_H
 +#define _KERNEL_PGO_H
@@ -561,6 +867,10 @@ index 0000000..c541bd7
 +/* bit 56 marks an IR-level (not frontend) instrumented profile */
 +#define PGO_RAW_VERSION_IR	(PGO_RAW_VERSION | (1ULL << 56))
 +#define PGO_VALUE_KIND_LAST	2
++#define PGO_VALUE_KIND_COUNT	(PGO_VALUE_KIND_LAST + 1)
++#define PGO_MAX_VALS_PER_SITE	16
++/* 262144 * 24 B = 6 MiB in .bss (0 bytes on disk in Image, gen build only) */
++#define PGO_BSS_VNODES		262144
 +
 +/* 16 x u64, 128 bytes, in the order of INSTR_PROF_RAW_HEADER */
 +struct llvm_prf_header {
@@ -595,18 +905,48 @@ index 0000000..c541bd7
 +	u32 num_bitmap_bytes;		/* 60 */
 +} __aligned(8);
 +
-+/* Minimal runtime symbols (kernel/pgo/instrument.c); declared here so the
-+ * stub definitions do not trip -Wmissing-prototypes. */
++/* Matches INSTR_PROF_VALUE_NODE */
++struct pgo_value_node {
++	u64 value;
++	u64 count;
++	struct pgo_value_node *next;
++};
++
++/* On-disk value profiling structures (InstrProfData.inc) */
++struct llvm_value_prof_data {
++	u32 total_size;
++	u32 num_value_kinds;
++};
++
++struct llvm_value_prof_record {
++	u32 kind;
++	u32 num_value_sites;
++	u8 site_count_array[];
++};
++
++struct llvm_instr_prof_value_data {
++	u64 value;
++	u64 count;
++};
++
++/* Runtime symbols (kernel/pgo/instrument.c) */
 +extern int __llvm_profile_runtime;
++extern int pgo_vp_paused;
 +void __llvm_profile_instrument_target(u64 target_value, void *data, u32 index);
++void __llvm_profile_instrument_target_value(u64 target_value, void *data,
++					    u32 index, u64 count_value);
 +void __llvm_profile_instrument_memop(u64 target_value, void *data, u32 index);
 +void __llvm_profile_register_function(void *data);
 +void __llvm_profile_register_names_function(void *data);
++void pgo_vp_reset(void);
++u32 pgo_vp_nodes_used(void);
 +
 +extern char __start___llvm_prf_cnts[], __stop___llvm_prf_cnts[];
 +extern char __start___llvm_prf_data[], __stop___llvm_prf_data[];
 +extern char __start___llvm_prf_names[], __stop___llvm_prf_names[];
 +extern char __start___llvm_prf_bits[], __stop___llvm_prf_bits[];
++extern char __start___llvm_prf_vals[], __stop___llvm_prf_vals[];
++extern char __start___llvm_prf_vnds[], __stop___llvm_prf_vnds[];
 +
 +static inline size_t pgo_prf_cnts_size(void)
 +{
@@ -626,6 +966,11 @@ index 0000000..c541bd7
 +static inline size_t pgo_prf_bits_size(void)
 +{
 +	return __stop___llvm_prf_bits - __start___llvm_prf_bits;
++}
++
++static inline size_t pgo_prf_vals_size(void)
++{
++	return __stop___llvm_prf_vals - __start___llvm_prf_vals;
 +}
 +
 +#endif /* _KERNEL_PGO_H */
@@ -657,10 +1002,10 @@ index 9b8e2ec..eac1571 100644
  # we don't want to check (depends on variables KASAN_SANITIZE_obj.o, KASAN_SANITIZE)
 diff --git a/scripts/Makefile.pgo b/scripts/Makefile.pgo
 new file mode 100644
-index 0000000..ac5796c
+index 0000000..1111111
 --- /dev/null
 +++ b/scripts/Makefile.pgo
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,19 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +#
 +# Compile flags for Clang's instrumented PGO (CONFIG_PGO_CLANG). Included from
@@ -668,12 +1013,15 @@ index 0000000..ac5796c
 +# vendor modules) never get these flags.
 +#
 +# -fprofile-update=atomic keeps concurrent counter updates from being lost.
-+# -mllvm -disable-vp=true turns value profiling off: the indirect-call target
-+# tables are what would otherwise pull in the whole libclang_rt.profile ABI.
++# Value profiling is enabled (indirect call targets + memop sizes):
++# -vp-static-alloc=true binds Data->Values statically in __llvm_prf_vals so
++# runtime instrumentation needs no dynamic allocation; -vp-counters-per-site=0
++# keeps compiler-emitted __llvm_prf_vnds minimal because kernel/pgo/instrument.c
++# allocates value nodes from its own .bss pool (0 bytes on disk in Image).
 +#
 +# A file or directory opts out with PGO_PROFILE := n (or PGO_PROFILE_<name>.o := n),
 +# the same shape as GCOV_PROFILE.
 +
 +ifdef CONFIG_PGO_CLANG
-+CFLAGS_PGO_CLANG := -fprofile-generate -fprofile-update=atomic -mllvm -disable-vp=true
++CFLAGS_PGO_CLANG := -fprofile-generate -fprofile-update=atomic -mllvm -vp-static-alloc=true -mllvm -vp-counters-per-site=0
 +endif

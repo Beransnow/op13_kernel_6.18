@@ -53,7 +53,7 @@ edit("Makefile",
      "KBUILD_LDFLAGS += --thinlto-cache-dir=$(objtree)/.thinlto-cache --thinlto-cache-policy=cache_size_bytes=8g "
      "$(if $(OP13_LTO_JOBS),--thinlto-jobs=$(OP13_LTO_JOBS)) "
      "$(if $(KBUILD_EXTMOD),,--lto-CGO3) "
-     "-mllvm -import-instr-limit=60 -mllvm -partial-unrolling-threshold=16 "
+     "-mllvm -import-instr-limit=$(if $(filter use,$(OP13_PGO)),100,60) -mllvm -partial-unrolling-threshold=16 "
      "-mllvm -enable-ext-tsp-block-placement=1 "
      "-mllvm -enable-misched=true -mllvm -misched-postra=true -mllvm -enable-aarch64-lsr-cost-opt "
      "-mllvm -enable-aarch64-or-like-select -mllvm -enable-loop-distribute -mllvm -vectorizer-min-trip-count=2 "

@@ -64,23 +64,24 @@ def main():
     if not PROFILE or not os.path.isfile(PROFILE) or os.path.getsize(PROFILE) == 0:
         sys.exit("pgo: OP13_PGO=use but OP13_PGO_PROFILE '%s' is missing or empty" % PROFILE)
 
-    # The instrumented image is built with -mllvm -disable-vp=true
-    # (scripts/Makefile.pgo), so its profile carries no value-profile sites.
-    # Without the same flag here the backend stops with "Inconsistent number of
-    # value sites ... possibly due to the use of a stale profile"
-    # (-Werror,-Wbackend-plugin) on every file holding an indirect call or a
-    # memory intrinsic size site.
+    # Value profiling (indirect call targets + memop sizes) is enabled by
+    # default to match scripts/Makefile.pgo; set OP13_PGO_DISABLE_VP=1 only
+    # when reusing an older pre-VP profdata built with -disable-vp=true.
     # -no-pgo-warn-mismatch: a handful of functions (arch_bpf_stack_walk,
     # __efi_soft_reserve_enabled here) have a CFG hash different from the
     # instrumented image, which the backend turns into a hard error through
     # -Werror,-Wbackend-plugin "function control flow change detected". Their
     # profile counts are zero anyway, so discarding them costs nothing; the
     # rest of the profile still applies.
-    cflags = ["-mllvm", "-disable-vp=true",
-              "-mllvm", "-no-pgo-warn-mismatch",
+    cflags = ["-mllvm", "-no-pgo-warn-mismatch",
               "-fprofile-use=" + PROFILE,
               "-Wno-profile-instr-out-of-date",
               "-Wno-profile-instr-unprofiled"]
+    if os.environ.get("OP13_PGO_DISABLE_VP", "0") == "1":
+        cflags = ["-mllvm", "-disable-vp=true"] + cflags
+        print("pgo: value profiling disabled via OP13_PGO_DISABLE_VP=1")
+    else:
+        print("pgo: value profiling enabled (indirect call promotion + memop specialization)")
     if not clang_ok(*cflags):
         sys.exit("pgo: clang rejects the profile-use flags: %s" % " ".join(cflags))
     if clang_ok(*cflags, "-fsplit-machine-functions"):
@@ -92,6 +93,11 @@ def main():
     # The mismatch check runs again in the ThinLTO backend, so silence it there
     # too, where the code is actually generated.
     ldflags = ["-mllvm -no-pgo-warn-mismatch"]
+    # Explicit call-graph function ordering (cdsort) from PGO edge weights.
+    r_help = subprocess.run(["ld.lld", "--help"], capture_output=True, text=True)
+    if r_help.returncode == 0 and "--call-graph-profile-sort" in r_help.stdout:
+        ldflags.append("--call-graph-profile-sort=cdsort")
+        print("pgo: ld.lld --call-graph-profile-sort=cdsort: enabled")
     # The split itself happens in the LTO backend, so the option has to reach
     # ld.lld; both spellings are equivalent in LLVM 22, prefer the -mllvm one
     # the rest of the fork's LTO flags use.

@@ -14,8 +14,8 @@ clang --target=aarch64-linux-gnu -static -O3 -Wall -Wextra -o io_prefetch io_pre
 | --- | --- |
 | `record <pkg> [duration_ms] [--profile-dir <d>] [--discard-weak]` | 建独立 tracefs 实例 `/sys/kernel/tracing/instances/io_prefetch`，录 `mm_filemap_add_to_page_cache`，写 `<profile-dir>/<pkg>.prof`，退出清理实例；`--discard-weak` 时结果不足 1 MiB 或不足 5 个 extent 则不写盘 |
 | `replay <pkg>` | 读 profile，经 io_uring `IORING_OP_FADVISE` 批量 `POSIX_FADV_WILLNEED`；`io_uring_setup` 失败时回退 `posix_fadvise` + `readahead` |
-| `daemon [--profile-dir <dir>] [--auto-learn]` | 阻塞监听 `logcat -b events`，解析 `am_proc_start`；命中 profile 且过 10 s 冷却即 fork 回放；`--auto-learn` 时对未录制的新 App 自动后台录制 |
-| `confirm` | io_uring 自检，输出 `mode=io_uring` 或 `mode=fallback` |
+| `daemon [--profile-dir <dir>] [--auto-learn] [--no-ebpf]` | 优先用内置只读 eBPF `task:task_rename` + 64 KiB `BPF_MAP_TYPE_RINGBUF` 毫秒级捕获 Zygote/USAP 子进程特化并即时回放已知 profile，同时通过统一 `poll()` 监听 `logcat -b events` 的 `am_proc_start` 驱动 `--auto-learn` 与兜底；多程序挂载安全，不影响其他 eBPF hook；eBPF 不可用时自动退回纯 logcat |
+| `confirm` | `io_uring` 与 eBPF `task_rename` 触发器自检，输出 `mode=io_uring ... ebpf=ok` |
 
 ## auto-learn
 

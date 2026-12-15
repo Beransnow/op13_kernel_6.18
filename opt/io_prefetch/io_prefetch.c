@@ -18,6 +18,9 @@
 #include <sys/mman.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
+#include <sys/ioctl.h>
+#include <linux/bpf.h>
+#include <linux/perf_event.h>
 
 #if defined(__has_include)
 #  if __has_include(<linux/io_uring.h>)
@@ -31,6 +34,69 @@
 #ifndef SYS_io_uring_enter
 #define SYS_io_uring_enter 426
 #endif
+#ifndef SYS_bpf
+#define SYS_bpf 280
+#endif
+#ifndef SYS_perf_event_open
+#define SYS_perf_event_open 241
+#endif
+
+/* Minimal BPF instruction builders (pure UAPI, zero libbpf dependency) */
+#define BPF_RAW_INSN(CODE, DST, SRC, OFF, IMM) \
+	((struct bpf_insn){ .code = (CODE), .dst_reg = (DST), .src_reg = (SRC), .off = (OFF), .imm = (IMM) })
+#define BPF_MOV64_REG(DST, SRC) \
+	BPF_RAW_INSN(BPF_ALU64 | BPF_MOV | BPF_X, DST, SRC, 0, 0)
+#define BPF_MOV32_REG(DST, SRC) \
+	BPF_RAW_INSN(BPF_ALU | BPF_MOV | BPF_X, DST, SRC, 0, 0)
+#define BPF_MOV64_IMM(DST, IMM) \
+	BPF_RAW_INSN(BPF_ALU64 | BPF_MOV | BPF_K, DST, 0, 0, IMM)
+#define BPF_ALU64_IMM(OP, DST, IMM) \
+	BPF_RAW_INSN(BPF_ALU64 | BPF_OP(OP) | BPF_K, DST, 0, 0, IMM)
+#define BPF_LDX_MEM(SIZE, DST, SRC, OFF) \
+	BPF_RAW_INSN(BPF_LDX | BPF_SIZE(SIZE) | BPF_MEM, DST, SRC, OFF, 0)
+#define BPF_STX_MEM(SIZE, DST, SRC, OFF) \
+	BPF_RAW_INSN(BPF_STX | BPF_SIZE(SIZE) | BPF_MEM, DST, SRC, OFF, 0)
+#define BPF_JMP_IMM(OP, DST, IMM, OFF) \
+	BPF_RAW_INSN(BPF_JMP | BPF_OP(OP) | BPF_K, DST, 0, OFF, IMM)
+#define BPF_JMP32_IMM(OP, DST, IMM, OFF) \
+	BPF_RAW_INSN(BPF_JMP32 | BPF_OP(OP) | BPF_K, DST, 0, OFF, IMM)
+#define BPF_JMP_REG(OP, DST, SRC, OFF) \
+	BPF_RAW_INSN(BPF_JMP | BPF_OP(OP) | BPF_X, DST, SRC, OFF, 0)
+#define BPF_EMIT_CALL(FUNC) \
+	BPF_RAW_INSN(BPF_JMP | BPF_CALL, 0, 0, 0, (FUNC))
+#define BPF_EXIT_INSN() \
+	BPF_RAW_INSN(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)
+#define BPF_LD_MAP_FD(DST, FD) \
+	BPF_RAW_INSN(BPF_LD | BPF_DW | BPF_IMM, DST, BPF_PSEUDO_MAP_FD, 0, (int32_t)(FD)), \
+	BPF_RAW_INSN(0, 0, 0, 0, 0)
+
+#define EBPF_RB_SIZE (64UL << 10)
+#define EBPF_RB_HDR_SZ 8UL
+#define EBPF_RB_BUSY_BIT (1U << 31)
+#define EBPF_RB_DISCARD_BIT (1U << 30)
+#define EBPF_MAX_CPUS 64
+
+struct ebpf_ev {
+	uint32_t pid;
+	uint32_t uid;
+	char comm[16];
+};
+
+_Static_assert(sizeof(struct ebpf_ev) == 24, "ebpf_ev layout");
+
+struct ebpf_trigger {
+	int rb_fd;
+	int prog_fd;
+	int pe_fd;
+	int tp_id;
+	size_t page_sz;
+	size_t rb_mask;
+	void *cons_map;
+	void *prod_map;
+	unsigned long *cons_pos;
+	unsigned long *prod_pos;
+	const uint8_t *data;
+};
 
 #define IP_OP_FADVISE 24
 #define IP_ENTER_GETEVENTS 1
@@ -174,6 +240,7 @@ static struct pmap g_pm[PM_CAP];
 static int32_t g_ts[TS_CAP];
 
 static void log_append(const char *fmt, ...);
+static int prof_exists(const char *dir, const char *proc, char *out, size_t outsz);
 
 static void on_sig(int s)
 {
@@ -880,12 +947,17 @@ static void fd_free_all(struct fdentry *cache, int *ncache)
 static int cmd_replay(int argc, char **argv)
 {
 	if (argc < 2) {
-		fprintf(stderr, "usage: io_prefetch replay <pkg>\n");
+		fprintf(stderr, "usage: io_prefetch replay <pkg> [--profile-dir <d>]\n");
 		return 1;
 	}
 	const char *pkg = argv[1];
+	const char *pdir = PROF_DIR;
+	for (int i = 2; i < argc; i++) {
+		if (!strcmp(argv[i], "--profile-dir") && i + 1 < argc)
+			pdir = argv[++i];
+	}
 	char prof[PATH_MAX];
-	snprintf(prof, sizeof prof, "%s/%s.prof", PROF_DIR, pkg);
+	snprintf(prof, sizeof prof, "%s/%s.prof", pdir, pkg);
 
 	FILE *f = fopen(prof, "r");
 	if (!f) {
@@ -1013,6 +1085,281 @@ static int cmd_replay(int argc, char **argv)
 	return 0;
 }
 
+static int sys_bpf(enum bpf_cmd cmd, union bpf_attr *attr, unsigned int size)
+{
+	return (int)syscall(SYS_bpf, cmd, attr, size);
+}
+
+static int sys_perf_event_open(struct perf_event_attr *attr, pid_t pid, int cpu,
+			       int group_fd, unsigned long flags)
+{
+	return (int)syscall(SYS_perf_event_open, attr, pid, cpu, group_fd, flags);
+}
+
+static void ebpf_close(struct ebpf_trigger *eb)
+{
+	if (!eb)
+		return;
+	if (eb->pe_fd >= 0) {
+		close(eb->pe_fd);
+		eb->pe_fd = -1;
+	}
+	if (eb->prod_map && eb->prod_map != MAP_FAILED) {
+		munmap(eb->prod_map, eb->page_sz + 2 * EBPF_RB_SIZE);
+		eb->prod_map = NULL;
+	}
+	if (eb->cons_map && eb->cons_map != MAP_FAILED) {
+		munmap(eb->cons_map, eb->page_sz);
+		eb->cons_map = NULL;
+	}
+	if (eb->prog_fd >= 0) {
+		close(eb->prog_fd);
+		eb->prog_fd = -1;
+	}
+	if (eb->rb_fd >= 0) {
+		close(eb->rb_fd);
+		eb->rb_fd = -1;
+	}
+}
+
+static int read_tp_id(const char *path)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	char buf[32];
+	ssize_t n = read(fd, buf, sizeof buf - 1);
+	close(fd);
+	if (n <= 0)
+		return -1;
+	buf[n] = 0;
+	long id = strtol(buf, NULL, 10);
+	return (id > 0 && id < INT_MAX) ? (int)id : -1;
+}
+
+/*
+ * Attach a read-only eBPF tracepoint program to task:task_rename backed by a
+ * private 64 KiB BPF_MAP_TYPE_RINGBUF. Multi-attach safe: coexists cleanly
+ * with any other eBPF hooks (netd, tc, kprobes, etc.) on the device.
+ */
+static int ebpf_setup(struct ebpf_trigger *eb, char *errbuf, size_t errsz)
+{
+	memset(eb, 0, sizeof *eb);
+	eb->rb_fd = -1;
+	eb->prog_fd = -1;
+	eb->pe_fd = -1;
+
+	eb->tp_id = read_tp_id(TRACE_ROOT "/events/task/task_rename/id");
+	if (eb->tp_id < 0) {
+		snprintf(errbuf, errsz, "task_rename id unreadable: %s", strerror(errno));
+		return -1;
+	}
+
+	eb->page_sz = (size_t)sysconf(_SC_PAGESIZE);
+	if (!eb->page_sz)
+		eb->page_sz = PAGE_BYTES;
+	eb->rb_mask = EBPF_RB_SIZE - 1;
+
+	union bpf_attr attr;
+	memset(&attr, 0, sizeof attr);
+	attr.map_type = BPF_MAP_TYPE_RINGBUF;
+	attr.max_entries = (uint32_t)EBPF_RB_SIZE;
+	snprintf(attr.map_name, sizeof attr.map_name, "iopref_rb");
+	eb->rb_fd = sys_bpf(BPF_MAP_CREATE, &attr, sizeof attr);
+	if (eb->rb_fd < 0) {
+		snprintf(errbuf, errsz, "BPF_MAP_CREATE ringbuf: %s", strerror(errno));
+		return -1;
+	}
+
+	eb->cons_map = mmap(NULL, eb->page_sz, PROT_READ | PROT_WRITE, MAP_SHARED,
+			    eb->rb_fd, 0);
+	if (eb->cons_map == MAP_FAILED) {
+		snprintf(errbuf, errsz, "mmap ringbuf cons: %s", strerror(errno));
+		ebpf_close(eb);
+		return -1;
+	}
+	eb->prod_map = mmap(NULL, eb->page_sz + 2 * EBPF_RB_SIZE, PROT_READ, MAP_SHARED,
+			    eb->rb_fd, (off_t)eb->page_sz);
+	if (eb->prod_map == MAP_FAILED) {
+		snprintf(errbuf, errsz, "mmap ringbuf prod: %s", strerror(errno));
+		ebpf_close(eb);
+		return -1;
+	}
+	eb->cons_pos = (unsigned long *)eb->cons_map;
+	eb->prod_pos = (unsigned long *)eb->prod_map;
+	eb->data = (const uint8_t *)eb->prod_map + eb->page_sz;
+
+	/*
+	 * Tracepoint ABI (verified on Linux 6.18 arm64):
+	 *   offset 12: char oldcomm[16]
+	 *   offset 28: char newcomm[16]
+	 * Filters uid >= LEARN_UID_MIN, main thread (tgid == pid), oldcomm
+	 * prefix in {"zygo", "usap", "main", "<pre"}, newcomm != "<pre".
+	 */
+	struct bpf_insn prog[] = {
+		/*  0 */ BPF_MOV64_REG(BPF_REG_6, BPF_REG_1),
+		/*  1 */ BPF_EMIT_CALL(BPF_FUNC_get_current_uid_gid),
+		/*  2 */ BPF_MOV32_REG(BPF_REG_7, BPF_REG_0),
+		/*  3 */ BPF_JMP_IMM(BPF_JLT, BPF_REG_7, LEARN_UID_MIN, 32),
+		/*  4 */ BPF_EMIT_CALL(BPF_FUNC_get_current_pid_tgid),
+		/*  5 */ BPF_MOV64_REG(BPF_REG_8, BPF_REG_0),
+		/*  6 */ BPF_ALU64_IMM(BPF_RSH, BPF_REG_8, 32),
+		/*  7 */ BPF_MOV32_REG(BPF_REG_0, BPF_REG_0),
+		/*  8 */ BPF_JMP_REG(BPF_JNE, BPF_REG_8, BPF_REG_0, 27),
+		/*  9 */ BPF_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, 12),
+		/* 10 */ BPF_JMP32_IMM(BPF_JEQ, BPF_REG_1, 0x6f67797a, 4), /* "zygo" */
+		/* 11 */ BPF_JMP32_IMM(BPF_JEQ, BPF_REG_1, 0x70617375, 3), /* "usap" */
+		/* 12 */ BPF_JMP32_IMM(BPF_JEQ, BPF_REG_1, 0x6e69616d, 2), /* "main" */
+		/* 13 */ BPF_JMP32_IMM(BPF_JEQ, BPF_REG_1, 0x6572703c, 1), /* "<pre" */
+		/* 14 */ BPF_JMP_IMM(BPF_JA, 0, 0, 21),
+		/* 15 */ BPF_LDX_MEM(BPF_W, BPF_REG_2, BPF_REG_6, 28),
+		/* 16 */ BPF_JMP32_IMM(BPF_JEQ, BPF_REG_2, 0x6572703c, 19),
+		/* 17..18 */ BPF_LD_MAP_FD(BPF_REG_1, eb->rb_fd),
+		/* 19 */ BPF_MOV64_IMM(BPF_REG_2, (int32_t)sizeof(struct ebpf_ev)),
+		/* 20 */ BPF_MOV64_IMM(BPF_REG_3, 0),
+		/* 21 */ BPF_EMIT_CALL(BPF_FUNC_ringbuf_reserve),
+		/* 22 */ BPF_JMP_IMM(BPF_JEQ, BPF_REG_0, 0, 13),
+		/* 23 */ BPF_STX_MEM(BPF_W, BPF_REG_0, BPF_REG_8, 0),
+		/* 24 */ BPF_STX_MEM(BPF_W, BPF_REG_0, BPF_REG_7, 4),
+		/* 25 */ BPF_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, 28),
+		/* 26 */ BPF_STX_MEM(BPF_W, BPF_REG_0, BPF_REG_1, 8),
+		/* 27 */ BPF_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, 32),
+		/* 28 */ BPF_STX_MEM(BPF_W, BPF_REG_0, BPF_REG_1, 12),
+		/* 29 */ BPF_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, 36),
+		/* 30 */ BPF_STX_MEM(BPF_W, BPF_REG_0, BPF_REG_1, 16),
+		/* 31 */ BPF_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_6, 40),
+		/* 32 */ BPF_STX_MEM(BPF_W, BPF_REG_0, BPF_REG_1, 20),
+		/* 33 */ BPF_MOV64_REG(BPF_REG_1, BPF_REG_0),
+		/* 34 */ BPF_MOV64_IMM(BPF_REG_2, BPF_RB_FORCE_WAKEUP),
+		/* 35 */ BPF_EMIT_CALL(BPF_FUNC_ringbuf_submit),
+		/* 36 */ BPF_MOV64_IMM(BPF_REG_0, 0),
+		/* 37 */ BPF_EXIT_INSN(),
+	};
+
+	char vlog[4096];
+	memset(vlog, 0, sizeof vlog);
+	memset(&attr, 0, sizeof attr);
+	attr.prog_type = BPF_PROG_TYPE_TRACEPOINT;
+	attr.insn_cnt = (uint32_t)(sizeof(prog) / sizeof(prog[0]));
+	attr.insns = (uint64_t)(uintptr_t)prog;
+	attr.license = (uint64_t)(uintptr_t)"GPL";
+	attr.log_level = 1;
+	attr.log_size = sizeof vlog;
+	attr.log_buf = (uint64_t)(uintptr_t)vlog;
+	snprintf(attr.prog_name, sizeof attr.prog_name, "iopref_rename");
+
+	eb->prog_fd = sys_bpf(BPF_PROG_LOAD, &attr, sizeof attr);
+	if (eb->prog_fd < 0) {
+		snprintf(errbuf, errsz, "BPF_PROG_LOAD: %s (%s)", strerror(errno), vlog);
+		ebpf_close(eb);
+		return -1;
+	}
+
+	/*
+	 * perf_event_attach_bpf_prog() attaches to tp_event->prog_array globally
+	 * across all CPUs, so a single tracepoint perf_event fd suffices.
+	 */
+	long ncpus = sysconf(_SC_NPROCESSORS_CONF);
+	if (ncpus <= 0)
+		ncpus = 8;
+	if (ncpus > EBPF_MAX_CPUS)
+		ncpus = EBPF_MAX_CPUS;
+
+	for (int c = 0; c < (int)ncpus; c++) {
+		struct perf_event_attr pe;
+		memset(&pe, 0, sizeof pe);
+		pe.type = PERF_TYPE_TRACEPOINT;
+		pe.size = sizeof pe;
+		pe.config = (uint64_t)eb->tp_id;
+		pe.sample_period = 1;
+		pe.wakeup_events = 1;
+
+		int pfd = sys_perf_event_open(&pe, -1, c, -1, PERF_FLAG_FD_CLOEXEC);
+		if (pfd < 0)
+			continue;
+		if (ioctl(pfd, PERF_EVENT_IOC_SET_BPF, eb->prog_fd) < 0 ||
+		    ioctl(pfd, PERF_EVENT_IOC_ENABLE, 0) < 0) {
+			close(pfd);
+			continue;
+		}
+		eb->pe_fd = pfd;
+		break;
+	}
+	if (eb->pe_fd < 0) {
+		snprintf(errbuf, errsz, "perf_event attach failed: %s", strerror(errno));
+		ebpf_close(eb);
+		return -1;
+	}
+	return 0;
+}
+
+/*
+ * Match an eBPF task_rename event to an existing profile in @dir.
+ * Prefers /proc/<pid>/cmdline (full package name); if setArgV0 hasn't run yet,
+ * falls back to matching the 15-char comm against .prof files in @dir (exact,
+ * or prefix match).
+ */
+static int ebpf_match_profile(const char *dir, const struct ebpf_ev *ev,
+			      char *base_out, size_t base_sz,
+			      char *proc_out, size_t proc_sz)
+{
+	char cpath[64], cmd[PATH_MAX];
+	snprintf(cpath, sizeof cpath, "/proc/%u/cmdline", ev->pid);
+	cmd[0] = 0;
+	int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		ssize_t n = read(fd, cmd, sizeof cmd - 1);
+		close(fd);
+		if (n > 0) {
+			cmd[n] = 0;
+			/* cmdline is NUL-separated; argv[0] is the process name */
+			if (cmd[0] &&
+			    strncmp(cmd, "zygote", 6) &&
+			    strncmp(cmd, "usap", 4) &&
+			    strcmp(cmd, "main") &&
+			    strncmp(cmd, "<pre", 4)) {
+				snprintf(proc_out, proc_sz, "%s", cmd);
+				if (prof_exists(dir, cmd, base_out, base_sz))
+					return 1;
+			}
+		}
+	}
+
+	char comm[17];
+	memcpy(comm, ev->comm, 16);
+	comm[16] = 0;
+	size_t clen = strlen(comm);
+	if (clen < 4)
+		return 0;
+	snprintf(proc_out, proc_sz, "%s", comm);
+	if (prof_exists(dir, comm, base_out, base_sz))
+		return 1;
+
+	/* Android prctl(PR_SET_NAME) keeps the trailing 15 chars of long pkg names */
+	DIR *d = opendir(dir);
+	if (!d)
+		return 0;
+	int found = 0;
+	struct dirent *de;
+	while ((de = readdir(d))) {
+		size_t nl = strlen(de->d_name);
+		if (nl <= 5 || strcmp(de->d_name + nl - 5, ".prof"))
+			continue;
+		size_t plen = nl - 5;
+		if (plen >= clen &&
+		    (!memcmp(de->d_name + plen - clen, comm, clen) ||
+		     !memcmp(de->d_name, comm, clen))) {
+			size_t copy = plen < base_sz - 1 ? plen : base_sz - 1;
+			memcpy(base_out, de->d_name, copy);
+			base_out[copy] = 0;
+			found = 1;
+			break;
+		}
+	}
+	closedir(d);
+	return found;
+}
+
 static int cmd_confirm(void)
 {
 	struct ring r;
@@ -1045,8 +1392,19 @@ static int cmd_confirm(void)
 	close(fd);
 	ring_free(&r);
 
-	printf("confirm mode=io_uring ring_entries=%u sqe_rc=%d failed=%llu elapsed_ms=%llu\n",
-	       RING_ENTRIES, rc, (unsigned long long)failed, (unsigned long long)el);
+	struct ebpf_trigger eb;
+	char eberr[256];
+	int eb_ok = (ebpf_setup(&eb, eberr, sizeof eberr) == 0);
+	if (eb_ok) {
+		printf("confirm mode=io_uring ring_entries=%u sqe_rc=%d failed=%llu elapsed_ms=%llu ebpf=ok tp_id=%d\n",
+		       RING_ENTRIES, rc, (unsigned long long)failed, (unsigned long long)el,
+		       eb.tp_id);
+		ebpf_close(&eb);
+	} else {
+		printf("confirm mode=io_uring ring_entries=%u sqe_rc=%d failed=%llu elapsed_ms=%llu ebpf=fallback reason=%s\n",
+		       RING_ENTRIES, rc, (unsigned long long)failed, (unsigned long long)el,
+		       eberr);
+	}
 	return (rc == 0 && failed == 0) ? 0 : 1;
 }
 
@@ -1190,16 +1548,166 @@ static pid_t reap_kids(struct child *kids, size_t *nk, pid_t record_child)
 	return alive_record;
 }
 
+static void trigger_replay(const char *self, const char *pdir, const char *src,
+			   const char *proc, const char *base,
+			   struct cool **cs, size_t *ncs, size_t *ccap,
+			   struct child **kids, size_t *nk, size_t *kcap)
+{
+	uint64_t now = now_ms();
+	uint64_t *slot = cool_slot(cs, ncs, ccap, base);
+	if (*slot && now - *slot < COOLDOWN_MS) {
+		*slot = now;
+		return;
+	}
+	*slot = now;
+
+	pid_t pid = fork();
+	if (pid == 0) {
+		int fd = open(LOGFILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
+		if (fd >= 0) {
+			dup2(fd, 1);
+			dup2(fd, 2);
+			close(fd);
+		}
+		if (strcmp(pdir, PROF_DIR) != 0)
+			execl(self, self, "replay", base, "--profile-dir", pdir, (char *)NULL);
+		else
+			execl(self, self, "replay", base, (char *)NULL);
+		_exit(127);
+	}
+	if (pid > 0)
+		kid_add(kids, nk, kcap, pid, 0);
+	log_append("%s proc=%s base=%s replay_pid=%d", src, proc, base, (int)pid);
+}
+
+static void ebpf_drain(struct ebpf_trigger *eb, const char *self, const char *pdir,
+		       struct cool **cs, size_t *ncs, size_t *ccap,
+		       struct child **kids, size_t *nk, size_t *kcap)
+{
+	unsigned long prod = __atomic_load_n(eb->prod_pos, __ATOMIC_ACQUIRE);
+	unsigned long cons = *eb->cons_pos;
+
+	while (cons < prod) {
+		const uint32_t *lp = (const uint32_t *)(eb->data + (cons & eb->rb_mask));
+		uint32_t len = __atomic_load_n(lp, __ATOMIC_ACQUIRE);
+		if (len & EBPF_RB_BUSY_BIT)
+			break;
+		uint32_t rec_len = len & ~(EBPF_RB_BUSY_BIT | EBPF_RB_DISCARD_BIT);
+		unsigned long data_off = (cons + EBPF_RB_HDR_SZ) & eb->rb_mask;
+		cons += ((unsigned long)rec_len + EBPF_RB_HDR_SZ + 7UL) & ~7UL;
+
+		if (!(len & EBPF_RB_DISCARD_BIT) && rec_len >= sizeof(struct ebpf_ev)) {
+			struct ebpf_ev ev;
+			memcpy(&ev, eb->data + data_off, sizeof ev);
+			char base[PATH_MAX], proc[PATH_MAX];
+			if (ebpf_match_profile(pdir, &ev, base, sizeof base,
+					       proc, sizeof proc)) {
+				trigger_replay(self, pdir, "ebpf_rename", proc, base,
+					       cs, ncs, ccap, kids, nk, kcap);
+			}
+		}
+		__atomic_store_n(eb->cons_pos, cons, __ATOMIC_RELEASE);
+	}
+}
+
+static void handle_logcat_line(char *line, const char *self, const char *pdir,
+			       int auto_learn,
+			       struct cool **cs, size_t *ncs, size_t *ccap,
+			       struct cool **ls, size_t *nls, size_t *lcap,
+			       struct child **kids, size_t *nk, size_t *kcap,
+			       pid_t *record_child)
+{
+	char *p = strstr(line, "am_proc_start");
+	if (!p)
+		return;
+	char *lb = strchr(p, '[');
+	char *rb = strrchr(p, ']');
+	if (!lb || !rb || rb < lb)
+		return;
+	*rb = 0;
+
+	char *tok[8];
+	int nt = 0;
+	char *save = NULL;
+	for (char *t = strtok_r(lb + 1, ",", &save); t && nt < 8;
+	     t = strtok_r(NULL, ",", &save))
+		tok[nt++] = t;
+	if (nt < 4)
+		return;
+	char *proc = tok[3];
+	if (!*proc)
+		return;
+
+	char base[PATH_MAX];
+	if (prof_exists(pdir, proc, base, sizeof base)) {
+		trigger_replay(self, pdir, "am_proc_start", proc, base,
+			       cs, ncs, ccap, kids, nk, kcap);
+		return;
+	}
+
+	if (!auto_learn || nt < 5)
+		return;
+	long uid = strtol(tok[2], NULL, 10);
+	const char *htype = tok[4];
+	if (uid < LEARN_UID_MIN)
+		return;
+	if (!strstr(htype, "activity"))
+		return;
+	if (strchr(proc, ':'))
+		return;
+
+	if (*record_child) {
+		int st;
+		pid_t r = waitpid(*record_child, &st, WNOHANG);
+		if (r == *record_child || (r < 0 && errno == ECHILD))
+			*record_child = 0;
+		else
+			return;
+	}
+	if (count_profiles(pdir) >= LEARN_MAX_PROFILES)
+		return;
+
+	uint64_t now = now_ms();
+	uint64_t *lslot = cool_slot(ls, nls, lcap, proc);
+	if (*lslot && now - *lslot < LEARN_COOLDOWN_MS)
+		return;
+	*lslot = now;
+
+	pid_t pid = fork();
+	if (pid == 0) {
+		int fd = open(LOGFILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
+		if (fd >= 0) {
+			dup2(fd, 1);
+			dup2(fd, 2);
+			close(fd);
+		}
+		char dur[32];
+		snprintf(dur, sizeof dur, "%d", LEARN_DURATION_MS);
+		execl(self, self, "record", proc, dur, "--profile-dir", pdir,
+		      "--discard-weak", (char *)NULL);
+		_exit(127);
+	}
+	if (pid > 0) {
+		*record_child = pid;
+		kid_add(kids, nk, kcap, pid, 1);
+	}
+	log_append("auto-learn proc=%s uid=%ld hosting=%s record_pid=%d",
+		   proc, uid, htype, (int)pid);
+}
+
 static int cmd_daemon(int argc, char **argv)
 {
 	const char *pdir = PROF_DIR;
 	int auto_learn = 0;
+	int use_ebpf = 1;
 
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--profile-dir") && i + 1 < argc)
 			pdir = argv[++i];
 		else if (!strcmp(argv[i], "--auto-learn"))
 			auto_learn = 1;
+		else if (!strcmp(argv[i], "--no-ebpf"))
+			use_ebpf = 0;
 	}
 
 	signal(SIGINT, on_sig);
@@ -1215,10 +1723,27 @@ static int cmd_daemon(int argc, char **argv)
 	}
 	self[l] = 0;
 
+	struct ebpf_trigger eb;
+	char eberr[256];
+	int eb_active = 0;
+	if (use_ebpf) {
+		if (ebpf_setup(&eb, eberr, sizeof eberr) == 0) {
+			eb_active = 1;
+		} else {
+			log_append("ebpf trigger fallback to logcat: %s", eberr);
+		}
+	}
+
 	FILE *fp = popen("logcat -b events -T 1 -v brief", "r");
-	if (!fp) {
+	if (!fp && !eb_active) {
 		fprintf(stderr, "popen logcat: %s\n", strerror(errno));
 		return 1;
+	}
+	int log_fd = fp ? fileno(fp) : -1;
+	if (log_fd >= 0) {
+		int fl = fcntl(log_fd, F_GETFL, 0);
+		if (fl >= 0)
+			fcntl(log_fd, F_SETFL, fl | O_NONBLOCK);
 	}
 
 	struct cool *cs = NULL, *ls = NULL;
@@ -1226,113 +1751,79 @@ static int cmd_daemon(int argc, char **argv)
 	struct child *kids = NULL;
 	size_t nk = 0, kcap = 0;
 	pid_t record_child = 0;
-	char line[8192];
+	char lbuf[8192];
+	size_t lpos = 0;
 
-	log_append("daemon start profile_dir=%s auto_learn=%d", pdir, auto_learn);
+	log_append("daemon start profile_dir=%s auto_learn=%d ebpf=%d%s",
+		   pdir, auto_learn, eb_active, eb_active ? " (task_rename ringbuf)" : "");
 
-	while (!g_stop && fgets(line, sizeof line, fp)) {
+	while (!g_stop) {
 		record_child = reap_kids(kids, &nk, record_child);
 
-		char *p = strstr(line, "am_proc_start");
-		if (!p)
-			continue;
-		char *lb = strchr(p, '[');
-		char *rb = strrchr(p, ']');
-		if (!lb || !rb || rb < lb)
-			continue;
-		*rb = 0;
+		struct pollfd pfds[2];
+		int nfds = 0;
+		int idx_eb = -1, idx_log = -1;
+		if (eb_active) {
+			idx_eb = nfds;
+			pfds[nfds].fd = eb.rb_fd;
+			pfds[nfds].events = POLLIN;
+			pfds[nfds].revents = 0;
+			nfds++;
+		}
+		if (log_fd >= 0) {
+			idx_log = nfds;
+			pfds[nfds].fd = log_fd;
+			pfds[nfds].events = POLLIN;
+			pfds[nfds].revents = 0;
+			nfds++;
+		}
+		if (nfds == 0)
+			break;
 
-		char *tok[8];
-		int nt = 0;
-		char *save = NULL;
-		for (char *t = strtok_r(lb + 1, ",", &save); t && nt < 8;
-		     t = strtok_r(NULL, ",", &save))
-			tok[nt++] = t;
-		if (nt < 4)
-			continue;
-		char *proc = tok[3];
-		if (!*proc)
-			continue;
-
-		char base[PATH_MAX];
-		if (prof_exists(pdir, proc, base, sizeof base)) {
-			uint64_t now = now_ms();
-			uint64_t *slot = cool_slot(&cs, &ncs, &ccap, base);
-			if (*slot && now - *slot < COOLDOWN_MS) {
-				*slot = now;
+		int pr = poll(pfds, (nfds_t)nfds, 250);
+		if (pr < 0) {
+			if (errno == EINTR)
 				continue;
-			}
-			*slot = now;
-
-			pid_t pid = fork();
-			if (pid == 0) {
-				int fd = open(LOGFILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
-				if (fd >= 0) {
-					dup2(fd, 1);
-					dup2(fd, 2);
-					close(fd);
+			break;
+		}
+		if (idx_eb >= 0 && (pfds[idx_eb].revents & POLLIN)) {
+			ebpf_drain(&eb, self, pdir, &cs, &ncs, &ccap, &kids, &nk, &kcap);
+		}
+		if (idx_log >= 0 && (pfds[idx_log].revents & (POLLIN | POLLHUP | POLLERR))) {
+			for (;;) {
+				ssize_t n = read(log_fd, lbuf + lpos, sizeof lbuf - 1 - lpos);
+				if (n > 0) {
+					lpos += (size_t)n;
+					lbuf[lpos] = 0;
+					char *start = lbuf, *nl;
+					while ((nl = strchr(start, '\n'))) {
+						*nl = 0;
+						handle_logcat_line(start, self, pdir, auto_learn,
+								   &cs, &ncs, &ccap, &ls, &nls, &lcap,
+								   &kids, &nk, &kcap, &record_child);
+						start = nl + 1;
+					}
+					size_t rem = lpos - (size_t)(start - lbuf);
+					if (rem && start != lbuf)
+						memmove(lbuf, start, rem);
+					lpos = (rem < sizeof lbuf - 1) ? rem : 0;
+				} else if (n == 0) {
+					log_fd = -1;
+					break;
+				} else {
+					if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+						break;
+					log_fd = -1;
+					break;
 				}
-				execl(self, self, "replay", base, (char *)NULL);
-				_exit(127);
 			}
-			if (pid > 0)
-				kid_add(&kids, &nk, &kcap, pid, 0);
-			log_append("am_proc_start proc=%s base=%s replay_pid=%d", proc, base, (int)pid);
-			continue;
 		}
-
-		if (!auto_learn)
-			continue;
-		if (nt < 5)
-			continue;
-		long uid = strtol(tok[2], NULL, 10);
-		const char *htype = tok[4];
-		if (uid < LEARN_UID_MIN)
-			continue;
-		if (!strstr(htype, "activity"))
-			continue;
-		if (strchr(proc, ':'))
-			continue;
-
-		if (record_child) {
-			int st;
-			pid_t r = waitpid(record_child, &st, WNOHANG);
-			if (r == record_child || (r < 0 && errno == ECHILD))
-				record_child = 0;
-			else
-				continue;
-		}
-		if (count_profiles(pdir) >= LEARN_MAX_PROFILES)
-			continue;
-
-		uint64_t now = now_ms();
-		uint64_t *lslot = cool_slot(&ls, &nls, &lcap, proc);
-		if (*lslot && now - *lslot < LEARN_COOLDOWN_MS)
-			continue;
-		*lslot = now;
-
-		pid_t pid = fork();
-		if (pid == 0) {
-			int fd = open(LOGFILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
-			if (fd >= 0) {
-				dup2(fd, 1);
-				dup2(fd, 2);
-				close(fd);
-			}
-			char dur[32];
-			snprintf(dur, sizeof dur, "%d", LEARN_DURATION_MS);
-			execl(self, self, "record", proc, dur, "--profile-dir", pdir,
-			      "--discard-weak", (char *)NULL);
-			_exit(127);
-		}
-		if (pid > 0) {
-			record_child = pid;
-			kid_add(&kids, &nk, &kcap, pid, 1);
-		}
-		log_append("auto-learn proc=%s uid=%ld hosting=%s record_pid=%d", proc, uid, htype, (int)pid);
 	}
 
-	pclose(fp);
+	if (eb_active)
+		ebpf_close(&eb);
+	if (fp)
+		pclose(fp);
 	while (nk) {
 		int st;
 		pid_t r = waitpid(kids[0].pid, &st, WNOHANG);
@@ -1351,10 +1842,10 @@ static void usage(void)
 	       "usage:\n"
 	       "  io_prefetch record <pkg> [duration_ms] [--profile-dir <d>] [--discard-weak]\n"
 	       "  io_prefetch replay <pkg>                 replay <pkg>.prof via io_uring fadvise\n"
-	       "  io_prefetch daemon [--profile-dir <d>] [--auto-learn]\n"
-	       "                                             watch am_proc_start, auto-replay known\n"
-	       "                                             profiles, auto-record new user apps\n"
-	       "  io_prefetch confirm                      io_uring self check\n"
+	       "  io_prefetch daemon [--profile-dir <d>] [--auto-learn] [--no-ebpf]\n"
+	       "                                             sub-ms eBPF task_rename trigger + logcat\n"
+	       "                                             am_proc_start (auto-replay & auto-learn)\n"
+	       "  io_prefetch confirm                      io_uring + eBPF self check\n"
 	       "  io_prefetch --help                       this text\n"
 	       "auto-learn: uid>=%d, hostingType contains activity, no ':' in process name,\n"
 	       "            single record child, <%d profiles, %d s per-package cooldown,\n"

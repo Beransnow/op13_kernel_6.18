@@ -72,6 +72,13 @@ OP13_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # memcomp（workflow 的 memcomp 输入）：opt/memcomp/gki.conf 一起生效、一起核对
 OP13_FORK_CONF=("$OP13_ROOT/opt/gki.conf")
 [ "${OP13_MEMCOMP:-0}" = 1 ] && OP13_FORK_CONF+=("$OP13_ROOT/opt/memcomp/gki.conf")
+# LTO 模式（workflow 的 lto 输入：thin / full / none，默认 thin）
+case "${OP13_LTO:-thin}" in
+thin) printf -- '-d LTO_NONE\n-d LTO_CLANG_FULL\n-e LTO_CLANG_THIN\n' > "$O/../lto-gki.conf"; OP13_FORK_CONF+=("$O/../lto-gki.conf") ;;
+full) printf -- '-d LTO_NONE\n-d LTO_CLANG_THIN\n-e LTO_CLANG_FULL\n' > "$O/../lto-gki.conf"; OP13_FORK_CONF+=("$O/../lto-gki.conf") ;;
+none) printf -- '-e LTO_NONE\n-d LTO_CLANG_THIN\n-d LTO_CLANG_FULL\n' > "$O/../lto-gki.conf"; OP13_FORK_CONF+=("$O/../lto-gki.conf") ;;
+*) echo "config_gki: invalid OP13_LTO=${OP13_LTO}"; exit 1 ;;
+esac
 # 插桩 PGO（workflow 的 pgo 输入）：gen 打开 CONFIG_PGO_CLANG（-fprofile-generate 收集计数），
 # use 关掉插桩、由 opt/pgo.py 注入 -fprofile-use；两种模式都关 AutoFDO，避免两套 profile 打架
 case "${OP13_PGO:-off}" in
@@ -117,8 +124,8 @@ CONFIG_FORK_CHECK = r'''# ---- op13 fork: opt/gki.conf 关掉了 GENDWARFKSYMS�
 grep -qx -- '-d GENDWARFKSYMS' "$OP13_ROOT/opt/gki.conf" && CHECK=$(echo " $CHECK " | sed -e 's/ GENDWARFKSYMS / /')
 '''
 
-THINLTO_BLOCK = r'''# ---- op13 fork: LTO 链接参数（opt/apply.sh 注入；上游 093bbed 去掉了 ThinLTO，本 fork 保留；开关在 opt/gki.conf）----
-if grep -qxE -- '-e (LTO_CLANG_THIN|LTO_CLANG_FULL)' "$ROOT/opt/gki.conf"; then
+THINLTO_BLOCK = r'''# ---- op13 fork: LTO 链接参数（opt/apply.sh 注入；OP13_LTO=thin/full 时调用 opt/thinlto.py，none 跳过）----
+if [ "${OP13_LTO:-thin}" != none ]; then
 	python3 -I "$ROOT/opt/thinlto.py" "$C"
 fi
 # ---- op13 fork: memcomp（workflow 的 memcomp 输入，OP13_MEMCOMP=1；opt/memcomp/*.patch，不含写回 swap）----

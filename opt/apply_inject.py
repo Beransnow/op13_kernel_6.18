@@ -281,6 +281,8 @@ done <<'OP13FIX'
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ch->props.err_cb)
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ev->props.err_cb)
 vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c|op13: rate-limited
+vendor/oplus/kernel/mm/mm_osvelte/lowmem-dbg.c|op13 fork: 6.18 Rust ashmem private_data
+vendor/oplus/kernel/mm/mm_osvelte/proc-memstat.c|op13 fork: 6.18 Rust ashmem private_data
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"

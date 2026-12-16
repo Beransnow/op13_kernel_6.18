@@ -33,7 +33,61 @@ T = os.path.abspath(args[0])
 # （charger/bazel/v2 -> ../v2 成了真目录），Bazel 定义编的是拷贝里那份，每一份都要修，且每一份锚点都必须正好一处
 # 每条：(文件 glob，旧文本，新文本，已修标记)。文件名匹配树里所有同名文件（prepare 把目录链接换成了拷贝），
 # 每一份都修、每一份锚点都必须正好一处。上游已有的修复不在这里重复
-FIXES = []
+FIXES = [
+    # Linux 6.18 把老的 C ashmem 换成了 Rust ashmem_rust，file->private_data 不再是 C 的
+    # struct ashmem_area；上游 scripts/oplus_fix.py 停编了 sys-ashmem.o，但漏掉了同一模块里
+    # 另外两处同样直接把 file->private_data 强转成 struct ashmem_area* 解引用的代码：
+    # 1) lowmem-dbg.c 的 iter_ashmem()：direct_reclaim 低内存 / lmkd 杀 <=200 进程触发
+    #    lowmem_dbg_dump 时必发内核缺页 Panic（2026-12-16 实机复现）
+    # 2) proc-memstat.c 的 match_file()：读 /proc/osvelte/proc_memstat 统计进程 fd 时同源炸弹
+    ("**/mm_osvelte/lowmem-dbg.c",
+     "static int iter_ashmem(const void *p, struct file *file, unsigned fd)\n"
+     "{\n"
+     "\tstruct files_acct *acct = (struct files_acct*)p;\n"
+     "\tstruct ashmem_area *asma;\n"
+     "\n"
+     "\tif (!file || !file->private_data || !is_ashmem_file(file))\n"
+     "\t\treturn 0;\n"
+     "\n"
+     "\tasma = file->private_data;\n"
+     "\tif (!asma->size || !asma->file)\n"
+     "\t\treturn 0;\n"
+     "\n"
+     "\tif (acct->show) {\n"
+     "\t\tosvelte_info(\"inode: %8ld sz: %8zu name: %s\",\n"
+     "\t\t\t     file_inode(asma->file)->i_ino, asma->size / SZ_1K,\n"
+     "\t\t\t     asma->name[ASHMEM_NAME_PREFIX_LEN] != '\\0' ?\n"
+     "\t\t\t     asma->name + ASHMEM_NAME_PREFIX_LEN : ASHMEM_NAME_DEF);\n"
+     "\t\treturn 0;\n"
+     "\t}\n"
+     "\n"
+     "\tacct->sz += asma->size;\n"
+     "\treturn 0;\n"
+     "}\n",
+     "static int iter_ashmem(const void *p, struct file *file, unsigned fd)\n"
+     "{\n"
+     "\t/* op13 fork: 6.18 Rust ashmem private_data is not C struct ashmem_area (opt/vendor_fix.py) */\n"
+     "\treturn 0;\n"
+     "}\n",
+     "op13 fork: 6.18 Rust ashmem private_data"),
+    ("**/mm_osvelte/proc-memstat.c",
+     "#ifdef CONFIG_ASHMEM\n"
+     "\tif (is_ashmem_file(file)) {\n"
+     "\t\tstruct ashmem_area *ashmem_data = file->private_data;\n"
+     "\n"
+     "\t\tif (ashmem_data->file && ashmem_data->size)\n"
+     "\t\t\tms->ashmem += SIZE_TO_PAGES(ashmem_data->size);\n"
+     "\t\treturn 0;\n"
+     "\t}\n"
+     "#endif /* CONFIG_ASHMEM */\n",
+     "#ifdef CONFIG_ASHMEM\n"
+     "\tif (is_ashmem_file(file)) {\n"
+     "\t\t/* op13 fork: 6.18 Rust ashmem private_data is not C struct ashmem_area (opt/vendor_fix.py) */\n"
+     "\t\treturn 0;\n"
+     "\t}\n"
+     "#endif /* CONFIG_ASHMEM */\n",
+     "op13 fork: 6.18 Rust ashmem private_data"),
+]
 
 # ---- 按调用点限频：把一条日志调用语句包成 { if (每分钟最多 3 次) 原语句; }。只用 printk.h 自带的
 # ratelimit_types.h（RATELIMIT_STATE_INIT_FLAGS、__ratelimit），不需要新 include；包上花括号，原来是

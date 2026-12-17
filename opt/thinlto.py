@@ -3,8 +3,10 @@
 
 上游 093bbed 去掉了 LTO 链接参数调优：GitHub 的 16 GB runner 链接 ThinLTO 时内存不够。本 fork 在自己的编译机
 上构建（20 核，Hyper-V 动态内存上限 32 GB，实测构建峰值 22.4 GB），因此保留并加强。默认 CONFIG_LTO_CLANG_FULL：
-vmlinux 用 --lto-O3 --lto-CGO3（--lto-partitions=1 一并保留：Full LTO 本来就只有一个合并单元，该参数不分
-区、也不改变内存行为，留着只为与 ThinLTO 分支对称）。整份对 KBUILD_EXTMOD 关闭，vendor 的 258 个 .ko 不受影响。
+vmlinux 用 --lto-O3 --lto-CGO3，并用 --lto-partitions=$(or $(OP13_LTO_PARTITIONS),4) 控制全程序 IR 优化完成后
+SplitModule 的并行后端 CodeGen 分区数（默认 4，适配 32 GB 内存上限，可用 OP13_LTO_PARTITIONS 覆盖）。
+它不改变 IR 优化质量或最终 CDSort / 2MB TEXT_HOT 布局，--lto-CGO3 保持不变。整份对 KBUILD_EXTMOD 关闭，
+vendor 的 258 个 .ko 不受影响。
 切回 CONFIG_LTO_CLANG_THIN 时走原来的 ThinLTO 参数集（缓存目录、并行 job、import-instr-limit），行为与之前一致。
 AutoFDO 的编译期部分在上游 perf_tune.py 的 autofdo()，不在这里；这里只修 scripts/Makefile.autofdo 里
 --lto-sample-profile 的链接期门控，让 Full LTO 不再丢掉 profile。
@@ -42,9 +44,10 @@ edit("init/Kconfig", "depends on !DEBUG_INFO_BTF || (PAHOLE_HAS_LANG_EXCLUDE && 
 # without pulling every cold pointer-chasing loop into its caller and thinning the L1 I-cache), under
 # FULL the whole module is in one unit so import-instr-limit is meaningless (ThinLTO-only), and what
 # matters is the codegen flags.
-# --lto-O3/--lto-CGO3/--lto-partitions=1 are vmlinux-only (not for external modules: the vendor .ko's
-# stack). Full LTO merges everything into one unit, so --lto-partitions=1 is a no-op there; it is kept
-# for symmetry with the THIN branch, where it does cap how many backends run at once.
+# --lto-O3/--lto-CGO3/--lto-partitions are vmlinux-only (not for external modules: the vendor .ko's
+# stack). Under Full LTO --lto-partitions controls the SplitModule parallel backend CodeGen partition
+# count after whole-program IR optimization: default 4, bounded for the 32 GB runner and overridable
+# with OP13_LTO_PARTITIONS. It does not change IR optimization quality or final code layout; --lto-CGO3 stays.
 edit("Makefile",
      "# Limit inlining across translation units to reduce binary size\n"
      "KBUILD_LDFLAGS += -mllvm -import-instr-limit=5\n",
@@ -59,7 +62,7 @@ edit("Makefile",
      "-mllvm -enable-aarch64-or-like-select -mllvm -enable-loop-distribute -mllvm -vectorizer-min-trip-count=2 "
      "-mllvm -enable-global-merge=false -mllvm -aarch64-enable-global-merge=false\n"
      "else\n"
-     "KBUILD_LDFLAGS += $(if $(KBUILD_EXTMOD),,--lto-O3 --lto-CGO3 --lto-partitions=1) "
+     "KBUILD_LDFLAGS += $(if $(KBUILD_EXTMOD),,--lto-O3 --lto-CGO3 --lto-partitions=$(or $(OP13_LTO_PARTITIONS),4)) "
      "-mllvm -partial-unrolling-threshold=16 "
      "-mllvm -enable-ext-tsp-block-placement=1 "
      "-mllvm -enable-misched=true -mllvm -misched-postra=true -mllvm -enable-aarch64-lsr-cost-opt "
@@ -67,6 +70,13 @@ edit("Makefile",
      "-mllvm -enable-global-merge=false -mllvm -aarch64-enable-global-merge=false\n"
      "endif\n",
      done="# op13 fork: LTO link flags (opt/thinlto.py)")
+
+# Older patched trees already carry the done marker (so the block above is skipped)
+# and keep --lto-partitions=1. Upgrade that token in place; this is a no-op on a
+# fresh upstream Makefile after the edit above and on every subsequent run.
+edit("Makefile",
+     "KBUILD_LDFLAGS += $(if $(KBUILD_EXTMOD),,--lto-O3 --lto-CGO3 --lto-partitions=1) ",
+     "KBUILD_LDFLAGS += $(if $(KBUILD_EXTMOD),,--lto-O3 --lto-CGO3 --lto-partitions=$(or $(OP13_LTO_PARTITIONS),4)) ")
 
 # config_data.gz is .incbin'd: under LTO the cache kept an old one
 edit("kernel/Makefile", "obj-$(CONFIG_IKCONFIG) += configs.o\n",

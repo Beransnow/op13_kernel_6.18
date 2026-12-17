@@ -47,15 +47,16 @@ on:
         type: boolean
         default: false
       pgo:
-        description: '插桩 PGO（opt/pgo.py）：off=不用；gen=CONFIG_PGO_CLANG 收集 /proc/pgo_profraw；use=用 pgo_profile 的 .profdata（-fprofile-use）'
+        description: '插桩 PGO（opt/pgo.py）：off=不用；gen=普通 CONFIG_PGO_CLANG 收集 /proc/pgo_profraw；csgen=用 pgo_profile 的 .profdata 作基础 profile 的 Full LTO CS-PGO 收集；use=用 pgo_profile 的 .profdata（-fprofile-use）'
         type: choice
         options:
           - off
           - gen
+          - csgen
           - use
         default: off
       pgo_profile:
-        description: 'use 模式读取的合并 profile（llvm-profdata merge 产物）'
+        description: 'use/csgen 模式读取的合并 profile（llvm-profdata merge 产物）'
         type: string
         default: '/home/dev/k618/pgo/vmlinux.profdata'
       lto:

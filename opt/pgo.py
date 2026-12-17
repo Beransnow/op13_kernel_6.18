@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""opt/pgo.py <src/common> -- Clang instrumented PGO, profile-use side.
+"""opt/pgo.py <src/common> -- Clang instrumented PGO: profile-use and CS-PGO generation.
 
 Runs from tools/prep_common.sh after tools/perf_tune.py and opt/thinlto.py when
-OP13_PGO=use (the workflow's pgo input). It adds the -fprofile-use flags to the
-kernel's own KBUILD_CFLAGS and KBUILD_LDFLAGS only: the block sits inside
-"ifndef KBUILD_EXTMOD", so the vendor modules built with M= never see them.
+OP13_PGO=use or csgen (the workflow's pgo input). The use side adds the
+-fprofile-use flags to the kernel's own KBUILD_CFLAGS/KBUILD_LDFLAGS only: the
+block sits inside "ifndef KBUILD_EXTMOD", so vendor modules never see them.
+
+The csgen side converts scripts/Makefile.pgo from -fprofile-generate to
+-fprofile-use=<PROFILE> -fcs-profile-generate, marks the exported raw header as
+IR|CSIR, excludes the PGO runtime and the existing early-boot PGO opt-outs from
+Full LTO (ld.lld would otherwise insert CS instrumentation at LTO link time),
+and adds --lto-cs-profile-generate to KBUILD_LDFLAGS. The use path is unchanged.
 
 The profile is checked up front (-fprofile-use= on a missing file is a build
 error much later) and each extra flag is probed with the compiler/linker that
@@ -19,6 +25,7 @@ import tempfile
 C = os.path.abspath(sys.argv[1])
 PROFILE = os.environ.get("OP13_PGO_PROFILE", "")
 MARK = "# op13 fork: PGO profile use (opt/pgo.py)"
+CSGEN_MARK = "# op13 fork: PGO csgen (opt/pgo.py)"
 
 
 def clang_ok(*flags):
@@ -57,7 +64,126 @@ def lld_lto_flag_ok(flag_args):
     return not any(w in err for w in ("unknown", "unsupported", "error:"))
 
 
+def _read(path):
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+        return f.read()
+
+
+def _write(path, text):
+    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+        f.write(text)
+
+
+def _patch_csgen(rel, old, new, what):
+    """Replace one exact anchor once; a rerun with the new text is a no-op."""
+    path = os.path.join(C, rel)
+    t = _read(path)
+    if new in t:
+        print("pgo: csgen: %s already patched" % what)
+        return
+    if old not in t:
+        sys.exit("pgo: csgen: %s anchor not found in %s" % (what, rel))
+    _write(path, t.replace(old, new, 1))
+    print("pgo: csgen: %s patched" % what)
+
+
+def csgen():
+    if not PROFILE or not os.path.isfile(PROFILE) or os.path.getsize(PROFILE) == 0:
+        sys.exit("pgo: OP13_PGO=csgen but OP13_PGO_PROFILE '%s' is missing or empty" % PROFILE)
+
+    # The normal instrumented build's Makefile.pgo line is the exact anchor
+    # expected here. Replace its whole CFLAGS_PGO_CLANG assignment only; the
+    # surrounding rules and CONFIG_PGO_CLANG guard stay untouched.
+    mk_path = os.path.join(C, "scripts/Makefile.pgo")
+    t = _read(mk_path)
+    new_line = ("CFLAGS_PGO_CLANG := -fprofile-use=%s -fcs-profile-generate "
+                "-fprofile-update=atomic -mllvm -no-pgo-warn-mismatch "
+                "-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled" % PROFILE)
+    lines = t.splitlines(True)
+    hits = [i for i, line in enumerate(lines) if line.startswith("CFLAGS_PGO_CLANG")]
+    if len(hits) != 1:
+        sys.exit("pgo: csgen: expected one CFLAGS_PGO_CLANG line in scripts/Makefile.pgo, found %d" % len(hits))
+    i = hits[0]
+    eol = "\r\n" if lines[i].endswith("\r\n") else "\n"
+    lines[i] = new_line + eol
+    new_t = "".join(lines)
+    if new_t != t:
+        _write(mk_path, new_t)
+        print("pgo: csgen: scripts/Makefile.pgo flags set")
+    else:
+        print("pgo: csgen: scripts/Makefile.pgo already carries CS-PGO flags")
+
+    # LLVM 22 InstrProfData.inc: VARIANT_MASK_IR_PROF=1<<56 and
+    # VARIANT_MASK_CSIR_PROF=1<<57.  fs.c exports PGO_RAW_VERSION_IR in the raw
+    # profile header; include both bits so llvm-profdata recognizes CS records.
+    _patch_csgen("kernel/pgo/pgo.h",
+                 "#define PGO_RAW_VERSION_IR\t(PGO_RAW_VERSION | (1ULL << 56))",
+                 "#define PGO_RAW_VERSION_IR\t(PGO_RAW_VERSION | (1ULL << 56) | (1ULL << 57))",
+                 "kernel/pgo/pgo.h raw version IR|CSIR mask")
+
+    # PGO_PROFILE := n only removes CFLAGS_PGO_CLANG; ld.lld inserts the CS
+    # instrumentation at the Full LTO link and would instrument these LTO
+    # bitcode objects anyway. Keep the runtime and the pre-existing early-boot
+    # PGO opt-outs out of LTO on the csgen path.
+    _patch_csgen("kernel/pgo/Makefile",
+                 "PGO_PROFILE := n\n\nobj-y += instrument.o",
+                 "PGO_PROFILE := n\n"
+                 "# op13 csgen: lld inserts CS-PGO at LTO link; keep the runtime itself out of LTO\n"
+                 "KBUILD_CFLAGS := $(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS))\n\n"
+                 "obj-y += instrument.o",
+                 "kernel/pgo/Makefile LTO exclusion")
+    _patch_csgen("arch/arm64/kvm/hyp/nvhe/Makefile",
+                 "# Clang PGO: EL2 execution environment\nPGO_PROFILE := n",
+                 "# Clang PGO: EL2 execution environment\nPGO_PROFILE := n\n"
+                 "# op13 csgen: lld inserts CS-PGO at LTO link; keep EL2 nVHE code out of LTO\n"
+                 "KBUILD_CFLAGS := $(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS))",
+                 "arch/arm64/kvm/hyp/nvhe/Makefile LTO exclusion")
+    _patch_csgen("arch/arm64/kvm/hyp/vhe/Makefile",
+                 "# Clang PGO: EL2 execution environment\nPGO_PROFILE := n",
+                 "# Clang PGO: EL2 execution environment\nPGO_PROFILE := n\n"
+                 "# op13 csgen: lld inserts CS-PGO at LTO link; keep EL2 VHE code out of LTO\n"
+                 "KBUILD_CFLAGS := $(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS))",
+                 "arch/arm64/kvm/hyp/vhe/Makefile LTO exclusion")
+    _patch_csgen("arch/arm64/kernel/Makefile",
+                 "PGO_PROFILE_head.o := n\nPGO_PROFILE_idreg-override.o := n\nPGO_PROFILE_kaslr.o := n",
+                 "PGO_PROFILE_head.o := n\nPGO_PROFILE_idreg-override.o := n\nPGO_PROFILE_kaslr.o := n\n"
+                 "# op13 csgen: PGO opt-out objects remain LTO bitcode; remove LTO to avoid CS instrumentation\n"
+                 "CFLAGS_REMOVE_idreg-override.o += $(CC_FLAGS_LTO)\n"
+                 "CFLAGS_REMOVE_kaslr.o += $(CC_FLAGS_LTO)",
+                 "arch/arm64/kernel/Makefile per-object LTO exclusion")
+    _patch_csgen("arch/arm64/mm/Makefile",
+                 "# Clang PGO: KASAN init runs too early\nPGO_PROFILE_kasan_init.o := n",
+                 "# Clang PGO: KASAN init runs too early\nPGO_PROFILE_kasan_init.o := n\n"
+                 "# op13 csgen: PGO opt-out object remains LTO bitcode; remove LTO to avoid CS instrumentation\n"
+                 "CFLAGS_REMOVE_kasan_init.o += $(CC_FLAGS_LTO)",
+                 "arch/arm64/mm/Makefile per-object LTO exclusion")
+
+    ldflags = ["--lto-cs-profile-generate", "-mllvm", "-no-pgo-warn-mismatch"]
+    if lld_lto_flag_ok(["-mllvm", "-instrprof-atomic-counter-update-all=true"]):
+        ldflags += ["-mllvm", "-instrprof-atomic-counter-update-all=true"]
+        print("pgo: csgen: LTO atomic counter updates enabled")
+    else:
+        print("pgo: csgen: LTO atomic counter update flag not accepted, left out")
+
+    rel = "Makefile"
+    t = _read(os.path.join(C, rel))
+    if CSGEN_MARK in t:
+        print("pgo: csgen: Makefile already carries the csgen flags")
+        return
+    block = (CSGEN_MARK + "\n"
+             "ifndef KBUILD_EXTMOD\n"
+             "KBUILD_LDFLAGS += " + " ".join(ldflags) + "\n"
+             "endif\n")
+    if not t.endswith("\n"):
+        t += "\n"
+    _write(os.path.join(C, rel), t + "\n" + block)
+    print("pgo: csgen: CS-PGO LTO flags added")
+
+
 def main():
+    if os.environ.get("OP13_PGO", "off") == "csgen":
+        csgen()
+        return
     if os.environ.get("OP13_PGO", "off") != "use":
         print("pgo: OP13_PGO != use, nothing to do")
         return

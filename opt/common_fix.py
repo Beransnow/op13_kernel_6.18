@@ -349,14 +349,14 @@ edit("lib/stackdepot.c",
      "}\n"
      "early_param(\"stack_depot_disable\", disable_stack_depot);\n")
 
-# TEXT_HOT 起始对齐到 arm64 CONT_PTE（64 KB = PAGE_SIZE * 16）边界，减少热函数段跨越 64KB
-# 连续 iTLB 块边界造成的额外 iTLB 占用，相比 2MB 对齐几乎不增加 Image 体积（最多 64 KB）。
+# TEXT_HOT 起始对齐到 2MB PMD 块（SZ_2M），消除 TEXT_HOT 与 TEXT_UNLIKELY 共享 2MB 块，
+# 使二者收敛至 2 个 2MB 块，仅增约 128 KiB padding。
 edit("include/asm-generic/vmlinux.lds.h",
      "\t\tTEXT_UNLIKELY\t\t\t\t\t\t\\\n"
      "\t\t. = ALIGN(PAGE_SIZE);\t\t\t\t\t\\\n"
      "\t\tTEXT_HOT\t\t\t\t\t\t\\\n",
      "\t\tTEXT_UNLIKELY\t\t\t\t\t\t\\\n"
-     "\t\t. = ALIGN(PAGE_SIZE * 16);\t/* op13 fork: 64K CONT_PTE align (opt/common_fix.py) */\t\\\n"
+     "\t\t. = ALIGN(SZ_2M);\t/* op13 fork: 2MB PMD align (opt/common_fix.py) */\t\\\n"
      "\t\tTEXT_HOT\t\t\t\t\t\t\\\n")
 
 print(f"common_fix: {len(changed)} changes" + (f" ({', '.join(changed)})" if changed else ""))

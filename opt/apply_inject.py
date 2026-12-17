@@ -82,9 +82,10 @@ none) printf -- '-e LTO_NONE\n-d LTO_CLANG_THIN\n-d LTO_CLANG_FULL\n' > "$O/../l
 *) echo "config_gki: invalid OP13_LTO=${OP13_LTO}"; exit 1 ;;
 esac
 # 插桩 PGO（workflow 的 pgo 输入）：gen 打开 CONFIG_PGO_CLANG（-fprofile-generate 收集计数），
-# use 关掉插桩、由 opt/pgo.py 注入 -fprofile-use；两种模式都关 AutoFDO，避免两套 profile 打架
+# csgen 同样打开 CONFIG_PGO_CLANG（opt/pgo.py 在 Full LTO 注入 CS-PGO 收集），use 关掉插桩、
+# 由 opt/pgo.py 注入 -fprofile-use；三种模式都关 AutoFDO，避免两套 profile 打架
 case "${OP13_PGO:-off}" in
-gen) printf -- '-e PGO_CLANG\n-d AUTOFDO_CLANG\n' > "$O/../pgo-gki.conf"; OP13_FORK_CONF+=("$O/../pgo-gki.conf") ;;
+gen|csgen) printf -- '-e PGO_CLANG\n-d AUTOFDO_CLANG\n' > "$O/../pgo-gki.conf"; OP13_FORK_CONF+=("$O/../pgo-gki.conf") ;;
 use) printf -- '-d PGO_CLANG\n-d AUTOFDO_CLANG\n' > "$O/../pgo-gki.conf"; OP13_FORK_CONF+=("$O/../pgo-gki.conf") ;;
 esac
 OP13_FORK_SW=$(cat "${OP13_FORK_CONF[@]}" | grep -vE '^[[:space:]]*(#|$)' | tr '\n' ' ')
@@ -94,7 +95,7 @@ OP13_FORK_SW=$(cat "${OP13_FORK_CONF[@]}" | grep -vE '^[[:space:]]*(#|$)' | tr '
 # memcomp 没有 zram：perf/gki.conf 里的 zram 开关（后端、默认算法）不可能生效，上游的逐条核对会中止构建。
 # OP13_MEMCOMP=1 时 perf 开关取自去掉 ZRAM_* 行的副本，设置和核对都用它（run #57）
 PERF_MEMCOMP = r'''# ---- op13 fork: memcomp / 插桩 PGO 时 perf/gki.conf 用过滤副本（opt/apply.sh 注入）----
-# memcomp 没有 zram（ZRAM_* 开关不可能生效）；插桩 PGO（OP13_PGO=gen/use）必定关掉 AutoFDO
+# memcomp 没有 zram（ZRAM_* 开关不可能生效）；插桩 PGO（OP13_PGO=gen/csgen/use）必定关掉 AutoFDO
 # （PGO_CLANG 与 AUTOFDO_CLANG 互斥）；DAMON 被 opt/gki.conf 的 -d DAMON 关掉时，它下面的
 # DAMON_RECLAIM / DAMON_LRU_SORT 也起不来。设置和末尾逐条核对都必须读同一份过滤后的文件，
 # 否则这些被反设的开关会被判成 "did not take"
@@ -147,9 +148,9 @@ if [ "${PERF:-1}" = 1 ] && ls "$ROOT"/opt/patches/*.patch >/dev/null 2>&1; then
 	done
 	echo "patches: $(ls "$ROOT"/opt/patches/*.patch | wc -l) patches applied to src/common"
 fi
-# ---- op13 fork: 插桩 PGO 的 use 侧（opt/pgo.py：-fprofile-use 与函数分裂，仅内核本身）----
+# ---- op13 fork: 插桩 PGO 的 use/csgen 侧（opt/pgo.py：-fprofile-use 与函数分裂 / CS-PGO 计数，仅内核本身）----
 # 必须在 thinlto.py 之后：两者都改顶层 Makefile，pgo.py 追加在文件末尾的 ifndef KBUILD_EXTMOD 里
-if [ "${OP13_PGO:-off}" = use ]; then
+if [ "${OP13_PGO:-off}" = use ] || [ "${OP13_PGO:-off}" = csgen ]; then
 	python3 -I "$ROOT/opt/pgo.py" "$C" || exit 1
 fi
 # ---- op13 fork: 对 GKI 源码的小修改（opt/common_fix.py）----

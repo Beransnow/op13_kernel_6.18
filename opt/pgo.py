@@ -21,6 +21,8 @@ is actually on PATH, so an option the toolchain does not know is left out
 instead of failing the build with -Werror=unused-command-line-argument.
 """
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -107,6 +109,73 @@ def _drop_legacy_csgen_makefile():
         head = head[:-1]
     _write(path, head + "".join(lines[4:]))
     print("pgo: csgen: removed legacy top-level Makefile csgen LDFLAGS block")
+
+
+def _profile_has_cs():
+    """Return True iff PROFILE has context-sensitive (CSIR) records."""
+    exes = []
+    for name in ("llvm-profdata", "llvm-profdata-22"):
+        path = shutil.which(name)
+        if path and path not in exes:
+            exes.append(path)
+    fallback = "/usr/lib/llvm-22/bin/llvm-profdata"
+    if os.path.isfile(fallback) and fallback not in exes:
+        exes.append(fallback)
+    last_error = ""
+    for exe in exes:
+        try:
+            r = subprocess.run([exe, "show", "--showcs", PROFILE],
+                               capture_output=True, text=True)
+        except OSError as e:
+            last_error = "%s: %s" % (exe, e)
+            continue
+        if r.returncode != 0:
+            last_error = "%s: rc=%d %s" % (exe, r.returncode,
+                                           (r.stderr or r.stdout).strip()[:200])
+            continue
+        m = re.search(r"^\s*Total functions:\s*(\d+)\s*$", r.stdout, re.M)
+        if not m:
+            last_error = "%s: no 'Total functions' line in show --showcs output" % exe
+            continue
+        n = int(m.group(1))
+        print("pgo: CS-PGO probe: Total functions: %d (%s)" % (n, PROFILE))
+        if n > 0:
+            print("pgo: CS-PGO data detected in %s (%d CS functions)" % (PROFILE, n))
+            return True
+        print("pgo: no CS-PGO data detected; using ordinary B1 IR PGO only")
+        return False
+    print("pgo: WARNING: could not probe CS-PGO data in %s (%s); "
+          "leaving CS LTO profile out" % (PROFILE, last_error or "no llvm-profdata found"))
+    return False
+
+
+def _wire_use_cs_profile_lto():
+    """Wire the CS profile into the vmlinux.o-only LTO link flags for use mode."""
+    if not _profile_has_cs():
+        return
+    cs_flag = "--lto-cs-profile-file=" + PROFILE
+    if not lld_lto_flag_ok([cs_flag]):
+        print("pgo: ld.lld rejected %s; CS-PGO LTO profile left out" % cs_flag)
+        return
+    flags = [cs_flag]
+    if lld_lto_flag_ok(["--no-lto-pgo-warn-mismatch"]):
+        flags.append("--no-lto-pgo-warn-mismatch")
+        print("pgo: ld.lld --no-lto-pgo-warn-mismatch: accepted")
+    else:
+        print("pgo: ld.lld --no-lto-pgo-warn-mismatch: not accepted, left out")
+
+    anchor = "vmlinux-o-ld-args-$(CONFIG_BUILTIN_MODULE_RANGES)\t+= -Map=$@.map\n"
+    addition = ("# op13 fork: profile-use Full LTO CS-PGO flags only for the vmlinux.o link (opt/pgo.py)\n"
+                "vmlinux-o-ld-args-y += " + " ".join(flags) + "\n")
+    path = os.path.join(C, "scripts/Makefile.vmlinux_o")
+    t = _read(path)
+    if addition in t:
+        print("pgo: CS-PGO LTO profile already wired for vmlinux.o: %s" % PROFILE)
+        return
+    if anchor not in t:
+        sys.exit("pgo: CS-PGO LTO profile detected but scripts/Makefile.vmlinux_o anchor not found")
+    _write(path, t.replace(anchor, anchor + addition, 1))
+    print("pgo: CS-PGO LTO profile enabled for vmlinux.o: %s" % PROFILE)
 
 
 def csgen():
@@ -262,6 +331,12 @@ def main():
             break
     else:
         print("pgo: LTO backend split-machine-functions: not accepted, left out")
+
+    # The merged profile can carry both B1 IR/VP and the second-level CSIR
+    # records. LLVM only consumes CS records in the LTO backend when the CS
+    # profile is passed to ld.lld, so add that flag to vmlinux.o's link args
+    # (never the global KBUILD_LDFLAGS/.ko prelinks) when CS data is present.
+    _wire_use_cs_profile_lto()
 
     rel = "Makefile"
     t = open(os.path.join(C, rel), encoding="utf-8", errors="surrogateescape").read()

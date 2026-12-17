@@ -249,17 +249,19 @@ jobs:
         run: |
           set -euo pipefail
           COMMON_HEAD=$(git -C src/common rev-parse HEAD)
-          # 头文件指纹（HDR_SCHEME=2）：已跟踪文件的改动 + 未跟踪的新头文件（prep_common/补丁新建的，
-          # 如 include/trace/hooks/creds.h）——git diff 看不到后者，MODVERSIONS=n 时它们同样影响模块 ABI
+          # 头文件指纹（HDR_SCHEME=3）：已跟踪文件的改动 + 未跟踪的新头文件（prep_common/补丁新建的，
+          # 如 include/trace/hooks/creds.h）——git diff 看不到后者，MODVERSIONS=n 时它们同样影响模块 ABI。
+          # 排除纯链接脚本头 include/asm-generic/vmlinux.lds.h（TEXT_HOT 对齐等不影响任何 .ko 的 ABI）
           HDR_HASH=$( {
-            git -C src/common diff -- include/ arch/arm64/include/
+            git -C src/common diff -- include/ arch/arm64/include/ ':(exclude)include/asm-generic/vmlinux.lds.h'
             ( cd src/common && git ls-files --others --exclude-standard -z -- include/ arch/arm64/include/ \
+                ':(exclude)include/asm-generic/vmlinux.lds.h' \
                 | sort -z | xargs -0 -r sha256sum -- )
           } | sha256sum | awk '{print $1}')
           grep -vE '^#define CONFIG_(INITRAMFS_|RD_ZSTD|RD_LZ4|CMDLINE|AUTOFDO_CLANG|CLANG_AUTOFDO|PROPELLER|PGO_CLANG|LTO$|LTO_NONE$|LTO_CLANG|FRAME_WARN|BUILD_SALT)' \
             out/gki/include/generated/autoconf.h | sort > out/cur-abi.autoconf
           CFG_HASH=$(sha256sum out/cur-abi.autoconf | awk '{print $1}')
-          printf 'COMMON_HEAD=%s\nHDR_SCHEME=2\nHDR_HASH=%s\nCFG_HASH=%s\n' "$COMMON_HEAD" "$HDR_HASH" "$CFG_HASH" > out/full-abi.stamp.pending
+          printf 'COMMON_HEAD=%s\nHDR_SCHEME=3\nHDR_HASH=%s\nCFG_HASH=%s\n' "$COMMON_HEAD" "$HDR_HASH" "$CFG_HASH" > out/full-abi.stamp.pending
           if [ "${{ inputs.mode }}" = "full" ]; then
             echo "ABI 指纹已暂存（full 全绿后将在 Collect 落盘）: head=${COMMON_HEAD:0:12} hdr=${HDR_HASH:0:12} cfg=${CFG_HASH:0:12}"
             exit 0
@@ -281,8 +283,8 @@ jobs:
             echo "::error::MODVERSIONS=n 且 src/common HEAD 变化 ($OLD_HEAD -> $COMMON_HEAD)，严禁 gki_only 复用旧模块，请改跑 mode=full"
             bad=1
           fi
-          if [ "$(sed -n 's/^HDR_SCHEME=//p' out/full-abi.stamp)" != 2 ]; then
-            echo "::warning::out/full-abi.stamp 的头文件指纹是旧算法（不含未跟踪头文件），本次跳过头文件比对；下次 full 全绿后自动更新"
+          if [ "$(sed -n 's/^HDR_SCHEME=//p' out/full-abi.stamp)" != 3 ]; then
+            echo "::warning::out/full-abi.stamp 的头文件指纹是旧算法（HDR_SCHEME=2，未排除 vmlinux.lds.h），本次跳过头文件比对；下次 full 全绿后自动更新"
           elif [ "$HDR_HASH" != "$OLD_HDR" ]; then
             echo "::error::MODVERSIONS=n 且 include/ 或 arch/arm64/include/ 相对上次 full 构建已变化 ($OLD_HDR -> $HDR_HASH)，请改跑 mode=full"
             bad=1

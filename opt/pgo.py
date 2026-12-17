@@ -7,10 +7,13 @@ OP13_PGO=use or csgen (the workflow's pgo input). The use side adds the
 block sits inside "ifndef KBUILD_EXTMOD", so vendor modules never see them.
 
 The csgen side converts scripts/Makefile.pgo from -fprofile-generate to
--fprofile-use=<PROFILE> -fcs-profile-generate, marks the exported raw header as
-IR|CSIR, excludes the PGO runtime and the existing early-boot PGO opt-outs from
-Full LTO (ld.lld would otherwise insert CS instrumentation at LTO link time),
-and adds --lto-cs-profile-generate to KBUILD_LDFLAGS. The use path is unchanged.
+-fprofile-use=<PROFILE> -fcs-profile-generate, mirrors gen's value-profiling
+CFLAGS, marks the exported raw header as IR|CSIR, and excludes the PGO runtime
+and the existing early-boot PGO opt-outs from Full LTO (ld.lld would otherwise
+insert CS instrumentation at LTO link time). Its LTO link options go only into
+vmlinux-o-ld-args-y in scripts/Makefile.vmlinux_o (LD vmlinux.o), never into
+KBUILD_LDFLAGS, because in-tree .ko module prelinks must not be instrumented.
+The use path is unchanged.
 
 The profile is checked up front (-fprofile-use= on a missing file is a build
 error much later) and each extra flag is probed with the compiler/linker that
@@ -87,6 +90,25 @@ def _patch_csgen(rel, old, new, what):
     print("pgo: csgen: %s patched" % what)
 
 
+def _drop_legacy_csgen_makefile():
+    """Remove the old global-KBUILD_LDFLAGS block left by a previous run."""
+    path = os.path.join(C, "Makefile")
+    t = _read(path)
+    idx = t.find(CSGEN_MARK + "\n")
+    if idx < 0:
+        return
+    lines = t[idx:].splitlines(True)
+    if (len(lines) < 4 or lines[1].strip() != "ifndef KBUILD_EXTMOD" or
+            not lines[2].startswith("KBUILD_LDFLAGS += --lto-cs-profile-generate") or
+            lines[3].strip() != "endif"):
+        sys.exit("pgo: csgen: legacy Makefile csgen block has an unexpected shape")
+    head = t[:idx]
+    if head.endswith("\n\n"):
+        head = head[:-1]
+    _write(path, head + "".join(lines[4:]))
+    print("pgo: csgen: removed legacy top-level Makefile csgen LDFLAGS block")
+
+
 def csgen():
     if not PROFILE or not os.path.isfile(PROFILE) or os.path.getsize(PROFILE) == 0:
         sys.exit("pgo: OP13_PGO=csgen but OP13_PGO_PROFILE '%s' is missing or empty" % PROFILE)
@@ -96,8 +118,12 @@ def csgen():
     # surrounding rules and CONFIG_PGO_CLANG guard stay untouched.
     mk_path = os.path.join(C, "scripts/Makefile.pgo")
     t = _read(mk_path)
+    # Mirror gen's value-profiling flags in CFLAGS_PGO_CLANG as well. The CS
+    # instrumentation itself is emitted by the LTO backend below, but keeping
+    # the same front-end/flags avoids non-LTO and front-end-only differences.
     new_line = ("CFLAGS_PGO_CLANG := -fprofile-use=%s -fcs-profile-generate "
-                "-fprofile-update=atomic -mllvm -no-pgo-warn-mismatch "
+                "-fprofile-update=atomic -mllvm -vp-static-alloc=true "
+                "-mllvm -vp-counters-per-site=0 -mllvm -no-pgo-warn-mismatch "
                 "-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled" % PROFILE)
     lines = t.splitlines(True)
     hits = [i for i, line in enumerate(lines) if line.startswith("CFLAGS_PGO_CLANG")]
@@ -159,25 +185,25 @@ def csgen():
                  "arch/arm64/mm/Makefile per-object LTO exclusion")
 
     ldflags = ["--lto-cs-profile-generate", "-mllvm", "-no-pgo-warn-mismatch"]
-    if lld_lto_flag_ok(["-mllvm", "-instrprof-atomic-counter-update-all=true"]):
-        ldflags += ["-mllvm", "-instrprof-atomic-counter-update-all=true"]
-        print("pgo: csgen: LTO atomic counter updates enabled")
-    else:
-        print("pgo: csgen: LTO atomic counter update flag not accepted, left out")
+    for opt in ("-instrprof-atomic-counter-update-all=true",
+                "-vp-static-alloc=true",
+                "-vp-counters-per-site=0"):
+        flag_args = ["-mllvm", opt]
+        if lld_lto_flag_ok(flag_args):
+            ldflags += flag_args
+            print("pgo: csgen: LTO option accepted: %s" % " ".join(flag_args))
+        else:
+            print("pgo: csgen: LTO option not accepted, left out: %s" % " ".join(flag_args))
 
-    rel = "Makefile"
-    t = _read(os.path.join(C, rel))
-    if CSGEN_MARK in t:
-        print("pgo: csgen: Makefile already carries the csgen flags")
-        return
-    block = (CSGEN_MARK + "\n"
-             "ifndef KBUILD_EXTMOD\n"
-             "KBUILD_LDFLAGS += " + " ".join(ldflags) + "\n"
-             "endif\n")
-    if not t.endswith("\n"):
-        t += "\n"
-    _write(os.path.join(C, rel), t + "\n" + block)
-    print("pgo: csgen: CS-PGO LTO flags added")
+    # Only the LD vmlinux.o recipe consumes vmlinux-o-ld-args-y. Keeping these
+    # flags there (not in global KBUILD_LDFLAGS) stops LD -r .ko prelinks from
+    # receiving CS instrumentation and the runtime symbols they cannot resolve.
+    anchor = "vmlinux-o-ld-args-$(CONFIG_BUILTIN_MODULE_RANGES)\t+= -Map=$@.map\n"
+    addition = ("# op13 fork: csgen Full LTO flags only for the vmlinux.o link (opt/pgo.py)\n"
+                "vmlinux-o-ld-args-y += " + " ".join(ldflags) + "\n")
+    _patch_csgen("scripts/Makefile.vmlinux_o", anchor, anchor + addition,
+                 "scripts/Makefile.vmlinux_o vmlinux.o-only CS-PGO flags")
+    _drop_legacy_csgen_makefile()
 
 
 def main():

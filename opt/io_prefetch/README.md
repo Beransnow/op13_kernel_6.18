@@ -1,59 +1,83 @@
-# io_prefetch
+# io_prefetch v2
 
-冷启动 I/O 录制 + io_uring 并发预读引擎。单文件 C，仅依赖 libc 与 Linux UAPI。
+冷启动 I/O 纯 eBPF 自学习录制 + io_uring 并发预读引擎。单文件静态 C，仅依赖 libc 与 Linux UAPI，零 libbpf 依赖。
 
 ## 编译
 
 ```
-clang --target=aarch64-linux-gnu -static -O3 -Wall -Wextra -o io_prefetch io_prefetch.c
+clang-22 --target=aarch64-linux-gnu -static -O3 -Wall -Wextra -o io_prefetch io_prefetch.c
 ```
 
 ## 子命令
 
 | 命令 | 说明 |
 | --- | --- |
-| `record <pkg> [duration_ms] [--profile-dir <d>] [--discard-weak]` | 建独立 tracefs 实例 `/sys/kernel/tracing/instances/io_prefetch`，录 `mm_filemap_add_to_page_cache`，写 `<profile-dir>/<pkg>.prof`，退出清理实例；`--discard-weak` 时结果不足 1 MiB 或不足 5 个 extent 则不写盘 |
-| `replay <pkg>` | 读 profile，经 io_uring `IORING_OP_FADVISE` 批量 `POSIX_FADV_WILLNEED`；`io_uring_setup` 失败时回退 `posix_fadvise` + `readahead` |
-| `daemon [--profile-dir <dir>] [--auto-learn] [--no-ebpf]` | 优先用内置只读 eBPF `task:task_rename` + 64 KiB `BPF_MAP_TYPE_RINGBUF` 毫秒级捕获 Zygote/USAP 子进程特化并即时回放已知 profile，同时通过统一 `poll()` 监听 `logcat -b events` 的 `am_proc_start` 驱动 `--auto-learn` 与兜底；多程序挂载安全，不影响其他 eBPF hook；eBPF 不可用时自动退回纯 logcat |
-| `confirm` | `io_uring` 与 eBPF `task_rename` 触发器自检，输出 `mode=io_uring ... ebpf=ok` |
+| `record <pkg> [duration_ms] [--profile-dir <d>] [--discard-weak] [--no-ebpf]` | 默认用 `filemap:mm_filemap_add_to_page_cache` eBPF 录制：动态读 tracefs `id`，`watch_tgid`（HASH 16）+ `rec_rb`（256 KiB RINGBUF），`--no-ebpf` 或不可用时回退原 tracefs 实例；结果与已有 profile 融合写入 `<profile-dir>/<pkg>.prof` |
+| `replay <pkg> [--profile-dir <d>]` | 读 profile，经 io_uring `IORING_OP_FADVISE` 批量 `POSIX_FADV_WILLNEED`；`io_uring_setup` 失败回退 `posix_fadvise` + `readahead`；受 PSI 自适应预算约束 |
+| `daemon [--profile-dir <dir>] [--auto-learn] [--no-ebpf]` | `task_rename` eBPF 触发器 + 2 个内存预录槽位 + `logcat -b events` `am_proc_start` 前台确认；命中 profile 即异步 replay，满足条件时同时启动 4000 ms 精炼采集 |
+| `confirm` | 自检 `io_uring`、`task_rename` 触发器、`filemap` 录制引擎与 PSI，输出 `mode=io_uring ... ebpf_trigger=ok ebpf_record=ok psi=ok` |
 
-## auto-learn
+## eBPF 录制 ABI（Linux 6.18 arm64）
 
-仅当同时满足以下条件才后台录制（4000 ms），否则一律跳过：
+- tracepoint id 每次从 `/sys/kernel/tracing/events/filemap/mm_filemap_add_to_page_cache/id` 动态读取（当前 244，不写死）。
+- 事件字段：offset 16 `i_ino` (u64)、offset 24 `index` (u64，`bytes_off = index << 12`)、offset 32 `s_dev` (u32，内核 MKDEV：`maj = s_dev >> 20`, `min = s_dev & 0xFFFFF`)、offset 36 `order` (u8，`len = 4096UL << order`)。
+- 内核事件结构固定 32 B：`{ u32 tgid; u32 s_dev; u64 ino; u64 index; u8 order; u8 pad[7]; }`，pad 显式清零；`tgid = bpf_get_current_pid_tgid() >> 32`，仅 `watch_tgid` 命中才 reserve；`bpf_ringbuf_submit(..., flags=0)` 自适应唤醒。
+- `cmd_record` 优先 eBPF；路径映射优先直接扫目标 `/proc/<pid>/maps`、`/proc/<pid>/fd`（已知 pid 时不再全扫 `/proc`）。
 
-1. `uid >= 10000`，跳过系统服务与 root 守护进程；
-2. `hostingType` 含 `activity`，跳过 service / broadcast / provider 后台唤醒；
-3. 进程名不含 `:`，跳过 `:push` `:remote` `:sandboxed_process` 等子进程；
-4. 无正在运行的录制子进程（`waitpid(WNOHANG)` 确认，单并发，避免抢占 tracefs 实例）；
-5. profile 总数 < 64；
-6. 该包距上次学习尝试 > 1800 s。
+## daemon v2：毫秒级预录 + 零误学确认
 
-录制结果总预读量 < 1 MiB 或有效 extent < 5 时丢弃不写盘。
+1. `task_rename` 触发器（原 64 KiB 触发表不变）命中已有 profile：立即异步入队 replay（带 PSI 预算）；若 `runs < 4` 且距 `updated` > 3600 s，同时把该 tgid 加入 `watch_tgid` 录 4000 ms 精炼并融合写回。
+2. 未命中 profile 的 `uid >= 10000`、进程名不含 `:` 的主进程：`task_rename` 时（0 ms）立刻加入 `watch_tgid` 开始内存预录；最多 **2** 个活跃槽位，每槽 **65536** 条事件上限。
+3. `am_proc_start` 的 `hostingType` 含 `activity` 后才把该槽标为已确认前台启动，从槽起点录满 4000 ms（或进程退出）后融合写 `.prof`。1500 ms 内未确认、或确认前看到非 activity（service/broadcast）立即从 `watch_tgid` 移除并丢弃内存缓冲，零落盘。
+4. 若 `am_proc_start` 到达时没有预录槽（例如 task_rename 未匹配），对满足 `uid >= 10000`、无 `:`、activity 的前台启动会补建 late-start 槽录 4000 ms。
+5. `SIGTERM`/`SIGINT`：主循环 `poll()` 100 ms 超时 + 信号中断，清理全部 `watch_tgid`、关闭 record/trigger BPF fd 与 map、终止并等待子 `logcat` 后干净退出（无需 SIGKILL）。
 
-## stale profile 自愈
+## profile v2 格式与多轮融合
 
-`replay` 结束统计 `unique_files` 与 `open_fail`（按去重后的文件计）。当 `unique_files >= 4` 且 `open_fail * 2 > unique_files`（App 更新后 `/data/app/~~hash==/` 路径变化导致多数文件打不开）时，自动 `unlink` 该 profile 并写日志 `stale profile removed pkg=... (open_fail=X/Y)`，下次冷启动由 `--auto-learn` 重录新版路径。
+```
+# iopref_v2 runs=<N> updated=<epoch_sec>
+<off> <len> <hits> <path>
+```
 
-## profile 格式
+- 旧 v1 三列格式 `<off> <len> <path>` 继续可读，视为 `runs=1, hits=1`。
+- 已有 profile 的第 2~4 轮精炼：新录制 extents 与旧 profile 按文件 + 区间重叠匹配，命中旧 extent `hits++`（并合并区间），新出现以 `hits=1` 纳入。
+- `runs >= 3` 自动剔除 `hits == 1` 的偶发噪声（若剔除后总字节 < 1 MiB 则保留）；结果按 `hits` 降序、同 hits 按 `first_t` 升序排序，总预读上限 64 MiB。
+- 写盘使用同目录临时文件 + `fsync` + `rename()` 原子替换。`runs >= 4` 后再次 record 则以新录制重新建 runs=1 profile。
+- `replay` 结束若 `unique_files >= 4` 且 `open_fail * 2 > unique_files`，仍自动 `unlink` 该 profile 并写 `stale profile removed pkg=...` 自愈。
 
-每行 `<offset> <len> <path>`，`offset`/`len` 均为字节。`ofs` 取自 trace 的 `REC->index << 12`，已是字节偏移；长度按 `4096 << order`。
+## PSI 自适应预算 + 回放优化
 
-录制时按首次访问时间排序，同文件内间隔 ≤ 16384 B 的区间合并，总预读量上限 64 MiB；仅保留属于目标包 PID/TID 且为真实磁盘文件的事件（排除 `/proc` `/dev` `/sys` `anon_inode` `memfd` socket/pipe 与 deleted 文件）。
+- 回放前读取 `/proc/pressure/memory`、`/proc/pressure/io` 的 `some avg10` 与 `/proc/meminfo` 的 `MemAvailable`：
+  - 正常：64 MiB；
+  - 中压（`mem avg10 >= 15.0` 或 `io avg10 >= 25.0` 或 `MemAvailable < 2500 MiB`）：16 MiB，只取排在前面的核心热段；
+  - 高压（`mem avg10 >= 40.0` 或 `MemAvailable < 1500 MiB`）：跳过并打印 `replay skipped pkg=... reason=psi_high`。
+- `fdentry` 缓存 `uint64_t size`，每个打开的文件只 `fstat()` 一次；`FD_CACHE_MAX` 提升到 **256**。
+- 回放成功（非 stale、非 skip、queued > 0）后 `utimensat()` 刷新该 `.prof` 的 mtime。
 
-回放时按 `fstat` 裁剪超出 EOF 的 extent，失败分 `failed_sqe`（SQE/CQE 失败）与 `open_fail`（按去重文件计的打开失败）两类统计。
+## LRU（128 profiles）
+
+- `LEARN_MAX_PROFILES` 提升至 **128**；写**新** profile 前若 `.prof` 数量已达上限，按 mtime 淘汰最久未使用的旧 `.prof`，并写日志 `lru evicted pkg=...`。
+- 仅成功回放的活跃包刷新 mtime；跳过、stale 或失败不会刷新。
+
+## stale profile 自愈与弱结果
+
+- 弱结果阈值不变：总字节 < 1 MiB 或有效 extent < 5 时丢弃不写盘。
+- `unique_files >= 4` 且 `open_fail * 2 > unique_files` 时删除旧 profile 等待重新学习。
 
 ## 部署
 
 ```
 /data/adb/modules/io_prefetch/
-├── bin/io_prefetch     0755
+├── bin/io_prefetch            0755 (v2)
+├── bin/io_prefetch.bak-v1     旧版回滚备份
 ├── module.prop
-├── service.sh          开机拉起 daemon --auto-learn
-└── profiles/<pkg>.prof
+├── service.sh                 开机拉起 daemon --auto-learn
+├── trim_profiles.sh
+└── profiles/<pkg>.prof        v1/v2 兼容，LRU 上限 128
 ```
 
 ## 注意
 
-- 录制与回放只读用户数据文件，不修改系统全局 `/sys/kernel/tracing` 配置，实例目录用完即删。
-- `service.sh` 与模块内脚本保持 LF 换行。
-- daemon 需 `SIGKILL` 才能立即退出（阻塞在 logcat 管道读上，`SIGTERM` 只置停止标志）。
+- 录制/回放只读用户数据文件；eBPF 录制不再创建 tracefs 实例，tracefs 回退路径退出时会清理 `/sys/kernel/tracing/instances/io_prefetch`。
+- 录制事件只读 `watch_tgid` 命中的目标 tgid；不修改全局 tracing 配置。
+- daemon 现在可由 `SIGTERM`/`SIGINT` 优雅退出；`service.sh` 会 5 秒后自动拉起。

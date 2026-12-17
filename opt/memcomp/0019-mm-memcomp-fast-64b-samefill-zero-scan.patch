@@ -1,0 +1,161 @@
+From e1306babf4cb32f78f65a5892636d6c653cffbf4 Mon Sep 17 00:00:00 2001
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:25:30 +0800
+Subject: [PATCH] mm/memcomp: fast 64B same-fill and zero scans
+
+CS-PGO showed the top kernel block (3.87e9) was the per-word loop in
+page_same_filled(), and 2.31e8 in memchr_inv() came from the full-page
+zero hint in mc16_folio_zero_hint().  Both were scalar u64 loops.
+
+Keep the four corner probes of page_same_filled() as one OR-of-XOR
+branch.  Walk eight u64 words (64B) per branch instead: the common
+val == 0 path needs only ORs; a non-zero fill XOR-accumulates eight
+differences with one check per cache line.  BUILD_BUG_ON() requires
+PAGE_SIZE to be a multiple of 64 bytes; no FPU/NEON is used, so the
+function stays usable in atomic/spinlock context.
+
+Add mc16_page_is_zero() with the same four-probe reject plus 8-way
+64B OR scan, and use it from mc16_folio_zero_hint() and
+mc16_zero_is_page(); unaligned callers keep the generic fallback.
+The zero hint is still only a placement hint: page_same_filled()
+remains mandatory after try_to_unmap(), so concurrent writes cannot be
+turned into false same-filled data.
+
+Signed-off-by: whats_up <123578293+walunt236@users.noreply.github.com>
+---
+ mm/memcomp.c            | 44 +++++++++++++++++++++++++++++++----------
+ mm/memcomp/anon_store.h |  4 +++-
+ mm/memcomp/zero.h       | 33 ++++++++++++++++++++++++++++++-
+ 3 files changed, 69 insertions(+), 12 deletions(-)
+
+diff --git a/mm/memcomp.c b/mm/memcomp.c
+index 7287e0df8ebeca97fde9a8ed7eb49a76756dff35..d3e6de18227981ab3c8db33179bd86c656b243fa 100644
+--- a/mm/memcomp.c
++++ b/mm/memcomp.c
+@@ -1506,23 +1506,47 @@ static int memcomp_decompress_payload(const void *src,
+ static bool page_same_filled(const void *addr, unsigned long *element)
+ {
+ 	const unsigned long *page = addr;
+-	const unsigned int last = PAGE_SIZE / sizeof(*page) - 1;
++	const unsigned int words = PAGE_SIZE / sizeof(unsigned long);
++	const unsigned int last = words - 1;
+ 	unsigned long val = page[0];
++	unsigned long diff;
+ 	unsigned int pos;
+ 
+ 	/*
+-	 * Probe the neighbour first, then the two ends: a page whose leading
+-	 * words happen to repeat - a partially written buffer, a zeroed
+-	 * leading field - would otherwise be walked all the way to its first
+-	 * mismatch before being rejected.  The words probed here are then
+-	 * known equal, so the loop skips them and the result is unchanged.
++	 * Probe the neighbour, the end and the middle with one branch before
++	 * walking the page.  A page whose leading words happen to repeat - a
++	 * partially written buffer, a zeroed leading field - is rejected after
++	 * four loads.  The words probed here are also covered by the full scan
++	 * below, so the result is unchanged.
+ 	 */
+-	if (val != page[1] || val != page[last] || val != page[last / 2])
++	diff = (page[1] ^ val) | (page[last] ^ val) | (page[last / 2] ^ val);
++	if (diff)
+ 		return false;
+ 
+-	for (pos = 2; pos < last; pos++) {
+-		if (val != page[pos])
+-			return false;
++	/*
++	 * The per-word loop was the top CS-PGO block (3.87e9).  Walk eight
++	 * words (a 64-byte cache line) per branch: val == 0 needs only ORs,
++	 * while a non-zero fill accumulates XOR differences.  No FPU/NEON is
++	 * used, so this stays usable under spinlocks and in atomic context.
++	 */
++	BUILD_BUG_ON(PAGE_SIZE % (8 * sizeof(unsigned long)));
++	if (!val) {
++		for (pos = 0; pos < words; pos += 8) {
++			diff = page[pos] | page[pos + 1] | page[pos + 2] |
++			       page[pos + 3] | page[pos + 4] | page[pos + 5] |
++			       page[pos + 6] | page[pos + 7];
++			if (diff)
++				return false;
++		}
++	} else {
++		for (pos = 0; pos < words; pos += 8) {
++			diff = (page[pos] ^ val) | (page[pos + 1] ^ val) |
++			       (page[pos + 2] ^ val) | (page[pos + 3] ^ val) |
++			       (page[pos + 4] ^ val) | (page[pos + 5] ^ val) |
++			       (page[pos + 6] ^ val) | (page[pos + 7] ^ val);
++			if (diff)
++				return false;
++		}
+ 	}
+ 	*element = val;
+ 	return true;
+diff --git a/mm/memcomp/anon_store.h b/mm/memcomp/anon_store.h
+index a0c01f9c52b039b81f01f6823267a7bb217e71f7..cad5ab108280e758897859a9e23d35174a0d89e7 100644
+--- a/mm/memcomp/anon_store.h
++++ b/mm/memcomp/anon_store.h
+@@ -2,6 +2,8 @@
+ #ifndef _MM_MEMCOMP_ANON_STORE_H
+ #define _MM_MEMCOMP_ANON_STORE_H
+ 
++#include "zero.h"
++
+ #ifdef CONFIG_MEMCOMP_DEBUG_STATS
+ static DEFINE_PER_CPU(u64, mc16_refresh_cross_node_pages);
+ #endif
+@@ -14,7 +16,7 @@ static inline bool mc16_folio_zero_hint(struct folio *folio)
+ 	VM_WARN_ON_ONCE_FOLIO(!folio_test_locked(folio), folio);
+ 	for (i = 0; i < folio_nr_pages(folio); i++) {
+ 		void *src = kmap_local_folio(folio, i * PAGE_SIZE);
+-		bool zero = !memchr_inv(src, 0, PAGE_SIZE);
++		bool zero = mc16_page_is_zero(src);
+ 
+ 		kunmap_local(src);
+ 		if (!zero)
+diff --git a/mm/memcomp/zero.h b/mm/memcomp/zero.h
+index e5c5e67f1a83988f61498d829b5c346b0c650f4b..ff2fd278541d7e2a227b1bbce31cde80da403b0e 100644
+--- a/mm/memcomp/zero.h
++++ b/mm/memcomp/zero.h
+@@ -196,10 +196,41 @@ static inline bool mc16_zero_entry_stat(unsigned long token,
+ 	return true;
+ }
+ 
++/*
++ * Fast all-zero page scan: four probes reject a non-zero page after four
++ * loads, then eight words (64 bytes) are ORed per branch.  It is open-coded
++ * rather than calling memchr_inv(), whose generic u64 loop was a CS-PGO
++ * hot block.  Unaligned callers retain the byte-wise generic path.
++ */
++static inline bool mc16_page_is_zero(const void *src)
++{
++	const unsigned long *p = src;
++	const unsigned int words = PAGE_SIZE / sizeof(unsigned long);
++	const unsigned int last = words - 1;
++	unsigned long diff;
++	unsigned int pos;
++
++	if (unlikely((unsigned long)src & (sizeof(unsigned long) - 1)))
++		return !memchr_inv(src, 0, PAGE_SIZE);
++
++	BUILD_BUG_ON(PAGE_SIZE % (8 * sizeof(unsigned long)));
++	diff = p[0] | p[1] | p[last] | p[last / 2];
++	if (diff)
++		return false;
++
++	for (pos = 0; pos < words; pos += 8) {
++		diff = p[pos] | p[pos + 1] | p[pos + 2] | p[pos + 3] |
++		       p[pos + 4] | p[pos + 5] | p[pos + 6] | p[pos + 7];
++		if (diff)
++			return false;
++	}
++	return true;
++}
++
+ /* Exactly one readable base page; supports unaligned input, no codec/alloc. */
+ static inline bool mc16_zero_is_page(const void *src, size_t bytes)
+ {
+-	return src && bytes == PAGE_SIZE && !memchr_inv(src, 0, PAGE_SIZE);
++	return src && bytes == PAGE_SIZE && mc16_page_is_zero(src);
+ }
+ 
+ #endif /* _MM_MEMCOMP_ZERO_H */

@@ -359,4 +359,56 @@ edit("include/asm-generic/vmlinux.lds.h",
      "\t\t. = ALIGN(SZ_2M);\t/* op13 fork: 2MB PMD align (opt/common_fix.py) */\t\\\n"
      "\t\tTEXT_HOT\t\t\t\t\t\t\\\n")
 
+# CS-PGO: binder_debug() is a real out-of-line varargs function and the hot
+# binder_ioctl/binder_transaction paths called it ~140M times.  Move the mask
+# test to the call sites and keep the varargs body in a noinline slow path.
+edit("drivers/android/binder.c",
+     "static __printf(2, 3) void binder_debug(int mask, const char *format, ...)\n"
+     "{\n"
+     "\tstruct va_format vaf;\n"
+     "\tva_list args;\n"
+     "\n"
+     "\tif (binder_debug_mask & mask) {\n"
+     "\t\tva_start(args, format);\n"
+     "\t\tvaf.va = &args;\n"
+     "\t\tvaf.fmt = format;\n"
+     "\t\tpr_info_ratelimited(\"%pV\", &vaf);\n"
+     "\t\tva_end(args);\n"
+     "\t}\n"
+     "}\n",
+     "static noinline __printf(2, 3) void __binder_debug(int mask, const char *format, ...)\n"
+     "{\n"
+     "\tstruct va_format vaf;\n"
+     "\tva_list args;\n"
+     "\n"
+     "\tif (binder_debug_mask & mask) {\n"
+     "\t\tva_start(args, format);\n"
+     "\t\tvaf.va = &args;\n"
+     "\t\tvaf.fmt = format;\n"
+     "\t\tpr_info_ratelimited(\"%pV\", &vaf);\n"
+     "\t\tva_end(args);\n"
+     "\t}\n"
+     "}\n"
+     "\n"
+     "/* op13 fork: short-circuit the out-of-line varargs call at the call sites (opt/common_fix.py) */\n"
+     "#define binder_debug(mask, x...) \\\n"
+     "\tdo { \\\n"
+     "\t\tif (unlikely(binder_debug_mask & (mask))) \\\n"
+     "\t\t\t__binder_debug(mask, x); \\\n"
+     "\t} while (0)\n")
+
+# Same shape for binder_alloc_debug: it is already a macro; just add the
+# unlikely branch hint around the runtime debug_mask test.
+edit("drivers/android/binder_alloc.c",
+     "#define binder_alloc_debug(mask, x...) \\\n"
+     "\tdo { \\\n"
+     "\t\tif (binder_alloc_debug_mask & mask) \\\n"
+     "\t\t\tpr_info_ratelimited(x); \\\n"
+     "\t} while (0)\n",
+     "#define binder_alloc_debug(mask, x...) \\\n"
+     "\tdo { \\\n"
+     "\t\tif (unlikely(binder_alloc_debug_mask & (mask))) \\\n"
+     "\t\t\tpr_info_ratelimited(x); \\\n"
+     "\t} while (0)\n")
+
 print(f"common_fix: {len(changed)} changes" + (f" ({', '.join(changed)})" if changed else ""))

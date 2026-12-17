@@ -23,6 +23,7 @@ CI 的 if: always() 步骤用 git checkout -- scripts/ tools/ 还原。
 """
 import os
 import pathlib
+import subprocess
 import sys
 
 root = pathlib.Path(sys.argv[1]).resolve()
@@ -329,6 +330,58 @@ echo "build_bootimg: opt 裁剪合计 ${_op13_saved} B"
 DROP="$DROP $OP13_MODS_DROP"
 '''
 
+TS_ENV_BLOCK = r'''# op13 fork: freeze KBUILD_BUILD_TIMESTAMP across scripts in one build (opt/apply_inject.py)
+# An explicit caller value is kept.  Otherwise reuse out/.build_timestamp (one file shared
+# by build_gki.sh and build_bootimg.sh); a fresh timestamp is written only if none exists.
+if [ -z "${KBUILD_BUILD_TIMESTAMP:-}" ]; then
+	_OP13_TS_FILE="$O/../.build_timestamp"
+	if [ -s "$_OP13_TS_FILE" ]; then
+		KBUILD_BUILD_TIMESTAMP=$(cat "$_OP13_TS_FILE")
+	else
+		KBUILD_BUILD_TIMESTAMP=$(LC_ALL=C date -u)
+		mkdir -p "$O/.."
+		printf '%s\n' "$KBUILD_BUILD_TIMESTAMP" > "$_OP13_TS_FILE"
+	fi
+fi
+export KBUILD_BUILD_TIMESTAMP'''
+
+BUILD_GKI_TS_AFTER = r'''# op13 fork: refresh one KBUILD_BUILD_TIMESTAMP for this GKI build (opt/apply_inject.py)
+if [ -n "$_OP13_TS_OVERRIDE" ]; then
+	KBUILD_BUILD_TIMESTAMP=$_OP13_TS_OVERRIDE
+else
+	KBUILD_BUILD_TIMESTAMP=$(LC_ALL=C date -u)
+fi
+export KBUILD_BUILD_TIMESTAMP
+mkdir -p "$O/.."
+printf '%s\n' "$KBUILD_BUILD_TIMESTAMP" > "$O/../.build_timestamp"
+'''
+
+CONFIG_CMDLINE_FREEZE = r'''
+# ---- op13 fork: final CMDLINE and RD_ZSTD frozen before the build (opt/apply_inject.py) ----
+# Same CMDLINE that build_bootimg.sh's FULL computes.  Workflow daily_mode=true sets
+# OP13_LOGGER=0 (BASE); daily_mode=false sets OP13_LOGGER=1 (FULL plus logger flags).
+_OP13_RAMOOPS="op13_ramoops=0x240000@0x880000000 ramoops.mem_address=0x880000000 ramoops.mem_size=0x240000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x200000 ramoops.record_size=0 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.ecc=0"
+_OP13_RAMOOPS="$_OP13_RAMOOPS loglevel=7"
+_OP13_RAMOOPS="$_OP13_RAMOOPS ramoops.console_pin=98304"
+_OP13_CMDLINE_BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"
+if [ "${OP13_PERF:-1}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE kasan=off hardened_usercopy=off"; fi
+if [ "${OP13_LOGGER:-0}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE $_OP13_RAMOOPS"; fi
+_OP13_CMDLINE_FULL="op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $_OP13_CMDLINE_BASE"
+if [ "${OP13_LOGGER:-0}" = 1 ]; then _OP13_CMDLINE_FULL="op13_deadline=60 op13_hold_reboot=1 $_OP13_CMDLINE_FULL panic=0"; fi
+_OP13_CMDLINE_FULL=${CMDLINE:-$_OP13_CMDLINE_FULL}
+_OP13_GKI_CMDLINE=$(sed -n 's/^CONFIG_CMDLINE="\(.*\)"$/\1/p' "$O/.config")
+_OP13_CMDLINE_FINAL="$_OP13_GKI_CMDLINE $_OP13_CMDLINE_FULL"
+$C/scripts/config --file "$O/.config" -e RD_ZSTD --set-str CMDLINE "$_OP13_CMDLINE_FINAL"
+$M olddefconfig >> "$O/../gki-config.log" 2>&1
+grep -qxF "CONFIG_CMDLINE=\"$_OP13_CMDLINE_FINAL\"" "$O/.config" \
+    || { echo "config_gki: final CONFIG_CMDLINE did not take"; exit 1; }
+grep -q '^CONFIG_RD_ZSTD=y' "$O/.config" \
+    || { echo "config_gki: CONFIG_RD_ZSTD did not take"; exit 1; }
+grep -q '^CONFIG_INITRAMFS_SOURCE=""$' "$O/.config" \
+    || { echo "config_gki: CONFIG_INITRAMFS_SOURCE is not empty"; exit 1; }
+echo "config_gki: final CMDLINE (OP13_LOGGER=${OP13_LOGGER:-0}) and RD_ZSTD frozen"
+'''
+
 
 def read(rel):
     with open(root / rel, "r", encoding="utf-8", newline="") as f:
@@ -362,13 +415,14 @@ def patch_env_sh():
     s = read(rel)
     changed = False
     old = 'export KBUILD_BUILD_TIMESTAMP="Sat Nov 21 00:00:00 UTC 2026"'
-    new = 'export KBUILD_BUILD_TIMESTAMP="$(LC_ALL=C date -u)"'
-    if old in s:
-        s = s.replace(old, new, 1)
-        changed = True
-        print("[opt] env.sh: KBUILD_BUILD_TIMESTAMP -> 真实时间")
-    elif new not in s:
-        raise SystemExit("[opt] env.sh: 未找到 KBUILD_BUILD_TIMESTAMP")
+    prev = 'export KBUILD_BUILD_TIMESTAMP="$(LC_ALL=C date -u)"'
+    if "op13 fork: freeze KBUILD_BUILD_TIMESTAMP" not in s:
+        if old in s or prev in s:
+            s = s.replace(old if old in s else prev, TS_ENV_BLOCK, 1)
+            changed = True
+            print("[opt] env.sh: KBUILD_BUILD_TIMESTAMP -> per-build frozen timestamp")
+        else:
+            raise SystemExit("[opt] env.sh: 未找到 KBUILD_BUILD_TIMESTAMP")
     old_id = 'export KBUILD_BUILD_HOST=build-host KBUILD_BUILD_USER=build-user KBUILD_BUILD_VERSION=1'
     new_id = 'export KBUILD_BUILD_HOST="ubuntu-build" KBUILD_BUILD_USER="OnePlus" KBUILD_BUILD_VERSION=1'
     if old_id in s:
@@ -419,34 +473,47 @@ def patch_config_gki():
             raise SystemExit("[opt] config_gki.sh: CHECK 循环锚点 count != 1")
         s = s.replace(anchor, CONFIG_FORK_CHECK + anchor, 1)
         print("[opt] config_gki.sh: 必开检查随 opt/gki.conf 去掉 GENDWARFKSYMS（ThinLTO）")
+    if "op13 fork: final CMDLINE and RD_ZSTD frozen" not in s:
+        s = s.rstrip("\n") + "\n" + CONFIG_CMDLINE_FREEZE
+        print("[opt] config_gki.sh: 提前冻结最终 CONFIG_CMDLINE 与 CONFIG_RD_ZSTD")
     write(rel, s)
 
 
 def patch_build_gki():
     rel = "scripts/build_gki.sh"
     s = read(rel)
-    if "_OP13_WANT_SFX" in s:
-        return
-    lines = s.split("\n")
-    i = None
-    for k, ln in enumerate(lines):
-        if "ShiftPorts$" in ln and "grep -qE" in ln:
-            i = k
-            break
-    if i is None:
-        raise SystemExit("[opt] build_gki.sh: 未找到 kernel release 断言")
-    if "build_gki: kernel release is" not in lines[i + 1]:
-        raise SystemExit("[opt] build_gki.sh: 未找到 kernel release 断言续行")
-    lines[i:i + 2] = [
-        '_OP13_KREL=$(cat "$O/include/config/kernel.release")',
-        '_OP13_WANT_SFX="${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"',
-        'case "$_OP13_KREL" in',
-        '\t6.18.*-"$_OP13_WANT_SFX") ;;',
-        '\t*) echo "build_gki: kernel release is $_OP13_KREL (want 6.18.*-$_OP13_WANT_SFX)"; exit 1 ;;',
-        'esac',
-    ]
-    write(rel, "\n".join(lines))
-    print("[opt] build_gki.sh: kernel release 校验改为 kernel_suffix 动态匹配")
+    if "op13 fork: refresh one KBUILD_BUILD_TIMESTAMP" not in s:
+        anchor = '. "$(dirname "$0")/env.sh"\n'
+        if s.count(anchor) != 1:
+            raise SystemExit("[opt] build_gki.sh: env.sh source anchor count != 1")
+        s = s.replace(
+            anchor,
+            '_OP13_TS_OVERRIDE=${KBUILD_BUILD_TIMESTAMP:-}\n' + anchor + BUILD_GKI_TS_AFTER,
+            1,
+        )
+        print("[opt] build_gki.sh: 每次 GKI 构建刷新 out/.build_timestamp")
+    if "_OP13_WANT_SFX" not in s:
+        lines = s.split("\n")
+        i = None
+        for k, ln in enumerate(lines):
+            if "ShiftPorts$" in ln and "grep -qE" in ln:
+                i = k
+                break
+        if i is None:
+            raise SystemExit("[opt] build_gki.sh: 未找到 kernel release 断言")
+        if "build_gki: kernel release is" not in lines[i + 1]:
+            raise SystemExit("[opt] build_gki.sh: 未找到 kernel release 断言续行")
+        lines[i:i + 2] = [
+            '_OP13_KREL=$(cat "$O/include/config/kernel.release")',
+            '_OP13_WANT_SFX="${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"',
+            'case "$_OP13_KREL" in',
+            '\t6.18.*-"$_OP13_WANT_SFX") ;;',
+            '\t*) echo "build_gki: kernel release is $_OP13_KREL (want 6.18.*-$_OP13_WANT_SFX)"; exit 1 ;;',
+            'esac',
+        ]
+        s = "\n".join(lines)
+        print("[opt] build_gki.sh: kernel release 校验改为 kernel_suffix 动态匹配")
+    write(rel, s)
 
 
 def patch_prep_common():
@@ -612,4 +679,5 @@ if __name__ == "__main__":
     patch_perf_tune()
     patch_build_vendor()
     patch_build_bootimg()
+    subprocess.run([sys.executable, "-I", str(root / "opt" / "fast_relink.py"), str(root)], check=True)
     print("[opt] apply_inject 完成")

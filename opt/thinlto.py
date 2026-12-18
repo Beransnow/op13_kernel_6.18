@@ -9,6 +9,8 @@ SplitModule 的并行后端 CodeGen 分区数。CONFIG_DEBUG_INFO_DWARF5=y 下 S
 仅在更大内存宿主机可经 OP13_LTO_PARTITIONS 手动调大。它不改变 IR 优化质量或最终 CDSort / 2MB TEXT_HOT 布局，
 --lto-CGO3 保持不变。整份对 KBUILD_EXTMOD 关闭，vendor 的 258 个 .ko 不受影响。
 切回 CONFIG_LTO_CLANG_THIN 时走原来的 ThinLTO 参数集（缓存目录、并行 job、import-instr-limit），行为与之前一致。
+Full LTO 链接期补上与 perf_tune.py 前端一致的 -mllvm -enable-load-pre 与
+-mllvm -enable-constraint-elimination（clang-22/ld.lld-22 实测接受且无告警）。
 AutoFDO 的编译期部分在上游 perf_tune.py 的 autofdo()，不在这里；这里只修 scripts/Makefile.autofdo 里
 --lto-sample-profile 的链接期门控，让 Full LTO 不再丢掉 profile。
 配置开关（LTO_CLANG_FULL，及随之关闭的 MODVERSIONS、GENDWARFKSYMS）在 opt/gki.conf。
@@ -65,7 +67,7 @@ edit("Makefile",
      "-mllvm -enable-global-merge=false -mllvm -aarch64-enable-global-merge=false\n"
      "else\n"
      "KBUILD_LDFLAGS += $(if $(KBUILD_EXTMOD),,--lto-O3 --lto-CGO3 --lto-partitions=$(or $(OP13_LTO_PARTITIONS),1)) "
-     "-mllvm -partial-unrolling-threshold=16 "
+     "-mllvm -partial-unrolling-threshold=16 -mllvm -enable-load-pre -mllvm -enable-constraint-elimination "
      "-mllvm -enable-ext-tsp-block-placement=1 "
      "-mllvm -enable-misched=true -mllvm -misched-postra=true -mllvm -enable-aarch64-lsr-cost-opt "
      "-mllvm -enable-aarch64-or-like-select -mllvm -enable-loop-distribute -mllvm -vectorizer-min-trip-count=2 "
@@ -85,6 +87,18 @@ if _PART_OLD4 in _mt:
     edit("Makefile", _PART_OLD4, _PART_NEW1)
 elif _PART_NEW1 not in _mt:
     edit("Makefile", _PART_OLD1, _PART_NEW1)
+
+# Trees already carrying the block marker skip the template above.  Add the two
+# Full-LTO optimization flags (already present in perf_tune.py's front-end flags)
+# in place, only after the FULL branch's --lto-partitions prefix (the THIN branch
+# keeps its own import-instr-limit line unchanged).  The Full branch is one
+# logical make line, so anchor with its partition prefix, not with a newline.
+_FULL_LOAD_OLD = _PART_NEW1 + "-mllvm -partial-unrolling-threshold=16 "
+_FULL_LOAD_NEW = _FULL_LOAD_OLD + "-mllvm -enable-load-pre -mllvm -enable-constraint-elimination "
+edit("Makefile",
+     _FULL_LOAD_OLD,
+     _FULL_LOAD_NEW,
+     done=_FULL_LOAD_NEW)
 
 # config_data.gz is .incbin'd: under LTO the cache kept an old one
 edit("kernel/Makefile", "obj-$(CONFIG_IKCONFIG) += configs.o\n",

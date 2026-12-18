@@ -80,6 +80,7 @@
 #define EBPF_RB_BUSY_BIT (1U << 31)
 #define EBPF_RB_DISCARD_BIT (1U << 30)
 #define EBPF_MAX_CPUS 64
+#define WATCH_TGID_MAX 32
 
 struct ebpf_ev {
 	uint32_t pid;
@@ -207,10 +208,12 @@ _Static_assert(sizeof(struct ip_params) == 120, "params layout");
 #define TS_CAP 65536
 #define SCAN_INTERVAL_MS 250
 #define LINE_MAX_LEN 16384
-#define PRE_CONFIRM_MS 1500
-#define REC_SLOTS 2
+#define PRE_CONFIRM_MS 2500
+#define REC_SLOTS 8
 #define SLOT_MAX_EVENTS 65536
 #define REFINE_INTERVAL_S 3600
+
+_Static_assert(WATCH_TGID_MAX >= REC_SLOTS, "watch_tgid must cover all rec slots");
 
 struct ring {
 	int fd;
@@ -285,6 +288,7 @@ struct recslot {
 	uint32_t tgid;
 	char proc[PATH_MAX];
 	char base[PATH_MAX];
+	char comm[17];
 	uint64_t start_ms;
 	uint64_t confirm_deadline_ms;
 	uint64_t end_ms;
@@ -1992,7 +1996,7 @@ static int ebpf_rec_open(struct ebpf_rec *er, char *errbuf, size_t errsz)
 	attr.map_type = BPF_MAP_TYPE_HASH;
 	attr.key_size = sizeof(uint32_t);
 	attr.value_size = sizeof(uint32_t);
-	attr.max_entries = 16;
+	attr.max_entries = WATCH_TGID_MAX;
 	snprintf(attr.map_name, sizeof attr.map_name, "watch_tgid");
 	er->watch_fd = sys_bpf(BPF_MAP_CREATE, &attr, sizeof attr);
 	if (er->watch_fd < 0) {
@@ -2160,35 +2164,44 @@ static void ebpf_rec_drain(struct ebpf_rec *er,
 }
 
 /*
+ * Read the full argv[0] installed by Android's setArgV0() in
+ * /proc/<pid>/cmdline. Ignore transient zygote/usap names.
+ */
+static int read_proc_cmdline(uint32_t pid, char *buf, size_t bufsz)
+{
+	char path[64];
+	if (bufsz < 2)
+		return -1;
+	snprintf(path, sizeof path, "/proc/%u/cmdline", pid);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	ssize_t n = read(fd, buf, bufsz - 1);
+	close(fd);
+	if (n <= 0)
+		return -1;
+	buf[n] = 0;
+	if (!buf[0] || !strncmp(buf, "zygote", 6) || !strncmp(buf, "usap", 4) ||
+	    !strcmp(buf, "main") || !strncmp(buf, "<pre", 4))
+		return -1;
+	return 0;
+}
+
+/*
  * Match an eBPF task_rename event to an existing profile in @dir.
  * Prefers /proc/<pid>/cmdline (full package name); if setArgV0 hasn't run yet,
  * falls back to matching the 15-char comm against .prof files in @dir (exact,
- * or prefix match).
+ * or suffix/prefix match).
  */
 static int ebpf_match_profile(const char *dir, const struct ebpf_ev *ev,
 			      char *base_out, size_t base_sz,
 			      char *proc_out, size_t proc_sz)
 {
-	char cpath[64], cmd[PATH_MAX];
-	snprintf(cpath, sizeof cpath, "/proc/%u/cmdline", ev->pid);
-	cmd[0] = 0;
-	int fd = open(cpath, O_RDONLY | O_CLOEXEC);
-	if (fd >= 0) {
-		ssize_t n = read(fd, cmd, sizeof cmd - 1);
-		close(fd);
-		if (n > 0) {
-			cmd[n] = 0;
-			/* cmdline is NUL-separated; argv[0] is the process name */
-			if (cmd[0] &&
-			    strncmp(cmd, "zygote", 6) &&
-			    strncmp(cmd, "usap", 4) &&
-			    strcmp(cmd, "main") &&
-			    strncmp(cmd, "<pre", 4)) {
-				snprintf(proc_out, proc_sz, "%s", cmd);
-				if (prof_exists(dir, cmd, base_out, base_sz))
-					return 1;
-			}
-		}
+	char cmd[PATH_MAX];
+	if (read_proc_cmdline(ev->pid, cmd, sizeof cmd) == 0) {
+		snprintf(proc_out, proc_sz, "%s", cmd);
+		if (prof_exists(dir, cmd, base_out, base_sz))
+			return 1;
 	}
 
 	char comm[17];
@@ -2485,6 +2498,37 @@ static struct recslot *slot_find_tgid(struct recslot *slots, uint32_t tgid)
 	return NULL;
 }
 
+static struct recslot *slot_find_name(struct recslot *slots, const char *proc)
+{
+	struct recslot *exact = NULL, *suffix = NULL;
+	int exact_ambiguous = 0, suffix_ambiguous = 0;
+	for (int i = 0; i < REC_SLOTS; i++) {
+		struct recslot *s = &slots[i];
+		if (!s->used || s->confirmed || s->refine)
+			continue;
+		if (!strcmp(s->proc, proc) || (s->base[0] && !strcmp(s->base, proc))) {
+			if (exact)
+				exact_ambiguous = 1;
+			else
+				exact = s;
+			continue;
+		}
+		/* Only the original, genuinely 15-byte comm may use suffix matching. */
+		size_t clen = strlen(s->comm), plen = strlen(proc);
+		if (clen == 15 && plen > clen && !strcmp(proc + plen - clen, s->comm)) {
+			if (suffix)
+				suffix_ambiguous = 1;
+			else
+				suffix = s;
+		}
+	}
+	if (exact_ambiguous)
+		return NULL;
+	if (exact)
+		return exact;
+	return suffix_ambiguous ? NULL : suffix;
+}
+
 static struct recslot *slot_alloc(struct recslot *slots)
 {
 	for (int i = 0; i < REC_SLOTS; i++)
@@ -2700,11 +2744,23 @@ static void maybe_start_learn(struct recslot *slots, struct ebpf_rec *er,
 		return;
 	if (slot_find_tgid(slots, ev->pid))
 		return;
-	struct recslot *s = slot_start(slots, er, ev->pid, comm, NULL, 0, 0, now_ms());
-	if (s)
-		log_append("preelearn start pid=%u proc=%s", ev->pid, comm);
-	else
-		log_append("preelearn skipped pid=%u proc=%s slots full", ev->pid, comm);
+	/*
+	 * comm is limited to 15 bytes and long package names arrive truncated
+	 * (com.twitter.android -> "twitter.android"). Resolve full argv[0] now;
+	 * am_proc_start can still overwrite it with the authoritative proc name.
+	 */
+	char proc[PATH_MAX];
+	if (read_proc_cmdline(ev->pid, proc, sizeof proc) != 0)
+		snprintf(proc, sizeof proc, "%s", comm);
+	if (strchr(proc, ':'))
+		return;
+	struct recslot *s = slot_start(slots, er, ev->pid, proc, proc, 0, 0, now_ms());
+	if (s) {
+		snprintf(s->comm, sizeof s->comm, "%s", comm);
+		log_append("preelearn start pid=%u proc=%s", ev->pid, proc);
+	} else {
+		log_append("preelearn skipped pid=%u proc=%s slots full", ev->pid, proc);
+	}
 }
 
 static void ebpf_drain(struct ebpf_trigger *eb, const char *self, const char *pdir,
@@ -2830,13 +2886,41 @@ static void handle_logcat_line(char *line, const char *self, const char *pdir,
 		return;
 	const char *htype = tok[4];
 	struct recslot *s = slot_find_tgid(slots, (uint32_t)pid);
+	if (!s)
+		s = slot_find_name(slots, proc);
 	if (s) {
 		if (s->refine || s->confirmed)
 			return;
+		/* Replace the possibly 15-byte comm name with the full proc name. */
+		snprintf(s->proc, sizeof s->proc, "%s", proc);
+		snprintf(s->base, sizeof s->base, "%s", proc);
 		if (uid >= LEARN_UID_MIN && !strchr(proc, ':') && strstr(htype, "activity")) {
-			s->confirmed = 1;
-			snprintf(s->proc, sizeof s->proc, "%s", proc);
-			snprintf(s->base, sizeof s->base, "%s", proc);
+			if (s->tgid != (uint32_t)pid) {
+				uint32_t old = s->tgid;
+				if (!er) {
+					log_append("preelearn rekey failed old_pid=%u pid=%d pkg=%s: no rec engine",
+						   old, pid, proc);
+					slot_reset(s);
+					slots_clear_if_idle(slots);
+					return;
+				}
+				/*
+				 * A suffix-matched slot belongs to an older tgid; its events and
+				 * timestamps are not valid for this pid. Drop it and start a fresh
+				 * confirmed capture (slot_start also registers ts_add/scan/watcher).
+				 */
+				slot_drop(slots, s, er, "rekey");
+				s = slot_start(slots, er, (uint32_t)pid, proc, proc, 0, 1, now_ms());
+				if (!s) {
+					log_append("preelearn rekey failed old_pid=%u pid=%d pkg=%s",
+						   old, pid, proc);
+					return;
+				}
+				log_append("preelearn rekey old_pid=%u pid=%d pkg=%s",
+					   old, pid, proc);
+			} else {
+				s->confirmed = 1;
+			}
 			log_append("preelearn confirm pid=%d pkg=%s uid=%ld hosting=%s", pid, proc, uid, htype);
 		} else {
 			slot_drop(slots, s, er, !strstr(htype, "activity") ? "no_activity" :
@@ -3008,7 +3092,7 @@ static int cmd_daemon(int argc, char **argv)
 				continue;
 			}
 			if (!s->confirmed && nowm >= s->confirm_deadline_ms) {
-				slot_drop(slots, s, rec_active ? &er : NULL, "no_activity");
+				slot_drop(slots, s, rec_active ? &er : NULL, "confirm_timeout");
 				continue;
 			}
 			if (nowm >= s->end_ms) {
@@ -3052,11 +3136,12 @@ static void usage(void)
 	       "  io_prefetch confirm\n"
 	       "  io_prefetch --help\n"
 	       "record=filemap eBPF (fallback tracefs) + v2 profile fusion; replay=io_uring + PSI budget\n"
-	       "daemon=task_rename eBPF trigger + 2x1500ms pre-record slots + logcat confirm\n"
-	       "auto-learn: uid>=%d, activity within 1500 ms, no ':' in process name, %d slots,\n"
+	       "daemon=task_rename eBPF trigger + %dx%dms pre-record slots + logcat confirm\n"
+	       "auto-learn: uid>=%d, activity within %d ms, no ':' in process name, %d slots,\n"
 	       "            %d ms capture, %d profiles LRU, discard under %lu MiB or %d extents\n"
 	       "paths: profiles=%s log=%s\n",
-	       LEARN_UID_MIN, REC_SLOTS, LEARN_DURATION_MS, LEARN_MAX_PROFILES,
+	       REC_SLOTS, PRE_CONFIRM_MS, LEARN_UID_MIN, PRE_CONFIRM_MS, REC_SLOTS,
+	       LEARN_DURATION_MS, LEARN_MAX_PROFILES,
 	       LEARN_MIN_BYTES >> 20, LEARN_MIN_EXTENTS, PROF_DIR, LOGFILE);
 }
 

@@ -12,9 +12,9 @@ clang-22 --target=aarch64-linux-gnu -static -O3 -Wall -Wextra -o io_prefetch io_
 
 | 命令 | 说明 |
 | --- | --- |
-| `record <pkg> [duration_ms] [--profile-dir <d>] [--discard-weak] [--no-ebpf]` | 默认用 `filemap:mm_filemap_add_to_page_cache` eBPF 录制：动态读 tracefs `id`，`watch_tgid`（HASH 16）+ `rec_rb`（256 KiB RINGBUF），`--no-ebpf` 或不可用时回退原 tracefs 实例；结果与已有 profile 融合写入 `<profile-dir>/<pkg>.prof` |
+| `record <pkg> [duration_ms] [--profile-dir <d>] [--discard-weak] [--no-ebpf]` | 默认用 `filemap:mm_filemap_add_to_page_cache` eBPF 录制：动态读 tracefs `id`，`watch_tgid`（HASH 32）+ `rec_rb`（256 KiB RINGBUF），`--no-ebpf` 或不可用时回退原 tracefs 实例；结果与已有 profile 融合写入 `<profile-dir>/<pkg>.prof` |
 | `replay <pkg> [--profile-dir <d>]` | 读 profile，经 io_uring `IORING_OP_FADVISE` 批量 `POSIX_FADV_WILLNEED`；`io_uring_setup` 失败回退 `posix_fadvise` + `readahead`；受 PSI 自适应预算约束 |
-| `daemon [--profile-dir <dir>] [--auto-learn] [--no-ebpf]` | `task_rename` eBPF 触发器 + 2 个内存预录槽位 + `logcat -b events` `am_proc_start` 前台确认；命中 profile 即异步 replay，满足条件时同时启动 4000 ms 精炼采集 |
+| `daemon [--profile-dir <dir>] [--auto-learn] [--no-ebpf]` | `task_rename` eBPF 触发器 + 8 个内存预录槽位 + `logcat -b events` `am_proc_start` 前台确认；命中 profile 即异步 replay，满足条件时同时启动 4000 ms 精炼采集 |
 | `confirm` | 自检 `io_uring`、`task_rename` 触发器、`filemap` 录制引擎与 PSI，输出 `mode=io_uring ... ebpf_trigger=ok ebpf_record=ok psi=ok` |
 
 ## eBPF 录制 ABI（Linux 6.18 arm64）
@@ -27,9 +27,10 @@ clang-22 --target=aarch64-linux-gnu -static -O3 -Wall -Wextra -o io_prefetch io_
 ## daemon v2：毫秒级预录 + 零误学确认
 
 1. `task_rename` 触发器（原 64 KiB 触发表不变）命中已有 profile：立即异步入队 replay（带 PSI 预算）；若 `runs < 4` 且距 `updated` > 3600 s，同时把该 tgid 加入 `watch_tgid` 录 4000 ms 精炼并融合写回。
-2. 未命中 profile 的 `uid >= 10000`、进程名不含 `:` 的主进程：`task_rename` 时（0 ms）立刻加入 `watch_tgid` 开始内存预录；最多 **2** 个活跃槽位，每槽 **65536** 条事件上限。
-3. `am_proc_start` 的 `hostingType` 含 `activity` 后才把该槽标为已确认前台启动，从槽起点录满 4000 ms（或进程退出）后融合写 `.prof`。1500 ms 内未确认、或确认前看到非 activity（service/broadcast）立即从 `watch_tgid` 移除并丢弃内存缓冲，零落盘。
-4. 若 `am_proc_start` 到达时没有预录槽（例如 task_rename 未匹配），对满足 `uid >= 10000`、无 `:`、activity 的前台启动会补建 late-start 槽录 4000 ms。
+2. 未命中 profile 的 `uid >= 10000`、进程名不含 `:` 的主进程：`task_rename` 时（0 ms）立刻加入 `watch_tgid` 开始内存预录；最多 **8** 个活跃槽位，每槽 **65536** 条事件上限。事件数组按需 `mmap` 增长（首块 1024 条），槽结束/丢弃时 `munmap` 归还；`watch_tgid` HASH 上限 **32**，为 8 槽并留余量。
+   - 建槽时优先读 `/proc/<tgid>/cmdline` 的完整 argv[0] 作为 `proc/base`，同时单独保留原始 15 字节 `comm`（如 `com.twitter.android` → `twitter.android`），后者只用于未确认槽的后缀匹配，避免长包名在建槽/日志阶段被截断。
+3. `am_proc_start` 先按 tgid/pid 精确匹配未确认槽；若 pid 无槽，才尝试 exact `proc` 或**唯一**的原始 15 字节 comm 后缀候选（多候选不猜）。后缀命中旧 tgid 槽时丢弃它，并以 ActivityManager 报告的 pid 重新 `slot_start` 一个 confirmed 槽（重新 `ts_add`、scan、开 4000 ms 窗口，不继承旧事件），记 `preelearn rekey`。正常同 pid 确认时用完整 `proc` 覆盖槽内 comm 名。`hostingType` 含 `activity` 后才标为已确认前台启动，从槽起点录满 4000 ms（或进程退出）后融合写 `.prof`。**2500 ms** 内未确认（`reason=confirm_timeout`），或确认前明确看到非 activity（service/broadcast，`reason=no_activity`）立即从 `watch_tgid` 移除并丢弃内存缓冲，零落盘。
+4. 若 `am_proc_start` 到达时没有预录槽（例如 task_rename 未匹配），对满足 `uid >= 10000`、无 `:`、activity 的前台启动会补建 late-start 槽录 4000 ms；槽位未满（最多 8 个）时可直接接住。
 5. `SIGTERM`/`SIGINT`：主循环 `poll()` 100 ms 超时 + 信号中断，清理全部 `watch_tgid`、关闭 record/trigger BPF fd 与 map、终止并等待子 `logcat` 后干净退出（无需 SIGKILL）。
 
 ## profile v2 格式与多轮融合
@@ -70,11 +71,16 @@ clang-22 --target=aarch64-linux-gnu -static -O3 -Wall -Wextra -o io_prefetch io_
 /data/adb/modules/io_prefetch/
 ├── bin/io_prefetch            0755 (v2)
 ├── bin/io_prefetch.bak-v1     旧版回滚备份
+├── bin/io_prefetch.bak-v2     Bug 修复前 v2 回滚备份
 ├── module.prop
 ├── service.sh                 开机拉起 daemon --auto-learn
+├── service.sh.bak             修改前脚本备份
 ├── trim_profiles.sh
+├── trim_profiles.sh.bak       修改前脚本备份
 └── profiles/<pkg>.prof        v1/v2 兼容，LRU 上限 128
 ```
+
+- **开机 CE 解锁保护**：`service.sh` 调 `trim_profiles.sh` 之前等待 user 0 CE 就绪（`/data/user/0/android` 存在，且 `sys.user.0.ce_available` 为 `1`/`true` 或 `dumpsys user` 为 `RUNNING_UNLOCKED`；本机实际返回 `true`），最多轮询约 120 s；若仍未解锁则跳过 trim 并记日志。`trim_profiles.sh` 入口再做同一 guard，CE 未解锁时只记一行 `trim profiles: skipped ...` 并 `exit 0`，绝不把 `/data/user/0/...` 路径误判为 missing 而删除 `.prof`。
 
 ## 注意
 

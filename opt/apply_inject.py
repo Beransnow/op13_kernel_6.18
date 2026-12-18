@@ -6,6 +6,8 @@ op13 驱动修复（rmnet_shs/perf、mm_osvelte、shutdown_detect、io_metrics�
 本 fork 要保留的部分：
 - 内置 KernelSU（tiann/KernelSU，src/KernelSU-LKM；版本见 opt/pins.conf）：tools/prep_common.sh 接入源码，
   tools/config_gki.sh 打开 opt/gki.conf 的开关并逐条核对（NoMount 自上游 3b496e4 起由上游内置）
+- fgetpriority（aerath-stuff/fgetpriority，GPL-2.0）：scripts/fetch.sh 注入 src/fgetpriority；tools/prep_common.sh
+  接 drivers/fgetpriority（gki_only 首次自动浅克隆）；opt/gki.conf 打开开关，opt/pins.conf 跟 master
 - 内核名后缀 kernel_suffix 与构建标识：scripts/env.sh、tools/config_gki.sh、scripts/build_gki.sh
 - 模块裁剪 opt/mods-drop.txt：scripts/build_vendor.sh 不编，scripts/build_bootimg.sh 不进镜像
 - 构建提速：vendor-prep-cache、pass 1 跳过必败的 peach、strip+sign 并行、不再链接用不上的 boot.img
@@ -20,13 +22,18 @@ op13 驱动修复（rmnet_shs/perf、mm_osvelte、shutdown_detect、io_metrics�
   LTO_CLANG_FULL（THIN 仍可用，改回即回退）、关闭 MODVERSIONS/GENDWARFKSYMS，tools/config_gki.sh
   的必开检查随之去掉 GENDWARFKSYMS
 CI 的 if: always() 步骤用 git checkout -- scripts/ tools/ 还原。
+--fetch-only <root>：只注入 scripts/fetch.sh 的 fgetpriority 输入，供 workflow 在 opt/pins.py 之前调用；
+  opt/apply.sh 完整注入也会执行同一函数（幂等）。
 """
 import os
 import pathlib
 import subprocess
 import sys
 
-root = pathlib.Path(sys.argv[1]).resolve()
+if len(sys.argv) == 3 and sys.argv[1] == "--fetch-only":
+    root = pathlib.Path(sys.argv[2]).resolve()
+else:
+    root = pathlib.Path(sys.argv[1]).resolve()
 
 PARALLEL_STRIP_BLOCK = r'''# op13: parallel strip+sign（xargs -P，任一失败整体非零）
 {
@@ -65,6 +72,40 @@ grep -q 'source "drivers/kernelsu/Kconfig"' "$C/drivers/Kconfig" \
 git -C "$ROOT/src/KernelSU-LKM" checkout -q -- kernel/runtime/ksud_integration.c
 python3 -I "$ROOT/opt/ksu_rc.py" "$ROOT/src/KernelSU-LKM"
 echo "KernelSU: tiann $(git -C "$ROOT/src/KernelSU-LKM" rev-parse --short HEAD) built in as drivers/kernelsu"
+
+'''
+
+FGETPRIORITY_URL = "https://github.com/aerath-stuff/fgetpriority.git"
+# master at audit time (2026-12-18); opt/pins.conf follows master at build time, this is the upstream pin
+FGETPRIORITY_SHA = "a02e9b38495a9e6fddc6452e6ea7fc273e871c67"
+
+FGETPRIORITY_BLOCK = r'''# ---- op13 fork: fgetpriority 内置（opt/apply.sh 注入；aerath-stuff/fgetpriority, GPL-2.0）----
+# 上游 51a4f68 的接入点改由 opt 注入：drivers/fgetpriority 软链、Makefile 一行、Kconfig source；
+# CONFIG_FGETPRIORITY 由 opt/gki.conf 打开并逐条核对。gki_only 不走 scripts/fetch.sh，首次在这里
+# 浅克隆（只写 src/fgetpriority；下一次复用；full 时由 fetch.sh/opt/pins.conf 管）。
+FGP_URL=https://github.com/aerath-stuff/fgetpriority.git
+FGP_SRC=$ROOT/src/fgetpriority/kernel
+if [ ! -f "$FGP_SRC/Kconfig" ]; then
+	if [ -d "$ROOT/src/fgetpriority/.git" ]; then
+		git -C "$ROOT/src/fgetpriority" fetch -q --depth 1 --no-tags origin master
+		git -C "$ROOT/src/fgetpriority" -c advice.detachedHead=false checkout -q FETCH_HEAD
+	else
+		mkdir -p "$ROOT/src"
+		git clone -q --depth 1 --no-tags --branch master "$FGP_URL" "$ROOT/src/fgetpriority"
+	fi
+fi
+[ -f "$FGP_SRC/Kconfig" ] || { echo "fgetpriority: $FGP_SRC missing (scripts/fetch.sh / fallback clone)"; exit 1; }
+ln -sfn ../../fgetpriority/kernel "$C/drivers/fgetpriority"
+[ -f "$C/drivers/fgetpriority/Kconfig" ] || { echo "fgetpriority: drivers/fgetpriority link broken"; exit 1; }
+grep -q 'obj-$(CONFIG_FGETPRIORITY) += fgetpriority/' "$C/drivers/Makefile" \
+	|| printf '\nobj-$(CONFIG_FGETPRIORITY) += fgetpriority/\n' >> "$C/drivers/Makefile"
+if ! grep -q 'source "drivers/fgetpriority/Kconfig"' "$C/drivers/Kconfig"; then
+	n=$(grep -n '^endmenu' "$C/drivers/Kconfig" | tail -1 | cut -d: -f1)
+	[ -n "$n" ] || { echo "fgetpriority: drivers/Kconfig endmenu missing"; exit 1; }
+	sed -i "${n}i source \"drivers/fgetpriority/Kconfig\"" "$C/drivers/Kconfig"
+fi
+[ "$(grep -c 'source "drivers/fgetpriority/Kconfig"' "$C/drivers/Kconfig")" = 1 ] || { echo "fgetpriority: Kconfig edit failed"; exit 1; }
+echo "fgetpriority: $(git -C "$ROOT/src/fgetpriority" rev-parse --short HEAD) as drivers/fgetpriority"
 
 '''
 
@@ -410,6 +451,26 @@ def mods_drop():
             if ln.strip() and not ln.strip().startswith("#")]
 
 
+def patch_fetch_sh():
+    rel = "scripts/fetch.sh"
+    s = read(rel)
+    if "# op13 fork: fgetpriority" in s:
+        return
+    anchor = ")\n\nfetch() {\n"
+    if s.count(anchor) != 1:
+        raise SystemExit("[opt] fetch.sh: INPUTS end anchor count != 1")
+    block = (
+        "\t# op13 fork: fgetpriority（aerath-stuff/fgetpriority，GPL-2.0）内置 drivers/fgetpriority；\n"
+        "\t# opt/apply_inject.py 注入；opt/pins.conf 可跟 master，此处必须是 40 位 SHA 供 pins.py/check_pins 解析\n"
+        f"\t\"src/fgetpriority|{FGETPRIORITY_URL}|{FGETPRIORITY_SHA}\"\n"
+    )
+    s = s.replace(anchor, block + anchor, 1)
+    if s.count("src/fgetpriority|") != 1:
+        raise SystemExit("[opt] fetch.sh: fgetpriority input anchor count != 1")
+    write(rel, s)
+    print("[opt] fetch.sh: 注入 src/fgetpriority（40 位 SHA / pins.py 可解析）")
+
+
 def patch_env_sh():
     rel = "scripts/env.sh"
     s = read(rel)
@@ -532,6 +593,9 @@ def patch_prep_common():
     if "op13 fork: KernelSU 内置" not in s:
         ins += KSU_BLOCK
         print("[opt] prep_common.sh: 注入内置 KernelSU（src/KernelSU-LKM）")
+    if "op13 fork: fgetpriority 内置" not in s:
+        ins += FGETPRIORITY_BLOCK
+        print("[opt] prep_common.sh: 注入内置 fgetpriority（drivers/fgetpriority + gki_only 自动拉源码）")
     if ins:
         write(rel, s.replace(anchor, ins + anchor, 1))
 
@@ -672,6 +736,10 @@ def patch_perf_tune():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--fetch-only":
+        patch_fetch_sh()
+        sys.exit(0)
+    patch_fetch_sh()
     patch_env_sh()
     patch_config_gki()
     patch_build_gki()

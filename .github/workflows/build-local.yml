@@ -177,6 +177,8 @@ jobs:
         run: |
           set -euo pipefail
           # 外部源码跟随（opt/pins.conf）：构建期改写 scripts/fetch.sh 的锁定值，下面的对齐、check_pins、fetch 都按它走
+          # 新增 pin（src/fgetpriority）由 opt 注入；opt/apply.sh 在本步之后才跑，先单独注入 fetch.sh 条目供 pins.py 解析
+          python3 -I opt/apply_inject.py --fetch-only .
           python3 -I opt/pins.py --mode "${{ inputs.pins }}" .
           # 跨分支/跨版本对齐：把 src/common 精确对到 scripts/fetch.sh 锁定的 SHA（内核版本随 fetch.sh 的锁定值变化）
           WANT_COMMON=$(sed -nE 's@.*"src/common\|[^|]+\|([0-9a-f]{40})".*@\1@p' scripts/fetch.sh | head -n 1)
@@ -258,7 +260,8 @@ jobs:
                 ':(exclude)include/asm-generic/vmlinux.lds.h' \
                 | sort -z | xargs -0 -r sha256sum -- )
           } | sha256sum | awk '{print $1}')
-          grep -vE '^#define CONFIG_(INITRAMFS_|RD_ZSTD|RD_LZ4|CMDLINE|AUTOFDO_CLANG|CLANG_AUTOFDO|PROPELLER|PGO_CLANG|LTO$|LTO_NONE$|LTO_CLANG|FRAME_WARN|BUILD_SALT)' \
+          # FGETPRIORITY 是纯内置驱动，无结构体/模块 ABI 影响；放行以免已有 full-abi.autoconf 误拦 gki_only
+          grep -vE '^#define CONFIG_(INITRAMFS_|RD_ZSTD|RD_LZ4|CMDLINE|AUTOFDO_CLANG|CLANG_AUTOFDO|PROPELLER|PGO_CLANG|LTO$|LTO_NONE$|LTO_CLANG|FRAME_WARN|FGETPRIORITY|BUILD_SALT)' \
             out/gki/include/generated/autoconf.h | sort > out/cur-abi.autoconf
           CFG_HASH=$(sha256sum out/cur-abi.autoconf | awk '{print $1}')
           printf 'COMMON_HEAD=%s\nHDR_SCHEME=3\nHDR_HASH=%s\nCFG_HASH=%s\n' "$COMMON_HEAD" "$HDR_HASH" "$CFG_HASH" > out/full-abi.stamp.pending

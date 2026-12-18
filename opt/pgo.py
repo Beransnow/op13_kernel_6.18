@@ -13,7 +13,7 @@ and the existing early-boot PGO opt-outs from Full LTO (ld.lld would otherwise
 insert CS instrumentation at LTO link time). Its LTO link options go only into
 vmlinux-o-ld-args-y in scripts/Makefile.vmlinux_o (LD vmlinux.o), never into
 KBUILD_LDFLAGS, because in-tree .ko module prelinks must not be instrumented.
-The use path is unchanged.
+The use path follows the same vmlinux.o-only link-flag rule.
 
 The profile is checked up front (-fprofile-use= on a missing file is a build
 error much later) and each extra flag is probed with the compiler/linker that
@@ -163,14 +163,37 @@ def _wire_use_cs_profile_lto():
         print("pgo: ld.lld --no-lto-pgo-warn-mismatch: accepted")
     else:
         print("pgo: ld.lld --no-lto-pgo-warn-mismatch: not accepted, left out")
+    # LLVM 22 PGOUseFunc::populateCounters unconditionally warns "Profile in <fn>
+    # partially ignored" for functions with no return path.  Under CONFIG_WERROR=y
+    # --fatal-warnings turns that benign warning into an LD vmlinux.o failure.
+    # Cancel only fatal warnings for the vmlinux.o link (the warning still prints;
+    # real linker errors still fail); .ko prelinks and final vmlinux keep
+    # --fatal-warnings.
+    if lld_lto_flag_ok(["--no-fatal-warnings"]):
+        flags.append("--no-fatal-warnings")
+        print("pgo: ld.lld --no-fatal-warnings: accepted")
+    else:
+        print("pgo: ld.lld --no-fatal-warnings: not accepted, left out")
 
     anchor = "vmlinux-o-ld-args-$(CONFIG_BUILTIN_MODULE_RANGES)\t+= -Map=$@.map\n"
-    addition = ("# op13 fork: profile-use Full LTO CS-PGO flags only for the vmlinux.o link (opt/pgo.py)\n"
-                "vmlinux-o-ld-args-y += " + " ".join(flags) + "\n")
+    csmark = "# op13 fork: profile-use Full LTO CS-PGO flags only for the vmlinux.o link (opt/pgo.py)\n"
+    addition = (csmark
+                + "vmlinux-o-ld-args-y += " + " ".join(flags) + "\n")
     path = os.path.join(C, "scripts/Makefile.vmlinux_o")
     t = _read(path)
     if addition in t:
         print("pgo: CS-PGO LTO profile already wired for vmlinux.o: %s" % PROFILE)
+        return
+    # A dirty tree may still carry the old CS-PGO line (without --no-fatal-warnings)
+    # under this marker.  Replace that whole block in place so an upgrade can
+    # never leave two vmlinux-o-ld-args-y lines behind.  gki_only/full builds
+    # reset src/common every time, so a clean tree simply falls through to anchor.
+    if csmark in t:
+        t, n = re.subn(re.escape(csmark) + r"vmlinux-o-ld-args-y \+= [^\n]*\n", addition, t)
+        if n != 1:
+            sys.exit("pgo: CS-PGO LTO profile: found %d old blocks in scripts/Makefile.vmlinux_o" % n)
+        _write(path, t)
+        print("pgo: CS-PGO LTO profile updated for vmlinux.o: %s" % PROFILE)
         return
     if anchor not in t:
         sys.exit("pgo: CS-PGO LTO profile detected but scripts/Makefile.vmlinux_o anchor not found")

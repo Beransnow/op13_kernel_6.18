@@ -1,16 +1,18 @@
-# 交接说明（2026-12-17）
+# 交接说明（2026-12-18）
 
 fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环境迁移、约定和没做完的事。
 
 ## 现状
 
-- `main` 是唯一的工作分支；手机当前为 **Run #111**，源码 `2e68634`（本文件随后只有文档提交），Linux **6.18.68**，Full LTO + B1 Value Profiling + CS-PGO + 2MB `TEXT_HOT` + `CONFIG_CFI=n` + `memcomp=true`。`CONFIG_DEBUG_INFO_DWARF5=y`；`mm_osvelte` 修复已验收根治，不再需要临时写 `wm_low 0` 止血。
-  - 当前刷入的 `boot-full-flash-avb.img` SHA256：`21e9e2d18a8e7de714ddc2ab8494dac60ce6b3d1de52a7f8b30d3be1d99c71bc`。
-  - 存档：WSL2 `/home/lily/k618/out-runs/111-2e68634/`；冷备 `D:\k618_backup\out-runs\111-2e68634\`（SHA256 一致）。
-  - `vmlinux` 的 `__hot_text`：`0xffffffc081600000`–`0xffffffc08195c840`，**3.36 MiB**，精准覆盖 2 个连续 2MB PMD 块。
-  - 真机验收：`device_check.sh` **fails 0**、`kernel_warnings 0`；`dmesg` 的 Oops/BUG/KASAN/Call trace 等全部 0。手机加载的 `oplus_bsp_mm_osvelte` Build ID `9586367f8c605e1a5af4f2617009e2df634a56e2` 与含 `209073e` 修复的 Run #105 `out/vendormods/oplus_bsp_mm_osvelte.ko` 一致；`lowmem_dbg/dump` 返回 0，未重启、无新增 Oops/BUG/WARN。
-  - `opt/io_prefetch` 已升级为 **v2 纯 eBPF 自学习引擎**（`c9a2290`，PSI + LRU）；手机端 `/data/adb/modules/io_prefetch/bin/io_prefetch` SHA256 `2bc9d7b70d61f4261a0ab24fd45f21ebe24b49b801296c32374e2f224c6a8665`，daemon 在线，`confirm mode=io_uring ring_entries=128 sqe_rc=0 failed=0 ... ebpf=ok tp_id=67 ... psi=ok`（rc=0）验收通过。
-  - 2026-12-17 的 Run #111 PMU 两轮均值：Kernel CPI **0.6919**、L1-icache MPKI **0.7154**、iTLB MPKI **0.0580**、branch-miss MPKI **2.8461**（Run #97 历史值为 1.0916 / 3.65 / 0.39 / 5.11；Run #97 的 exact 命令未存档，这里是现行固定命令下的对照）。
+- `main` 是唯一的工作分支；手机当前主力刷入为 **Run #115**（构建提交 `66ac7d2`）。
+  - Linux **6.18.68**，Full LTO（补齐 `load-pre`/`constraint-elimination`）+ B1 VP + CS-PGO + 2MB `TEXT_HOT` + `CONFIG_CFI=n` + `SHADOW_CALL_STACK=n`（释放 `x18`，硬件 PAC 在位）+ `HARDENED_USERCOPY=n` + `memcomp` 64B 展开 + `binder_debug` 宏短路 + 68s `fast_relink` + `HDR_SCHEME=3`。
+  - `boot_b`（`boot-full-flash-avb.img`）SHA256：`74070c3fb6201c36864501cdbae173398ee0c359c34297273f0ddbb302c86b3d`；冷备 `D:\k618_backup\out-runs\115-66ac7d2\`，WSL2 存档 `/home/lily/k618/out-runs/115-66ac7d2/`。
+  - 三代同口径 PMU 演进：Run #111 **0.6919** → Run #112 **0.6830** → **Run #115 0.6559**；Run #115 的 L1-icache MPKI **0.7302**、iTLB MPKI **0.0588**、branch-miss MPKI **2.7911**。
+  - 实测 `vmlinux` 的 `.text` 瘦身 **1.23 MiB**；**B1 profile 有效保留率 >99%**，暂无需重采 PGO。
+  - `mm_osvelte` 修复已验收根治，不再需要临时写 `wm_low 0` 止血。
+  - `opt/io_prefetch` 已在 `1f2d9e4` 修复 3 个 Bug 并热部署至手机：CE 解锁保护（防重启误删 profile）、`REC_SLOTS=8` + `watch_tgid` HASH 32、完整 cmdline 与 15B 后缀兜底；微信/抖音/X 均已实测命中 `<io_uring> replay`。
+  - `opt/pins.py` 已在 `48337c1` 修复（Gerrit JSON 回退 + 本地 HEAD 防降级兜底）；WSL runner `.env` 已配 FlClash `127.0.0.1:7890`。
+  - **fgetpriority**：`00b6103` 合入（`aerath-stuff/fgetpriority` GPL-2.0，master 审计值 `a02e9b38495a9e6fddc6452e6ea7fc273e871c67`），全部走 `opt/` 构建期注入：`src/fgetpriority`、`drivers/fgetpriority`、`CONFIG_FGETPRIORITY=y`；`mode=full` 经 `scripts/fetch.sh` 拉取（`opt/pins.conf` 跟 master），`gki_only` 首次跳过 fetch 时 `tools/prep_common.sh` 自动浅克隆到 `src/fgetpriority`；ABI 护栏已白名单 `FGETPRIORITY`（纯内置，零模块 ABI 影响）。**待下一轮 `gki_only` 编入并上机验证**（确认 config、启动日志与 getpriority/setpriority/ioprio_* 隐私行为）。
   - 本地仍有未提交的 `opt/scx_oryon/` 4 个修改与 `.workbuddy-ai/`，见下。
 - **4 分区 OOM 教训**：`CONFIG_DEBUG_INFO_DWARF5=y` 下 `SplitModule(4)` 会为每个分区深拷贝 DWARF5 元数据；32 GB WSL2 宿主实测 `total-vm` 43.6 GB、被 OOM Killer 杀掉。`opt/thinlto.py` 的 Full LTO `--lto-partitions` 默认已回退为 **1**；仅在更大内存宿主用 `OP13_LTO_PARTITIONS` 手动调大。
 
@@ -27,6 +29,15 @@ fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环�
 simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-refill:k,raw-l1i-tlb-refill:k,branch-misses:k
 ```
 
+## 2026-12-18 实验结论（已证伪 / 暂不推）
+
+- **全局 `64kB=always` mTHP**：约 68% fallback，未推。
+- **F2FS `IS_VERITY` Large Folios**：`/data/app/` 覆盖率 0%，未推。
+- **`MADV_COLLAPSE` 折叠 F2FS 只读 `.so`**：微信 `libopencv_world.so` 的 2 MiB 对齐区间 `process_madvise` 返回 `rc=-1 errno=12 (ENOMEM)`；`FilePmdMapped` 前后均为 0、`thp_collapse_alloc_failed` 0→2，当时 `/proc/buddyinfo` order-9=0。对齐/资格检查已通过，失败是同步 order-9 分配，不是 `READ_ONLY_THP_FOR_FS` 拒绝；待有连续大页时再复验。
+- **`memcomp` 0016–0018 唤醒**：60s 仅省 64 KiB，不推。
+- **`oplus_locking_strategy` 位掩码裁剪**：15s `simpleperf stat` + 5s `record` 单轮结果——A `32879` / B `32815` / C `15` 的 cycles 124.35B / 133.49B / 126.44B，CPI 1.477 / 1.425 / 1.506，`oplus_locking_strategy.ko` 占比 1.14% / 1.19% / 1.35%；无净收益，保持默认 `32879`，不关 bit6 或 bit5/6/15。
+- **HMBird II**：不接入。
+
 ## 约定
 
 - 直接提交、推送到 fork 的 `main`，不开分支，不开 PR。
@@ -39,11 +50,12 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 
 1. 构建：Actions 里运行 "OnePlus 13 6.18 本地编译"（`build-local.yml`）。当前主力组合为 `mode=full`（只改 GKI 且已有本机 `out/` 时用 `gki_only`）、`daily_mode=true`、`memcomp=true`、`pgo=use`、`lto=full`、`pins=follow`、`jobs=16`。
    - `lto` 开关已支持 `thin` / `full` / `none`（`31ea442`）；Full LTO 默认 `--lto-partitions=1`（`2e68634`）。
+   - Run #115 起用 68s `fast_relink` 跳过第二遍 Full LTO，`HDR_SCHEME=3`；`.text` 实测瘦身 1.23 MiB。
    - `pgo` 开关支持 `off` / `gen` / `use`；`use` 使用上面已合并的 B1+CS `vmlinux.profdata`，会自动判断是否带 CS 数据并注入 `--lto-cs-profile-file`。
 2. 取镜像：直接从 Windows 访问 `\\wsl.localhost\Ubuntu-k618\home\lily\k618\out-runs\<run>-<提交>\`（或用 `wsl.exe -d Ubuntu-k618` 查看 `/home/dev/k618/out-runs/`）。
-3. 刷机后以 root 跑 `opt/device_check.sh`，并验证 `io_prefetch` 守护进程在线、`dmesg` 无异常警告；当前 Run #111 已通过真机全量验收，`mm_osvelte` 的 `lowmem_dbg/dump` 可安全执行（返回 0，不再 Panic）。
+3. 刷机后以 root 跑 `opt/device_check.sh`，并验证 `io_prefetch` 守护进程在线、`dmesg` 无异常警告；当前主力 Run #115 已通过真机验收，`mm_osvelte` 的 `lowmem_dbg/dump` 可安全执行（返回 0，不再 Panic）。
 4. memcomp 回归测试在 `opt/memcomp/test/`（`mc64k` 全过；`uffd64k` 仅"相邻且不对齐"布局 12 次 EEXIST 属预期）。
-5. 本次只读剖析确认的 CS-PGO 热点（2026-12-17，未改代码）：`memcomp_store_after_unmap` 的最高 38.6 亿是内联 `page_same_filled` 的整页 64-bit 同值扫描块（后续块计数 24.98 亿→7.90 亿→7.13 亿→5.09 亿递减），不是函数调用次数也不是 LZ4；`memchr_inv` 的 2.31 亿调用点包括 `anon_store.h:17` 的 `mc16_folio_zero_hint`（另有 z_erofs 调用），arm64 未覆盖它、`lib/string.c` 是标量 u64 循环；`LZ4_compress_default` 在 `mm/memcomp.c:2289`，内核 `lib/lz4/lz4_compress.c` 已有 `LZ4_compress_fast`（Default 即 acceleration=1 包装）。`binder_debug` 是 out-of-line varargs 函数，入口块 140,133,089 次、打印分支仅 302/131；手机实际 `binder/debug_mask=7`、`binder_alloc/debug_mask=1`。10s `simpleperf record -a -g ... instructions:k` 中 `format_decode/string/number` 的大头来自 `ipc_log_string` 的 WiFi/PCIe/display 日志、`dynamic_dname`/dma-buf mmap、以及 simpleperf 自身读 `/proc/*/maps`；`tcp_diag_dump` 由 Binder:netd 66% 的 OplusNetdCmd `handleGetTcpStatsCmd` 和 OwmBaseUtils 34% 的 OWM TCP socket tracker 驱动。
+5. 2026-12-17 只读剖析确认的 CS-PGO 热点（历史；其中 `memcomp` 64B 展开与 `binder_debug` 宏短路已在 Run #115 落地）：`memcomp_store_after_unmap` 的最高 38.6 亿是内联 `page_same_filled` 的整页 64-bit 同值扫描块（后续块计数 24.98 亿→7.90 亿→7.13 亿→5.09 亿递减），不是函数调用次数也不是 LZ4；`memchr_inv` 的 2.31 亿调用点包括 `anon_store.h:17` 的 `mc16_folio_zero_hint`（另有 z_erofs 调用），arm64 未覆盖它、`lib/string.c` 是标量 u64 循环；`LZ4_compress_default` 在 `mm/memcomp.c:2289`，内核 `lib/lz4/lz4_compress.c` 已有 `LZ4_compress_fast`（Default 即 acceleration=1 包装）。`binder_debug` 是 out-of-line varargs 函数，入口块 140,133,089 次、打印分支仅 302/131；手机实际 `binder/debug_mask=7`、`binder_alloc/debug_mask=1`。10s `simpleperf record -a -g ... instructions:k` 中 `format_decode/string/number` 的大头来自 `ipc_log_string` 的 WiFi/PCIe/display 日志、`dynamic_dname`/dma-buf mmap、以及 simpleperf 自身读 `/proc/*/maps`；`tcp_diag_dump` 由 Binder:netd 66% 的 OplusNetdCmd `handleGetTcpStatsCmd` 和 OwmBaseUtils 34% 的 OWM TCP socket tracker 驱动。
 
 ## 已知问题（都已查明，不需要修）
 
@@ -56,8 +68,8 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 
 ## 未完成 / 后续方向
 
-1. **CS-PGO 热点优化（只读剖析已完成，未改代码）**：优先看 `page_same_filled` 与 `mc16_folio_zero_hint` 的重复整页扫描/向量化、`LZ4_compress_fast` 的 acceleration 调参、`binder_debug` 的静态门控；另降低 OplusNetdCmd / OWM 对 `sock_diag` 的 TCP 统计轮询，确认 `ipc_log_string` 的高频调用点。
-2. **消除 `build_bootimg.sh` 第二遍 Full LTO（只读评估，未实施）**：`relink()` 改 `CONFIG_CMDLINE` + `INITRAMFS_SOURCE`（及 ZSTD 选项）导致 25 个源 `.o` 重编并使 `vmlinux.a` 变化，随后 `LD vmlinux.o` 再次全量 Full LTO；其中 17 个 `.o` 的 `.cmd` 依赖 `CONFIG_CMDLINE`。只固化 CMDLINE 或只把 `usr/initramfs_data.o` 挪出 `vmlinux.a` 都不够：还可能由 `INITRAMFS_SOURCE` 的 Rust/kernel config 依赖和 `KBUILD_BUILD_TIMESTAMP`（`build_bootimg.sh` 再次 source `env.sh`）触发 `init/version.o` 重编。若做，需把 CMDLINE 提前固化、initramfs 外部对象留到最终 `vmlinux` link，并冻结时间戳，且验证 `.tmp_initcalls.lds`、`vmlinux.symvers`、BTF、kallsyms 和 `diag-nolayer.img` 兼容；只能走 `opt/` 注入。
+1. **fgetpriority 首次上机验证（待下一轮 `gki_only`）**：确认 `CONFIG_FGETPRIORITY=y` 确实编入、启动日志有 fgetpriority 初始化、`getpriority/setpriority/ioprio_get/ioprio_set` 对其他应用 UID 的隐私行为符合预期。本轮只在 `/tmp` 做 6.18.68 单文件编译（`CONFIG_LTO_CLANG_FULL=y`、`KPROBES=y`、`SHADOW_CALL_STACK=n`、`HARDENED_USERCOPY=n`，1 个 `-Wmissing-prototypes` 非致命 warning），未做最终 link。
+2. **CS-PGO 剩余热点**：2026-12-17 的只读剖析还留下 `page_same_filled` 整页同值扫描、`mc16_folio_zero_hint`、`LZ4_compress_fast` acceleration、`ipc_log_string` / `tcp_diag_dump` 轮询等线索；`memcomp` 64B 展开与 `binder_debug` 宏短路已在 Run #115 落地，其余待评估。
 3. **`opt/scx_oryon/` 自有 `sched_ext` 调度器（本地有未提交改动，暂挂）**：
    - 本地修改文件：`opt/scx_oryon/{build.sh,scx_oryon.h,scx_oryon.bpf.c,scx_oryon.c}`（尚未提交）。
    - 已修复两个前期根因：① 移除非法的 `scx_bpf_dsq_move_to_local(SCX_DSQ_GLOBAL)`，改用用户自定义 `DSQ_FALLBACK = 4` + `kick_idle_range` + `.timeout_ms = 5000U`，已在 **8 核 QEMU 压测 + CPU 热插拔中 0 报错通过**；② 定位到前期真机卡死重启是因为 OPPO `oplus_bsp_sched_assist.ko` 会把 `sched_ext` 任务塞进 CPU-A 的 `orq->ux_list` 红黑树、跨核迁移后在 CPU-B 无锁 `rb_erase` 破坏树结构，已在 `scx_oryon.c` 挂载前关闭 `sched_assist_enabled=0`、`lb_enable=0`、`sched_ddl_enabled=0`、`panic_on_walt_bug=0` 并等待 80 ms 排空。

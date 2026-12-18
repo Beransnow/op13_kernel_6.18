@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.request
 
 args = sys.argv[1:]
 mode = "follow"
@@ -49,12 +50,33 @@ def ls_remote(url, *patterns):
     return {}
 
 
+def googlesource_branch_tip(url, branch):
+    """Gitiles JSON fallback for an ls-remote failure on a googlesource.com URL."""
+    endpoint = url.rstrip("/") + "/+log/refs/heads/" + branch + "?format=JSON&n=1"
+    try:
+        with urllib.request.urlopen(endpoint, timeout=15) as r:
+            body = r.read().decode("utf-8", "replace")
+    except Exception:
+        return None
+    if body.startswith(")]}'"):
+        body = body.split("\n", 1)[1] if "\n" in body else ""
+    try:
+        sha = json.loads(body)["log"][0]["commit"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
+    return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
+
+
 def vkey(s):
     return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", s)]
 
 
 def resolve_branch(url, branch):
-    return ls_remote(url, "refs/heads/" + branch).get("refs/heads/" + branch), branch
+    ref = "refs/heads/" + branch
+    sha = ls_remote(url, ref).get(ref)
+    if not sha and re.match(r"https://[^/]+\.googlesource\.com(?:/|$)", url):
+        sha = googlesource_branch_tip(url, branch)
+    return sha, branch
 
 
 def resolve_tag(url, pattern):
@@ -133,8 +155,26 @@ for f in conf:
     else:
         sys.exit(f"pins: {name}: unknown way {how}")
     if not sha or not re.fullmatch(r"[0-9a-f]{40}", sha):
-        warnings.append(f"{name}: could not resolve {how} {' '.join(rest)}: upstream pin kept")
-        sha, label = p["sha"], "upstream (unresolved)"
+        if mode == "follow":
+            local_sha = None
+            if os.path.exists(os.path.join(root, name, ".git")):
+                try:
+                    r = git("-C", os.path.join(root, name), "rev-parse", "HEAD", timeout=15)
+                    cand = r.stdout.strip()
+                    if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", cand):
+                        local_sha = cand
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            if local_sha:
+                sha, label = local_sha, "local HEAD (unresolved)"
+                warnings.append(f"{name}: could not resolve {how} {' '.join(rest)}: "
+                                f"keeping local HEAD {local_sha[:12]} instead of downgrading to old upstream pin {p['sha'][:12]}")
+            else:
+                warnings.append(f"{name}: could not resolve {how} {' '.join(rest)}: upstream pin kept")
+                sha, label = p["sha"], "upstream (unresolved)"
+        else:
+            warnings.append(f"{name}: could not resolve {how} {' '.join(rest)}: upstream pin kept")
+            sha, label = p["sha"], "upstream (unresolved)"
     if mode == "upstream":
         sha = p["sha"]
     used[name] = sha

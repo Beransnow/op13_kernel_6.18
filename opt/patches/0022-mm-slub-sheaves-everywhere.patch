@@ -1,4 +1,4 @@
-From 845444c4ea2b6757595869a390a9b51b5c5aa224 Mon Sep 17 00:00:00 2001
+From 5e6c266b07542e6c49b1af8159ac72fba8000420 Mon Sep 17 00:00:00 2001
 From: whats_up <123578293+walunt236@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 19:49:21 +0800
 Subject: [PATCH] perf(mm): enable SLUB sheaves everywhere for kmalloc and
@@ -14,10 +14,10 @@ Keep explicitly requested sheaf caches isolated with SLAB_NO_MERGE, and
 let automatically enabled sheaf caches merge only when their default sheaf
 capacity matches.
 ---
- mm/slab.h        |  19 ++++++++
- mm/slab_common.c |  13 ++++--
- mm/slub.c        | 112 +++++++++++++++++++++++++++++++++++++++++++++--
- 3 files changed, 137 insertions(+), 7 deletions(-)
+ mm/slab.h        |  19 +++++++
+ mm/slab_common.c |  13 +++--
+ mm/slub.c        | 129 +++++++++++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 154 insertions(+), 7 deletions(-)
 
 diff --git a/mm/slab.h b/mm/slab.h
 index 23e104866..22cd06f8f 100644
@@ -102,7 +102,7 @@ index 61d9ee8c8..dbdf7b9f9 100644
  
  	err = kmem_cache_sanity_check(name, object_size);
 diff --git a/mm/slub.c b/mm/slub.c
-index ee709d2f3..f95e9cf49 100644
+index ee709d2f3..e71604dd9 100644
 --- a/mm/slub.c
 +++ b/mm/slub.c
 @@ -507,6 +507,14 @@ static inline struct node_barn *get_barn(struct kmem_cache *s)
@@ -150,7 +150,7 @@ index ee709d2f3..f95e9cf49 100644
  
  	stat(s, SHEAF_FREE);
  }
-@@ -8629,6 +8649,82 @@ static struct kmem_cache * __init bootstrap(struct kmem_cache *static_cache)
+@@ -8629,6 +8649,99 @@ static struct kmem_cache * __init bootstrap(struct kmem_cache *static_cache)
  	return s;
  }
  
@@ -173,7 +173,9 @@ index ee709d2f3..f95e9cf49 100644
 +
 +		for (i = 0; i <= KMALLOC_SHIFT_HIGH; i++) {
 +			struct kmem_cache *s = kmalloc_caches[type][i];
++			struct slub_percpu_sheaves __percpu *pcs = NULL;
 +			unsigned int cap;
++			int cpu;
 +
 +			if (!s || s->cpu_sheaves)
 +				continue;
@@ -197,20 +199,35 @@ index ee709d2f3..f95e9cf49 100644
 +				n->barn = barn;
 +			}
 +
-+			s->cpu_sheaves = alloc_percpu(struct slub_percpu_sheaves);
-+			if (!s->cpu_sheaves)
++			pcs = alloc_percpu(struct slub_percpu_sheaves);
++			if (!pcs)
 +				goto rollback;
 +
 +			s->sheaf_capacity = cap;
-+			if (init_percpu_sheaves(s))
-+				goto rollback;
 +
++			for_each_possible_cpu(cpu) {
++				struct slub_percpu_sheaves *p = per_cpu_ptr(pcs, cpu);
++
++				local_trylock_init(&p->lock);
++				p->main = alloc_empty_sheaf(s, GFP_KERNEL);
++				if (!p->main)
++					goto rollback;
++			}
++
++			s->cpu_sheaves = pcs;
 +			enabled++;
 +			continue;
 +
 +rollback:
-+			if (s->cpu_sheaves)
-+				pcs_destroy(s);
++			if (pcs) {
++				for_each_possible_cpu(cpu) {
++					struct slub_percpu_sheaves *p = per_cpu_ptr(pcs, cpu);
++
++					if (p->main)
++						free_empty_sheaf(s, p->main);
++				}
++				free_percpu(pcs);
++			}
 +			s->sheaf_capacity = 0;
 +			for_each_node_mask(node, slab_nodes) {
 +				struct kmem_cache_node *n = get_node(s, node);
@@ -233,7 +250,7 @@ index ee709d2f3..f95e9cf49 100644
  void __init kmem_cache_init(void)
  {
  	static __initdata struct kmem_cache boot_kmem_cache,
-@@ -8675,6 +8771,9 @@ void __init kmem_cache_init(void)
+@@ -8675,6 +8788,9 @@ void __init kmem_cache_init(void)
  	/* Setup random freelists for each cache */
  	init_freelist_randomization();
  
@@ -243,7 +260,7 @@ index ee709d2f3..f95e9cf49 100644
  	cpuhp_setup_state_nocalls(CPUHP_SLUB_DEAD, "slub:dead", NULL,
  				  slub_cpu_dead);
  
-@@ -8744,7 +8843,12 @@ int do_kmem_cache_create(struct kmem_cache *s, const char *name,
+@@ -8744,7 +8860,12 @@ int do_kmem_cache_create(struct kmem_cache *s, const char *name,
  
  	set_cpu_partial(s);
  
@@ -257,7 +274,7 @@ index ee709d2f3..f95e9cf49 100644
  					&& !(s->flags & SLAB_DEBUG_FLAGS)) {
  		s->cpu_sheaves = alloc_percpu(struct slub_percpu_sheaves);
  		if (!s->cpu_sheaves) {
-@@ -8752,7 +8856,7 @@ int do_kmem_cache_create(struct kmem_cache *s, const char *name,
+@@ -8752,7 +8873,7 @@ int do_kmem_cache_create(struct kmem_cache *s, const char *name,
  			goto out;
  		}
  		// TODO: increase capacity to grow slab_sheaf up to next kmalloc size?

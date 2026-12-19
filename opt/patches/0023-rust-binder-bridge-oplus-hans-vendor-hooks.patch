@@ -1,0 +1,292 @@
+From 663a652fc81c4c4dfcd0370f2365630efc779902 Mon Sep 17 00:00:00 2001
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:32:52 +0800
+Subject: [PATCH] fix(binder): bridge Oplus Hans vendor hooks to Rust Binder
+
+Pure Rust Binder no longer calls the C Binder vendor hooks that
+oplus_sys_hans.ko depends on.  Its cached binder_procs_lock remains NULL, so
+a FROZEN_TRANS netlink message crashes in hans_check_frozen_transcation().
+
+Call android_vh_binder_preset from binder open with a stable empty proc list
+and mutex, and invoke android_vh_binder_trans/reply with minimal binder_proc
+and binder_transaction_data snapshots from the existing transaction and reply
+paths.  This restores Hans' freeze wakeup reporting while keeping all changes
+inside drivers/android/binder/ and leaving public headers untouched.
+---
+ drivers/android/binder/rust_binder_hooks.c | 98 ++++++++++++++++++++++
+ drivers/android/binder/rust_binder_hooks.h | 18 +++-
+ drivers/android/binder/rust_binder_main.rs |  9 ++
+ drivers/android/binder/thread.rs           | 68 +++++++++++++++
+ 4 files changed, 192 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/android/binder/rust_binder_hooks.c b/drivers/android/binder/rust_binder_hooks.c
+index e2acdd5..e4c7058 100644
+--- a/drivers/android/binder/rust_binder_hooks.c
++++ b/drivers/android/binder/rust_binder_hooks.c
+@@ -7,6 +7,16 @@
+  */
+ 
+ #include "rust_binder.h"
++#include "rust_binder_hooks.h"
++#include "../binder_internal.h"
++
++/*
++ * Include binder.h for its declarations only.  vendor_hooks.c already creates
++ * and exports the android_vh_binder_* tracepoints, so CREATE_TRACE_POINTS must
++ * not be defined here while including it (or the same tracepoints would be
++ * defined twice).
++ */
++#include <trace/hooks/binder.h>
+ 
+ #define CREATE_TRACE_POINTS
+ #define CREATE_RUST_TRACE_POINTS
+@@ -29,6 +39,94 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rust_binder_set_priority);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rust_binder_restore_priority);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rust_binder_looper_entry);
+ 
++/*
++ * oplus_sys_hans.ko caches the C Binder proc list and its lock when it receives
++ * android_vh_binder_preset.  Pure Rust Binder has no C binder_proc list, so
++ * hand Hans a stable empty list and a valid mutex: its
++ * hans_check_frozen_transcation() then safely finds no C proc instead of
++ * calling mutex_lock(NULL).
++ */
++static HLIST_HEAD(rust_binder_empty_procs);
++static DEFINE_MUTEX(rust_binder_empty_procs_lock);
++
++void rust_binder_vh_preset(void)
++{
++	if (trace_android_vh_binder_preset_enabled())
++		trace_android_vh_binder_preset(&rust_binder_empty_procs,
++					       &rust_binder_empty_procs_lock,
++					       NULL);
++}
++EXPORT_SYMBOL_GPL(rust_binder_vh_preset);
++
++/*
++ * Keep the binder_proc/transaction_data objects out of the caller's frame, and
++ * only enter this path when a vendor hook has actually been registered.
++ */
++static noinline void rust_binder_vh_trans_slow(
++	struct task_struct *target_tsk, int target_pid,
++	struct task_struct *src_tsk, int src_pid,
++	u32 flags, u32 code, unsigned long data_ptr, size_t data_size)
++{
++	struct binder_proc target_proc = {
++		.tsk = target_tsk,
++		.pid = target_pid,
++	};
++	struct binder_proc src_proc = {
++		.tsk = src_tsk,
++		.pid = src_pid,
++	};
++	struct binder_transaction_data tr = {
++		.code = code,
++		.flags = flags,
++		.data_size = data_size,
++		.data.ptr.buffer = (binder_uintptr_t)data_ptr,
++	};
++
++	trace_android_vh_binder_trans(&target_proc, &src_proc, NULL, &tr);
++}
++
++void rust_binder_vh_trans(struct task_struct *target_tsk, int target_pid,
++			  struct task_struct *src_tsk, int src_pid,
++			  u32 flags, u32 code,
++			  unsigned long data_ptr, size_t data_size)
++{
++	if (trace_android_vh_binder_trans_enabled())
++		rust_binder_vh_trans_slow(target_tsk, target_pid, src_tsk, src_pid,
++					  flags, code, data_ptr, data_size);
++}
++EXPORT_SYMBOL_GPL(rust_binder_vh_trans);
++
++static noinline void rust_binder_vh_reply_slow(
++	struct task_struct *target_tsk, int target_pid,
++	struct task_struct *src_tsk, int src_pid,
++	u32 flags, u32 code)
++{
++	struct binder_proc target_proc = {
++		.tsk = target_tsk,
++		.pid = target_pid,
++	};
++	struct binder_proc src_proc = {
++		.tsk = src_tsk,
++		.pid = src_pid,
++	};
++	struct binder_transaction_data tr = {
++		.code = code,
++		.flags = flags,
++	};
++
++	trace_android_vh_binder_reply(&target_proc, &src_proc, NULL, &tr);
++}
++
++void rust_binder_vh_reply(struct task_struct *target_tsk, int target_pid,
++			  struct task_struct *src_tsk, int src_pid,
++			  u32 flags, u32 code)
++{
++	if (trace_android_vh_binder_reply_enabled())
++		rust_binder_vh_reply_slow(target_tsk, target_pid, src_tsk, src_pid,
++					  flags, code);
++}
++EXPORT_SYMBOL_GPL(rust_binder_vh_reply);
++
+ /*
+  * Rust Binder itself calls these methods to trigger the vendor hook.
+  */
+diff --git a/drivers/android/binder/rust_binder_hooks.h b/drivers/android/binder/rust_binder_hooks.h
+index d07d13e..0a9c65c 100644
+--- a/drivers/android/binder/rust_binder_hooks.h
++++ b/drivers/android/binder/rust_binder_hooks.h
+@@ -1,3 +1,19 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
+-#include <trace/hooks/rust_binder.h>
++#ifndef _LINUX_RUST_BINDER_HOOKS_H
++#define _LINUX_RUST_BINDER_HOOKS_H
++
++#include <linux/types.h>
++
++struct task_struct;
++
++void rust_binder_vh_preset(void);
++void rust_binder_vh_trans(struct task_struct *target_tsk, int target_pid,
++			  struct task_struct *src_tsk, int src_pid,
++			  u32 flags, u32 code,
++			  unsigned long data_ptr, size_t data_size);
++void rust_binder_vh_reply(struct task_struct *target_tsk, int target_pid,
++			  struct task_struct *src_tsk, int src_pid,
++			  u32 flags, u32 code);
++
++#endif /* _LINUX_RUST_BINDER_HOOKS_H */
+diff --git a/drivers/android/binder/rust_binder_main.rs b/drivers/android/binder/rust_binder_main.rs
+index f58ab70..26f1250 100644
+--- a/drivers/android/binder/rust_binder_main.rs
++++ b/drivers/android/binder/rust_binder_main.rs
+@@ -424,6 +424,10 @@ unsafe extern "C" fn rust_binder_remove_context(device: *mut kernel::ffi::c_void
+     }
+ }
+ 
++extern "C" {
++    fn rust_binder_vh_preset();
++}
++
+ /// # Safety
+ /// Only called by binderfs.
+ unsafe extern "C" fn rust_binder_open(
+@@ -459,6 +463,11 @@ unsafe extern "C" fn rust_binder_open(
+ 
+     // SAFETY: This file is associated with Rust binder, so we own the `private_data` field.
+     unsafe { (*file_ptr).private_data = process.into_foreign() };
++
++    // Let oplus_sys_hans.ko receive the C Binder vendor-hook contract for Rust Binder.
++    // SAFETY: rust_binder_vh_preset takes no pointers and only forwards a static empty
++    // hlist/mutex to the registered android_vh_binder_preset vendor hook.
++    unsafe { rust_binder_vh_preset() };
+     0
+ }
+ 
+diff --git a/drivers/android/binder/thread.rs b/drivers/android/binder/thread.rs
+index 6cc2803..cb52df3 100644
+--- a/drivers/android/binder/thread.rs
++++ b/drivers/android/binder/thread.rs
+@@ -37,6 +37,30 @@ use crate::{
+ 
+ use core::mem::size_of;
+ 
++// task_struct contains non-FFI-safe kernel-only types, but the C bridge only
++// stores these pointers in its short-lived binder_proc snapshots.
++#[allow(improper_ctypes)]
++extern "C" {
++    fn rust_binder_vh_trans(
++        target_tsk: *mut bindings::task_struct,
++        target_pid: bindings::pid_t,
++        src_tsk: *mut bindings::task_struct,
++        src_pid: bindings::pid_t,
++        flags: u32,
++        code: u32,
++        data_ptr: usize,
++        data_size: usize,
++    );
++    fn rust_binder_vh_reply(
++        target_tsk: *mut bindings::task_struct,
++        target_pid: bindings::pid_t,
++        src_tsk: *mut bindings::task_struct,
++        src_pid: bindings::pid_t,
++        flags: u32,
++        code: u32,
++    );
++}
++
+ fn is_aligned(value: usize, to: usize) -> bool {
+     value % to == 0
+ }
+@@ -1505,6 +1529,21 @@ impl Thread {
+         info.to_pid = node_ref.node.owner.task.pid();
+         info.to_node_debug_id = node_ref.node.debug_id;
+         security::binder_transaction(&self.process.cred, &node_ref.node.owner.cred)?;
++        // SAFETY: We are in an unlocked, sleepable path after all transaction state has been
++        // validated.  The bridge only builds transient minimal binder objects and calls the
++        // registered android_vh_binder_trans vendor hook; the task pointers stay valid here.
++        unsafe {
++            rust_binder_vh_trans(
++                node_ref.node.owner.task.as_ptr(),
++                node_ref.node.owner.task.pid(),
++                self.process.task.as_ptr(),
++                self.process.task.pid(),
++                info.flags,
++                info.code,
++                info.data_ptr.as_mut_ptr() as usize,
++                info.data_size,
++            );
++        }
+         // TODO: We need to ensure that there isn't a pending transaction in the work queue. How
+         // could this happen?
+         let top = self.top_of_transaction_stack()?;
+@@ -1561,6 +1600,20 @@ impl Thread {
+         info.to_tid = orig.from.id;
+         info.to_pid = orig.from.process.task.pid();
+ 
++        // SAFETY: We are in an unlocked, sleepable path, and the transaction state and both
++        // task pointers are valid for the duration of this call.  The bridge only passes
++        // transient minimal binder objects to the android_vh_binder_reply vendor hook.
++        unsafe {
++            rust_binder_vh_reply(
++                orig.from.process.task.as_ptr(),
++                orig.from.process.task.pid(),
++                self.process.task.as_ptr(),
++                self.process.task.pid(),
++                info.flags,
++                info.code,
++            );
++        }
++
+         // We need to complete the transaction even if we cannot complete building the reply.
+         if let Err(err) = (|| -> BinderResult<_> {
+             let completion = DTRWrap::arc_try_new(DeliverCode::new(
+@@ -1611,6 +1664,21 @@ impl Thread {
+         info.to_pid = node_ref.node.owner.task.pid();
+         info.to_node_debug_id = node_ref.node.debug_id;
+         security::binder_transaction(&self.process.cred, &node_ref.node.owner.cred)?;
++        // SAFETY: We are in an unlocked, sleepable path after all transaction state has been
++        // validated.  The bridge only builds transient minimal binder objects and calls the
++        // registered android_vh_binder_trans vendor hook; the task pointers stay valid here.
++        unsafe {
++            rust_binder_vh_trans(
++                node_ref.node.owner.task.as_ptr(),
++                node_ref.node.owner.task.pid(),
++                self.process.task.as_ptr(),
++                self.process.task.pid(),
++                info.flags,
++                info.code,
++                info.data_ptr.as_mut_ptr() as usize,
++                info.data_size,
++            );
++        }
+         let transaction = Transaction::new(node_ref, None, self, info)?;
+         let code = if self.process.is_oneway_spam_detection_enabled() && info.oneway_spam_suspect {
+             BR_ONEWAY_SPAM_SUSPECT
+-- 
+2.53.0
+

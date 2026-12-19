@@ -1,18 +1,22 @@
-# 交接说明（2026-12-18）
+# 交接说明（2026-12-19）
 
 fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环境迁移、约定和没做完的事。
 
 ## 现状
 
-- `main` 是唯一的工作分支；手机当前主力刷入为 **Run #116**（构建提交 `276674b`）。
+- `main` 是唯一的工作分支；手机当前运行 **Run #120**（构建提交 `13a5a27`）。
   - Linux **6.18.68**，Full LTO（补齐 `load-pre`/`constraint-elimination`）+ B1 VP + CS-PGO + 2MB `TEXT_HOT` + `CONFIG_CFI=n` + `SHADOW_CALL_STACK=n`（释放 `x18`，硬件 PAC 在位）+ `HARDENED_USERCOPY=n` + `memcomp` 64B 展开 + `binder_debug` 宏短路 + 68s `fast_relink` + `HDR_SCHEME=3`。
-  - `boot_b`（`boot-full-flash-avb.img`）SHA256：`a9812872ba4b5c277be91d82ebff9017375d2d7838b1407e317433e77db01b30`；冷备 `D:\k618_backup\out-runs\116-276674b\`，WSL2 存档 `/home/lily/k618/out-runs/116-276674b/`。
-  - 真机验收：`device_check.sh` **fails: 0**，dmesg 的 Oops/BUG:/Call trace/KASAN/WARNING: CPU 等规定异常计数全 0；安装 `fgetpriority` 并完成跨 UID 实测。
-  - 三代同口径 PMU 演进：Run #111 **0.6919** → Run #112 **0.6830** → **Run #115 0.6559**；Run #115 的 L1-icache MPKI **0.7302**、iTLB MPKI **0.0588**、branch-miss MPKI **2.7911**。
+  - **Tier 1（Run #119 起）**：`SLAB_FREELIST_HARDENED=n`、`SLAB_FREELIST_RANDOM=n`、`KASAN=n`、`KFENCE=n`、`SCHED_CLASS_EXT=y`。两个 6.18 永久黑名单：`INIT_STACK_ALL_ZERO=y` 不可关（`trace_android_vh_*` 传参未初始化会在极早期 `alloc_slab_page` 触发写只读内存 Oops，同 `5d2c372`）；`SCHEDSTATS=y` 不可关（`oplus_bsp_schedinfo`/`oplus_bsp_task_sched` 直接引用 `register_trace_sched_stat_{wait,sleep,blocked}`）。
+  - **工程 #1 SLUB Sheaves Everywhere（`13a5a27`，`opt/patches/0022-mm-slub-sheaves-everywhere.patch`）**：dmesg `SLUB: sheaves everywhere: 33 kmalloc caches enabled (sheaf32=288B sheaf16=160B) + auto <=2048B`；`/sys/kernel/slab` 499 条目（204 个唯一缓存，295 别名），唯一缓存中 `sheaf_capacity>0` 172 个（123×32 + 49×16）= 33 kmalloc + 139 其他通用命名缓存；`kmalloc-cg-64 -> :A-0000064`、`kmalloc-rcl-128 -> :a-0000128`。`/proc/slabinfo`：`slab_sheaf_32` 5,820/7,532 active/total、slab 页 2,152 KiB；`slab_sheaf_16` 950/950、slab 页 152 KiB（首查合计约 2.25 MiB，PMU 后动态回落为 `32` 2,812/4,452、159 slabs → 合计约 1.39 MiB）。`/sys/kernel/sched_ext/state=disabled`。
+  - **Run #120 镜像与验收**：`boot-full-flash-avb.img` SHA256 `5c150014c75100c19e4d8641aa10414c209c3115c72cc0a87e0f2653fdb1918b`；冷备 `D:\k618_backup\out-runs\120-13a5a27\`，WSL2 存档 `/home/lily/k618/out-runs/120-13a5a27/`（4 个文件 SHA256 全一致）。
+  - **⚠ 持久化状态**：验收时 `boot_b` 实测为 `56687831c4230bfbee7a93d06e2dabd24e8603a2efd86affcdbc0d82e6f977af`（Run #119 镜像），不等于 Run #120 `5c150014...`；运行内核 build `Sat Dec 19 12:09:32 UTC 2026` 与 Run #120 镜像一致，故本次为临时启动、**尚未持久刷入**，下次重启前需 `fastboot flash boot_b boot-full-flash-avb.img`。
+  - 真机验收：`device_check.sh` **fails: 0**；dmesg 规定异常计数全 0（测试前 19,149 行、PMU 后 20,368 行：Oops/BUG:/Unable to handle/Call trace/KASAN/BPF: Invalid/Initramfs unpacking failed/WARNING: CPU 均 0；`kernel_warnings=0`、`module_load_errors=0`）。`SLUB: sheaves everywhere` 与 `sched_ext=disabled` 已在位。
+  - 四代同口径 PMU 演进（两轮原始值 → 均值）：Run #111 **0.6919** → Run #112 **0.6830** → Run #115 **0.6559** → **Run #120 0.6406**；Run #120 两轮 CPI `0.6385`/`0.6426`，L1-icache MPKI **0.6296**、iTLB MPKI **0.0454**、branch-miss MPKI **2.7248**（较 #115：CPI -2.34%、L1-icache -13.77%、iTLB -22.80%、branch-miss -2.37%）。
   - 实测 `vmlinux` 的 `.text` 瘦身 **1.23 MiB**；**B1 profile 有效保留率 >99%**，暂无需重采 PGO。
   - `mm_osvelte` 修复已验收根治，不再需要临时写 `wm_low 0` 止血。
   - `opt/io_prefetch` 已在 `1f2d9e4` 修复 3 个 Bug 并热部署至手机：CE 解锁保护（防重启误删 profile）、`REC_SLOTS=8` + `watch_tgid` HASH 32、完整 cmdline 与 15B 后缀兜底；微信/抖音/X 均已实测命中 `<io_uring> replay`。
   - **`io_prefetch` trim_profiles v2 修复（手机端）**：旧 `trim_profiles.sh` 按 v1 三列剥离，把 v2 四列 `<off> <len> <hits> <path>` 的 `<hits>` 拼进 path，导致 `stat` 失败并误判 missing（Run #116 重启误删 2251 个 v2 profile）。手机端已改为 v1/v2 双格式解析并保留 `# iopref_v2 runs=... updated=...` 头（备份 `trim_profiles.sh.bak-v2fmt`，CE 护栏不变）。实测微信/抖音/X 冷启动重建 v2 `.prof`（62/300/635 行），手动 trim 后 `dropped=0 (missing=0 oob=0 cap=0) empty_rm=0`，3 个 v2 与原有 22 个 v1 SHA256 全不变，再冷启动微信命中 `io_uring replay ... failed_sqe=0`。
+  - **`io_prefetch` v2 真实重启保档首验（Run #120）**：daemon pid 20331，`io_prefetch confirm` 返回 `confirm mode=io_uring ring_entries=128 sqe_rc=0 failed=0 ... ebpf=ok ... psi=ok`（rc=0）；本次开机日志 `[2026-12-19 20:37:21] service: user 0 CE ready after 0 polls; running profile trim` 与 `[2026-12-19 20:37:28] trim profiles: dropped=1 (missing=1 oob=0 cap=0) bytes=4096 empty_rm=0`；`com.tencent.mm.prof`（62 行）、`com.ss.android.ugc.aweme.prof`（298 行）、`com.twitter.android.prof`（13 行）全部存活且文件头为 `# iopref_v2 runs=... updated=...`，总计 `.prof` 51 个。
   - `opt/pins.py` 已在 `48337c1` 修复（Gerrit JSON 回退 + 本地 HEAD 防降级兜底）；WSL runner `.env` 已配 FlClash `127.0.0.1:7890`。
   - **fgetpriority（Run #116 已上机验证）**：`00b6103` 合入（`aerath-stuff/fgetpriority` GPL-2.0，master 审计值 `a02e9b38495a9e6fddc6452e6ea7fc273e871c67`），全部走 `opt/` 构建期注入（`src/fgetpriority`、`drivers/fgetpriority`、`CONFIG_FGETPRIORITY=y`；`opt/pins.conf` 跟 master；`gki_only` 首次自动浅克隆；ABI 护栏白名单 `FGETPRIORITY`）。Run #116 Full LTO 下 raw branch redirect 阶段报 `callsite instruction not found!`，实际走 `find_user+0x0` kprobe 回退（`kprobes/list` 可见，enabled=1）；普通 App UID（Seccomp=2）跨 UID 调用 `getpriority(PRIO_USER)` / `ioprio_get(IOPRIO_WHO_USER)` 均被拦截返回 **-1 / ESRCH**，root 与查自身不受影响。
   - 本地仍有未提交的 `opt/scx_oryon/` 4 个修改与 `.workbuddy-ai/`，见下。
@@ -55,7 +59,7 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
    - Run #115 起用 68s `fast_relink` 跳过第二遍 Full LTO，`HDR_SCHEME=3`；`.text` 实测瘦身 1.23 MiB。
    - `pgo` 开关支持 `off` / `gen` / `use`；`use` 使用上面已合并的 B1+CS `vmlinux.profdata`，会自动判断是否带 CS 数据并注入 `--lto-cs-profile-file`。
 2. 取镜像：直接从 Windows 访问 `\\wsl.localhost\Ubuntu-k618\home\lily\k618\out-runs\<run>-<提交>\`（或用 `wsl.exe -d Ubuntu-k618` 查看 `/home/dev/k618/out-runs/`）。
-3. 刷机后以 root 跑 `opt/device_check.sh`，并验证 `io_prefetch` 守护进程在线、`dmesg` 无异常警告；当前主力 Run #116 已通过真机验收，`mm_osvelte` 的 `lowmem_dbg/dump` 可安全执行（返回 0，不再 Panic）。
+3. 刷机后以 root 跑 `opt/device_check.sh`，并验证 `io_prefetch` 守护进程在线、`dmesg` 无异常警告；当前运行 Run #120 已通过真机验收（注意 `boot_b` 仍为 Run #119，需先将 Run #120 刷入 `boot_b` 才算持久化），`mm_osvelte` 的 `lowmem_dbg/dump` 可安全执行（返回 0，不再 Panic）。
 4. memcomp 回归测试在 `opt/memcomp/test/`（`mc64k` 全过；`uffd64k` 仅"相邻且不对齐"布局 12 次 EEXIST 属预期）。
 5. 2026-12-17 只读剖析确认的 CS-PGO 热点（历史；其中 `memcomp` 64B 展开与 `binder_debug` 宏短路已在 Run #115 落地）：`memcomp_store_after_unmap` 的最高 38.6 亿是内联 `page_same_filled` 的整页 64-bit 同值扫描块（后续块计数 24.98 亿→7.90 亿→7.13 亿→5.09 亿递减），不是函数调用次数也不是 LZ4；`memchr_inv` 的 2.31 亿调用点包括 `anon_store.h:17` 的 `mc16_folio_zero_hint`（另有 z_erofs 调用），arm64 未覆盖它、`lib/string.c` 是标量 u64 循环；`LZ4_compress_default` 在 `mm/memcomp.c:2289`，内核 `lib/lz4/lz4_compress.c` 已有 `LZ4_compress_fast`（Default 即 acceleration=1 包装）。`binder_debug` 是 out-of-line varargs 函数，入口块 140,133,089 次、打印分支仅 302/131；手机实际 `binder/debug_mask=7`、`binder_alloc/debug_mask=1`。10s `simpleperf record -a -g ... instructions:k` 中 `format_decode/string/number` 的大头来自 `ipc_log_string` 的 WiFi/PCIe/display 日志、`dynamic_dname`/dma-buf mmap、以及 simpleperf 自身读 `/proc/*/maps`；`tcp_diag_dump` 由 Binder:netd 66% 的 OplusNetdCmd `handleGetTcpStatsCmd` 和 OwmBaseUtils 34% 的 OWM TCP socket tracker 驱动。
 
@@ -70,11 +74,13 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 
 ## 未完成 / 后续方向
 
+**后续大工程路线**：#1 SLUB Sheaves Everywhere 已闭环（Run #120）→ 下一项 #2 **`opt/scx_oryon` 真机实测打磨** → #3 **Rust Binder** → #4 **6.19 `SCHED_MM_CID` + VMA 无锁扩展**。
+
 1. **CS-PGO 剩余热点**：2026-12-17 的只读剖析还留下 `page_same_filled` 整页同值扫描、`mc16_folio_zero_hint`、`LZ4_compress_fast` acceleration、`ipc_log_string` / `tcp_diag_dump` 轮询等线索；`memcomp` 64B 展开与 `binder_debug` 宏短路已在 Run #115 落地，其余待评估。
-2. **`opt/scx_oryon/` 自有 `sched_ext` 调度器（本地有未提交改动，暂挂）**：
+2. **`opt/scx_oryon/` 自有 `sched_ext` 调度器（下一项 #2；本地有未提交改动）**：
    - 本地修改文件：`opt/scx_oryon/{build.sh,scx_oryon.h,scx_oryon.bpf.c,scx_oryon.c}`（尚未提交）。
    - 已修复两个前期根因：① 移除非法的 `scx_bpf_dsq_move_to_local(SCX_DSQ_GLOBAL)`，改用用户自定义 `DSQ_FALLBACK = 4` + `kick_idle_range` + `.timeout_ms = 5000U`，已在 **8 核 QEMU 压测 + CPU 热插拔中 0 报错通过**；② 定位到前期真机卡死重启是因为 OPPO `oplus_bsp_sched_assist.ko` 会把 `sched_ext` 任务塞进 CPU-A 的 `orq->ux_list` 红黑树、跨核迁移后在 CPU-B 无锁 `rb_erase` 破坏树结构，已在 `scx_oryon.c` 挂载前关闭 `sched_assist_enabled=0`、`lb_enable=0`、`sched_ddl_enabled=0`、`panic_on_walt_bug=0` 并等待 80 ms 排空。
-   - 下一步：主人决定继续时，编译 arm64 二进制并上真机实测验证，稳定后再提交推送。
+   - 下一步（#2）：编译 arm64 二进制并上真机实测验证，稳定后再提交推送。
 3. **可选项**：
    - 将 `mm_osvelte` 的 `lowmem-dbg.c` / `proc-memstat.c` 修复整理成上游 PR（开分支生成 compare 链接，交由仓库主人决定是否提给 `palazik/op13_kernel_6.18`）。
    - 清理过时远程分支（`origin/dev`、`fix/cnss2-kcfi-update-status`）及是否创建 GitHub Release 草稿。

@@ -1,0 +1,30 @@
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 41e753d8b..d9dcd53af 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -13266,9 +13266,22 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
+ 	int pulled_task = 0;
+ 	int done = 0;
+ 
+-	trace_android_rvh_sched_newidle_balance(this_rq, rf, &pulled_task, &done);
+-	if (done)
+-		return pulled_task;
++	/*
++	 * Out-of-tree WALT walt_newidle_balance() assumes any non-CFS task
++	 * (nr_running != cfs.h_nr_running) belongs to a higher-priority class
++	 * and returns pulled_task = -1.  With sched_ext (lower priority than
++	 * fair_sched_class), that triggers RETRY_TASK -> __pick_next_task()
++	 * restart in an infinite livelock while holding rq->__lock.
++	 *
++	 * Skip the vendor hook while sched_ext is enabled and fall through to
++	 * upstream sched_balance_newidle(), which uses
++	 * rq_modified_above(this_rq, &fair_sched_class).
++	 */
++	if (!scx_enabled()) {
++		trace_android_rvh_sched_newidle_balance(this_rq, rf, &pulled_task, &done);
++		if (done)
++			return pulled_task;
++	}
+ 
+ 	update_misfit_status(NULL, this_rq);
+ 

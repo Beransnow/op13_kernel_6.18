@@ -423,7 +423,6 @@ _OP13_RAMOOPS="$_OP13_RAMOOPS loglevel=7"
 _OP13_RAMOOPS="$_OP13_RAMOOPS ramoops.console_pin=98304"
 _OP13_CMDLINE_BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"
 if [ "${OP13_PERF:-1}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE kasan=off hardened_usercopy=off"; fi
-if grep -qx -- '-e ANDROID_BINDER_IPC_RUST' "$ROOT/opt/gki.conf" 2>/dev/null; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE binder.impl=rust"; fi
 if [ "${OP13_LOGGER:-0}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE $_OP13_RAMOOPS"; fi
 _OP13_CMDLINE_FULL="op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $_OP13_CMDLINE_BASE"
 if [ "${OP13_LOGGER:-0}" = 1 ]; then _OP13_CMDLINE_FULL="op13_deadline=60 op13_hold_reboot=1 $_OP13_CMDLINE_FULL panic=0"; fi
@@ -439,10 +438,6 @@ grep -q '^CONFIG_RD_ZSTD=y' "$O/.config" \
 grep -q '^CONFIG_INITRAMFS_SOURCE=""$' "$O/.config" \
     || { echo "config_gki: CONFIG_INITRAMFS_SOURCE is not empty"; exit 1; }
 echo "config_gki: final CMDLINE (OP13_LOGGER=${OP13_LOGGER:-0}) and RD_ZSTD frozen"
-'''
-
-RUST_BINDER_CMDLINE_BOOTIMG = r'''# ---- op13 fork: Rust Binder default impl (opt/apply_inject.py) ----
-if grep -qx -- '-e ANDROID_BINDER_IPC_RUST' "$ROOT/opt/gki.conf" 2>/dev/null; then BASE="$BASE binder.impl=rust"; fi
 '''
 
 
@@ -722,12 +717,6 @@ def patch_build_bootimg():
         nl = s.find("\n", i1 + 1) + 1
         s = s[:i0] + PARALLEL_STRIP_BLOCK + s[nl:]
         print("[opt] build_bootimg.sh: strip+sign 改为并发（xargs -P）")
-    if "op13 fork: Rust Binder default impl" not in s:
-        anchor = 'if [ "${OP13_PERF:-1}" = 1 ]; then BASE="$BASE kasan=off hardened_usercopy=off"; fi\n'
-        if s.count(anchor) != 1:
-            raise SystemExit("[opt] build_bootimg.sh: Rust Binder CMDLINE anchor count != 1")
-        s = s.replace(anchor, anchor + RUST_BINDER_CMDLINE_BOOTIMG, 1)
-        print("[opt] build_bootimg.sh: inject binder.impl=rust into BASE")
     write(rel, s)
 
 

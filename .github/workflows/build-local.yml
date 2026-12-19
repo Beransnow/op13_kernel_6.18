@@ -260,8 +260,10 @@ jobs:
                 ':(exclude)include/asm-generic/vmlinux.lds.h' \
                 | sort -z | xargs -0 -r sha256sum -- )
           } | sha256sum | awk '{print $1}')
-          # FGETPRIORITY、ANDROID_BINDER_IPC_RUST 是纯内置驱动，无结构体/模块 ABI 影响；放行以免已有 full-abi.autoconf 误拦 gki_only
-          grep -vE '^#define CONFIG_(INITRAMFS_|RD_ZSTD|RD_LZ4|CMDLINE|AUTOFDO_CLANG|CLANG_AUTOFDO|PROPELLER|PGO_CLANG|LTO$|LTO_NONE$|LTO_CLANG|FRAME_WARN|FGETPRIORITY|ANDROID_BINDER_IPC_RUST|BUILD_SALT)' \
+          # FGETPRIORITY 是纯内置驱动，无结构体/模块 ABI 影响；ANDROID_BINDER_IPC / ANDROID_BINDERFS /
+          # ANDROID_BINDER_IPC_RUST 同属纯内置 Binder 切换（关闭 C Binder 时 BINDERFS 子项同步关闭，
+          # 已验证 include/ 与 619 个模块零 ABI 依赖），放行以免已有 full-abi.autoconf 误拦 gki_only
+          grep -vE '^#define CONFIG_(INITRAMFS_|RD_ZSTD|RD_LZ4|CMDLINE|AUTOFDO_CLANG|CLANG_AUTOFDO|PROPELLER|PGO_CLANG|LTO$|LTO_NONE$|LTO_CLANG|FRAME_WARN|FGETPRIORITY|ANDROID_BINDER_IPC|ANDROID_BINDERFS|ANDROID_BINDER_IPC_RUST|BUILD_SALT)' \
             out/gki/include/generated/autoconf.h | sort > out/cur-abi.autoconf
           CFG_HASH=$(sha256sum out/cur-abi.autoconf | awk '{print $1}')
           printf 'COMMON_HEAD=%s\nHDR_SCHEME=3\nHDR_HASH=%s\nCFG_HASH=%s\n' "$COMMON_HEAD" "$HDR_HASH" "$CFG_HASH" > out/full-abi.stamp.pending

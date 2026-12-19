@@ -260,8 +260,8 @@ jobs:
                 ':(exclude)include/asm-generic/vmlinux.lds.h' \
                 | sort -z | xargs -0 -r sha256sum -- )
           } | sha256sum | awk '{print $1}')
-          # FGETPRIORITY 是纯内置驱动，无结构体/模块 ABI 影响；放行以免已有 full-abi.autoconf 误拦 gki_only
-          grep -vE '^#define CONFIG_(INITRAMFS_|RD_ZSTD|RD_LZ4|CMDLINE|AUTOFDO_CLANG|CLANG_AUTOFDO|PROPELLER|PGO_CLANG|LTO$|LTO_NONE$|LTO_CLANG|FRAME_WARN|FGETPRIORITY|BUILD_SALT)' \
+          # FGETPRIORITY、ANDROID_BINDER_IPC_RUST 是纯内置驱动，无结构体/模块 ABI 影响；放行以免已有 full-abi.autoconf 误拦 gki_only
+          grep -vE '^#define CONFIG_(INITRAMFS_|RD_ZSTD|RD_LZ4|CMDLINE|AUTOFDO_CLANG|CLANG_AUTOFDO|PROPELLER|PGO_CLANG|LTO$|LTO_NONE$|LTO_CLANG|FRAME_WARN|FGETPRIORITY|ANDROID_BINDER_IPC_RUST|BUILD_SALT)' \
             out/gki/include/generated/autoconf.h | sort > out/cur-abi.autoconf
           CFG_HASH=$(sha256sum out/cur-abi.autoconf | awk '{print $1}')
           printf 'COMMON_HEAD=%s\nHDR_SCHEME=3\nHDR_HASH=%s\nCFG_HASH=%s\n' "$COMMON_HEAD" "$HDR_HASH" "$CFG_HASH" > out/full-abi.stamp.pending
@@ -389,6 +389,10 @@ jobs:
           fi
           if grep -qE '^\-e NOMOUNT$' opt/gki.conf && ! grep -q "Key type nomount registered" "$LOG"; then
             echo "::error::QEMU 预检：-e NOMOUNT 已启用但日志没有 \"Key type nomount registered\""
+            fail=1
+          fi
+          if grep -qE '^\-e ANDROID_BINDER_IPC_RUST$' opt/gki.conf && ! grep -q "Loaded Rust Binder." "$LOG"; then
+            echo "::error::QEMU 预检：-e ANDROID_BINDER_IPC_RUST 已启用但日志没有 \"Loaded Rust Binder.\""
             fail=1
           fi
           if [ -n "$fail" ]; then

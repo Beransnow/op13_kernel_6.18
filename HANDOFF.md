@@ -74,13 +74,13 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 
 ## 未完成 / 后续方向
 
-**后续大工程路线**：#1 SLUB Sheaves Everywhere 已闭环（Run #120）→ 下一项 #2 **`opt/scx_oryon` 真机实测打磨** → #3 **Rust Binder** → #4 **6.19 `SCHED_MM_CID` + VMA 无锁扩展**。
+**后续大工程路线**：#1 SLUB Sheaves Everywhere 已闭环（Run #120）→ 下一项 #2 原生 Rust Binder 真机替换 → #3 opt/scx_oryon 真机实测打磨 → #4 6.19 SCHED_MM_CID + VMA 无锁扩展。
 
 1. **CS-PGO 剩余热点**：2026-12-17 的只读剖析还留下 `page_same_filled` 整页同值扫描、`mc16_folio_zero_hint`、`LZ4_compress_fast` acceleration、`ipc_log_string` / `tcp_diag_dump` 轮询等线索；`memcomp` 64B 展开与 `binder_debug` 宏短路已在 Run #115 落地，其余待评估。
-2. **`opt/scx_oryon/` 自有 `sched_ext` 调度器（下一项 #2；本地有未提交改动）**：
+2. **`opt/scx_oryon/` 自有 `sched_ext` 调度器（下一项 #3；本地有未提交改动）**：
    - 本地修改文件：`opt/scx_oryon/{build.sh,scx_oryon.h,scx_oryon.bpf.c,scx_oryon.c}`（尚未提交）。
    - 已修复两个前期根因：① 移除非法的 `scx_bpf_dsq_move_to_local(SCX_DSQ_GLOBAL)`，改用用户自定义 `DSQ_FALLBACK = 4` + `kick_idle_range` + `.timeout_ms = 5000U`，已在 **8 核 QEMU 压测 + CPU 热插拔中 0 报错通过**；② 定位到前期真机卡死重启是因为 OPPO `oplus_bsp_sched_assist.ko` 会把 `sched_ext` 任务塞进 CPU-A 的 `orq->ux_list` 红黑树、跨核迁移后在 CPU-B 无锁 `rb_erase` 破坏树结构，已在 `scx_oryon.c` 挂载前关闭 `sched_assist_enabled=0`、`lb_enable=0`、`sched_ddl_enabled=0`、`panic_on_walt_bug=0` 并等待 80 ms 排空。
-   - 下一步（#2）：编译 arm64 二进制并上真机实测验证，稳定后再提交推送。
+   - 下一步（#3）：编译 arm64 二进制并上真机实测验证，稳定后再提交推送。
 3. **可选项**：
    - 将 `mm_osvelte` 的 `lowmem-dbg.c` / `proc-memstat.c` 修复整理成上游 PR（开分支生成 compare 链接，交由仓库主人决定是否提给 `palazik/op13_kernel_6.18`）。
    - 清理过时远程分支（`origin/dev`、`fix/cnss2-kcfi-update-status`）及是否创建 GitHub Release 草稿。

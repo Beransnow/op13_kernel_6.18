@@ -145,13 +145,17 @@ PERF_MEMCOMP = r'''# ---- op13 fork: memcomp / 插桩 PGO 时 perf/gki.conf 用�
 # （PGO_CLANG 与 AUTOFDO_CLANG 互斥）；DAMON 被 opt/gki.conf 的 -d DAMON 关掉时，它下面的
 # DAMON_RECLAIM / DAMON_LRU_SORT 也起不来；KFENCE 被 -d KFENCE 关掉时，其子开关
 # KFENCE_SAMPLE_INTERVAL / KFENCE_STATIC_KEYS 也同步过滤。设置和末尾逐条核对都必须读同一份
-# 过滤后的文件，否则这些被反设的开关会被判成 "did not take"
+# 过滤后的文件，否则这些被反设的开关会被判成 "did not take"。
+# opt/gki.conf 启用内置 Rust Binder 时，perf/gki.conf 的 -d ANDROID_BINDER_IPC_RUST 也同步过滤，
+# 避免设置与末尾逐条核对读到互相矛盾的两份配置。
 OP13_PERF_CONF=$ROOT/perf/gki.conf
 OP13_DAMON_OFF=0
 OP13_KFENCE_OFF=0
+OP13_RUST_BINDER=0
 grep -qx -- '-d DAMON' "$ROOT/opt/gki.conf" 2>/dev/null && OP13_DAMON_OFF=1
 grep -qx -- '-d KFENCE' "$ROOT/opt/gki.conf" 2>/dev/null && OP13_KFENCE_OFF=1
-if [ "${OP13_MEMCOMP:-0}" = 1 ] || [ "${OP13_PGO:-off}" != off ] || [ "$OP13_DAMON_OFF" = 1 ] || [ "$OP13_KFENCE_OFF" = 1 ]; then
+grep -qx -- '-e ANDROID_BINDER_IPC_RUST' "$ROOT/opt/gki.conf" 2>/dev/null && OP13_RUST_BINDER=1
+if [ "${OP13_MEMCOMP:-0}" = 1 ] || [ "${OP13_PGO:-off}" != off ] || [ "$OP13_DAMON_OFF" = 1 ] || [ "$OP13_KFENCE_OFF" = 1 ] || [ "$OP13_RUST_BINDER" = 1 ]; then
 	OP13_PERF_CONF=$O/../perf-gki.filtered.conf
 	cp "$ROOT/perf/gki.conf" "$OP13_PERF_CONF"
 	if [ "${OP13_MEMCOMP:-0}" = 1 ]; then
@@ -173,6 +177,11 @@ if [ "${OP13_MEMCOMP:-0}" = 1 ] || [ "${OP13_PGO:-off}" != off ] || [ "$OP13_DAM
 		grep -vE '^[[:space:]]*-[-a-z]+[[:space:]]+KFENCE_' "$OP13_PERF_CONF" > "$OP13_PERF_CONF.tmp"
 		mv "$OP13_PERF_CONF.tmp" "$OP13_PERF_CONF"
 		echo "config_gki: KFENCE off in opt/gki.conf: perf/gki.conf without its KFENCE_* switches"
+	fi
+	if [ "$OP13_RUST_BINDER" = 1 ]; then
+		grep -vE '^[[:space:]]*-[-a-z]+[[:space:]]+ANDROID_BINDER_IPC_RUST([[:space:]]|$)' "$OP13_PERF_CONF" > "$OP13_PERF_CONF.tmp"
+		mv "$OP13_PERF_CONF.tmp" "$OP13_PERF_CONF"
+		echo "config_gki: Rust Binder on in opt/gki.conf: perf/gki.conf without -d ANDROID_BINDER_IPC_RUST"
 	fi
 fi
 '''
@@ -414,6 +423,7 @@ _OP13_RAMOOPS="$_OP13_RAMOOPS loglevel=7"
 _OP13_RAMOOPS="$_OP13_RAMOOPS ramoops.console_pin=98304"
 _OP13_CMDLINE_BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"
 if [ "${OP13_PERF:-1}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE kasan=off hardened_usercopy=off"; fi
+if grep -qx -- '-e ANDROID_BINDER_IPC_RUST' "$ROOT/opt/gki.conf" 2>/dev/null; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE binder.impl=rust"; fi
 if [ "${OP13_LOGGER:-0}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE $_OP13_RAMOOPS"; fi
 _OP13_CMDLINE_FULL="op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $_OP13_CMDLINE_BASE"
 if [ "${OP13_LOGGER:-0}" = 1 ]; then _OP13_CMDLINE_FULL="op13_deadline=60 op13_hold_reboot=1 $_OP13_CMDLINE_FULL panic=0"; fi
@@ -429,6 +439,10 @@ grep -q '^CONFIG_RD_ZSTD=y' "$O/.config" \
 grep -q '^CONFIG_INITRAMFS_SOURCE=""$' "$O/.config" \
     || { echo "config_gki: CONFIG_INITRAMFS_SOURCE is not empty"; exit 1; }
 echo "config_gki: final CMDLINE (OP13_LOGGER=${OP13_LOGGER:-0}) and RD_ZSTD frozen"
+'''
+
+RUST_BINDER_CMDLINE_BOOTIMG = r'''# ---- op13 fork: Rust Binder default impl (opt/apply_inject.py) ----
+if grep -qx -- '-e ANDROID_BINDER_IPC_RUST' "$ROOT/opt/gki.conf" 2>/dev/null; then BASE="$BASE binder.impl=rust"; fi
 '''
 
 
@@ -708,6 +722,12 @@ def patch_build_bootimg():
         nl = s.find("\n", i1 + 1) + 1
         s = s[:i0] + PARALLEL_STRIP_BLOCK + s[nl:]
         print("[opt] build_bootimg.sh: strip+sign 改为并发（xargs -P）")
+    if "op13 fork: Rust Binder default impl" not in s:
+        anchor = 'if [ "${OP13_PERF:-1}" = 1 ]; then BASE="$BASE kasan=off hardened_usercopy=off"; fi\n'
+        if s.count(anchor) != 1:
+            raise SystemExit("[opt] build_bootimg.sh: Rust Binder CMDLINE anchor count != 1")
+        s = s.replace(anchor, anchor + RUST_BINDER_CMDLINE_BOOTIMG, 1)
+        print("[opt] build_bootimg.sh: inject binder.impl=rust into BASE")
     write(rel, s)
 
 

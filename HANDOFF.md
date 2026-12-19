@@ -4,14 +4,15 @@ fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环�
 
 ## 现状
 
-- `main` 是唯一的工作分支；手机当前运行 **Run #120**（构建提交 `13a5a27`）。
+- `main` 是唯一的工作分支；手机当前运行 **Run #123**（构建提交 `ad565f9`，工程 #2 纯内置 Rust Binder + Oplus Hans 桥接）。
   - Linux **6.18.68**，Full LTO（补齐 `load-pre`/`constraint-elimination`）+ B1 VP + CS-PGO + 2MB `TEXT_HOT` + `CONFIG_CFI=n` + `SHADOW_CALL_STACK=n`（释放 `x18`，硬件 PAC 在位）+ `HARDENED_USERCOPY=n` + `memcomp` 64B 展开 + `binder_debug` 宏短路 + 68s `fast_relink` + `HDR_SCHEME=3`。
   - **Tier 1（Run #119 起）**：`SLAB_FREELIST_HARDENED=n`、`SLAB_FREELIST_RANDOM=n`、`KASAN=n`、`KFENCE=n`、`SCHED_CLASS_EXT=y`。两个 6.18 永久黑名单：`INIT_STACK_ALL_ZERO=y` 不可关（`trace_android_vh_*` 传参未初始化会在极早期 `alloc_slab_page` 触发写只读内存 Oops，同 `5d2c372`）；`SCHEDSTATS=y` 不可关（`oplus_bsp_schedinfo`/`oplus_bsp_task_sched` 直接引用 `register_trace_sched_stat_{wait,sleep,blocked}`）。
-  - **工程 #1 SLUB Sheaves Everywhere（`13a5a27`，`opt/patches/0022-mm-slub-sheaves-everywhere.patch`）**：dmesg `SLUB: sheaves everywhere: 33 kmalloc caches enabled (sheaf32=288B sheaf16=160B) + auto <=2048B`；`/sys/kernel/slab` 499 条目（204 个唯一缓存，295 别名），唯一缓存中 `sheaf_capacity>0` 172 个（123×32 + 49×16）= 33 kmalloc + 139 其他通用命名缓存；`kmalloc-cg-64 -> :A-0000064`、`kmalloc-rcl-128 -> :a-0000128`。`/proc/slabinfo`：`slab_sheaf_32` 5,820/7,532 active/total、slab 页 2,152 KiB；`slab_sheaf_16` 950/950、slab 页 152 KiB（首查合计约 2.25 MiB，PMU 后动态回落为 `32` 2,812/4,452、159 slabs → 合计约 1.39 MiB）。`/sys/kernel/sched_ext/state=disabled`。
-  - **Run #120 镜像与验收**：`boot-full-flash-avb.img` SHA256 `5c150014c75100c19e4d8641aa10414c209c3115c72cc0a87e0f2653fdb1918b`；冷备 `D:\k618_backup\out-runs\120-13a5a27\`，WSL2 存档 `/home/lily/k618/out-runs/120-13a5a27/`（4 个文件 SHA256 全一致）。
-  - **⚠ 持久化状态**：验收时 `boot_b` 实测为 `56687831c4230bfbee7a93d06e2dabd24e8603a2efd86affcdbc0d82e6f977af`（Run #119 镜像），不等于 Run #120 `5c150014...`；运行内核 build `Sat Dec 19 12:09:32 UTC 2026` 与 Run #120 镜像一致，故本次为临时启动、**尚未持久刷入**，下次重启前需 `fastboot flash boot_b boot-full-flash-avb.img`。
-  - 真机验收：`device_check.sh` **fails: 0**；dmesg 规定异常计数全 0（测试前 19,149 行、PMU 后 20,368 行：Oops/BUG:/Unable to handle/Call trace/KASAN/BPF: Invalid/Initramfs unpacking failed/WARNING: CPU 均 0；`kernel_warnings=0`、`module_load_errors=0`）。`SLUB: sheaves everywhere` 与 `sched_ext=disabled` 已在位。
-  - 四代同口径 PMU 演进（两轮原始值 → 均值）：Run #111 **0.6919** → Run #112 **0.6830** → Run #115 **0.6559** → **Run #120 0.6406**；Run #120 两轮 CPI `0.6385`/`0.6426`，L1-icache MPKI **0.6296**、iTLB MPKI **0.0454**、branch-miss MPKI **2.7248**（较 #115：CPI -2.34%、L1-icache -13.77%、iTLB -22.80%、branch-miss -2.37%）。
+  - **工程 #1 SLUB Sheaves Everywhere（Run #120 已闭环，`13a5a27`，`opt/patches/0022-mm-slub-sheaves-everywhere.patch`）**：dmesg `SLUB: sheaves everywhere: 33 kmalloc caches enabled (sheaf32=288B sheaf16=160B) + auto <=2048B`；`/sys/kernel/slab` 499 条目（204 个唯一缓存，295 别名），唯一缓存中 `sheaf_capacity>0` 172 个（123×32 + 49×16）= 33 kmalloc + 139 其他通用命名缓存；`kmalloc-cg-64 -> :A-0000064`、`kmalloc-rcl-128 -> :a-0000128`。`/proc/slabinfo`：`slab_sheaf_32` 5,820/7,532 active/total、slab 页 2,152 KiB；`slab_sheaf_16` 950/950、slab 页 152 KiB（首查合计约 2.25 MiB，PMU 后动态回落为 `32` 2,812/4,452、159 slabs → 合计约 1.39 MiB）。`/sys/kernel/sched_ext/state=disabled`。
+  - **工程 #2 原生 Rust Binder + Oplus Hans 桥接（Run #123 已闭环，`ad565f9`，`opt/patches/0023-rust-binder-bridge-oplus-hans-vendor-hooks.patch`）**：纯内置 Rust Binder，`CONFIG_ANDROID_BINDER_IPC_RUST=y`、`# CONFIG_ANDROID_BINDER_IPC is not set`，且 `ANDROID_VENDOR_HOOKS/RUST/SCHED_CLASS_EXT/MEMCOMP/LTO_CLANG_FULL/FGETPRIORITY` 均为 `y`。`/proc/kallsyms` 有 `rust_binder_fops` 和 `rust_binder_vh_preset/trans/reply`，旧 `binder_ioctl` 不存在；dmesg 有 `rust_binder: Loaded Rust Binder.`；`hans_handler: --> PKG` 验收前/PMU 后 51/99 条、`--> FROZEN_TRANS` 9/10 条，全程无 Oops/空指针（`hans_check_frozen_transcation` 未再崩）；5 个 Oplus 模块 `oplus_binder_strategy`、`oplus_sys_hans`、`oplus_bsp_frame_boost`、`oplus_sys_stability_helper`、`oplus_bsp_schedinfo` 全部 Live；binderfs 挂载 `stats=global`，stats 前 25 行有 `BC_TRANSACTION: 332737`、`BR_TRANSACTION: 332517`、`BC_REPLY: 206214`、`BR_REPLY: 206210`。
+  - **Run #123 镜像与验收**：`boot-full-flash-avb.img` SHA256 `22adc4d38aea6234b64eb43e1a74162ddc423500a48bed397a7fc50ae1778956`；冷备 `D:\k618_backup\out-runs\123-ad565f9\`，WSL2 存档 `/home/lily/k618/out-runs/123-ad565f9/`（4 个文件 SHA256 全一致：`boot-full-flash-avb.img`、`boot-full-flash-avb.img.sha256`、`gki.config`、`pins.lock`）。
+  - **⚠ 持久化状态**：当前槽位 `boot_b` 实测 `5c150014c75100c19e4d8641aa10414c209c3115c72cc0a87e0f2653fdb1918b`（等于 Run #120 镜像），不等于 Run #123 `22adc4d38aea...8956`；运行内核 `uname -v` 的 build `Sat Dec 19 14:40:08 UTC 2026` 与 Run #123 镜像内 `Linux version ...` 字符串一致，故本次为 **`fastboot boot` 临时启动、尚未持久刷入**，下次重启前需 `fastboot flash boot_b boot-full-flash-avb.img`。
+  - 真机验收：`device_check.sh` **fails: 0**（modules_loaded 619、kernel_warnings 0、module_load_errors 0、memcomp 3.37x、ping OK）；dmesg 规定异常计数全 0（测试前 20,490 行、PMU 后 22,726 行：Oops/BUG:/Unable to handle/Call trace/KASAN/BPF: Invalid/Initramfs unpacking failed/WARNING: CPU 均 0）；`SLUB: sheaves everywhere: 33 kmalloc caches enabled (sheaf32=288B sheaf16=160B) + auto <=2048B` 仍在位；`service list` 567 项，设置/微信/X `am start -W` 均 `Status: ok`（TotalTime 482/580/107 ms），`logcat -d -t 200` 无 DeadObjectException/TransactionTooLarge/ANR/Hans 错误。`rust_binder` dmesg 312 → 960 行：除正常事务失败/未投递日志外，886 行为 `scene-daemon` (pid 11475) 的 `Read failure Err(EAGAIN)` 重试日志（23.95–624.59 s 后不再出现），属用户态日志刷屏、无内核 Oops/WARNING。
+  - 五代同口径 PMU（两轮均值）：#111 **0.6919** → #112 **0.6830** → #115 **0.6559** → #120 **0.6406** → **#123 0.7198**；#123 两轮 CPI `0.7075`/`0.7322`、L1-icache MPKI **1.5757**、iTLB MPKI **0.1266**、branch-miss MPKI **3.3733**（完整两轮原始值/均值见下表；本轮按流程在设置/微信/X 启动后测量，#111–#120 无此步骤，条件不完全对齐）。
   - 实测 `vmlinux` 的 `.text` 瘦身 **1.23 MiB**；**B1 profile 有效保留率 >99%**，暂无需重采 PGO。
   - `mm_osvelte` 修复已验收根治，不再需要临时写 `wm_low 0` 止血。
   - `opt/io_prefetch` 已在 `1f2d9e4` 修复 3 个 Bug 并热部署至手机：CE 解锁保护（防重启误删 profile）、`REC_SLOTS=8` + `watch_tgid` HASH 32、完整 cmdline 与 15B 后缀兜底；微信/抖音/X 均已实测命中 `<io_uring> replay`。
@@ -21,6 +22,36 @@ fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环�
   - **fgetpriority（Run #116 已上机验证）**：`00b6103` 合入（`aerath-stuff/fgetpriority` GPL-2.0，master 审计值 `a02e9b38495a9e6fddc6452e6ea7fc273e871c67`），全部走 `opt/` 构建期注入（`src/fgetpriority`、`drivers/fgetpriority`、`CONFIG_FGETPRIORITY=y`；`opt/pins.conf` 跟 master；`gki_only` 首次自动浅克隆；ABI 护栏白名单 `FGETPRIORITY`）。Run #116 Full LTO 下 raw branch redirect 阶段报 `callsite instruction not found!`，实际走 `find_user+0x0` kprobe 回退（`kprobes/list` 可见，enabled=1）；普通 App UID（Seccomp=2）跨 UID 调用 `getpriority(PRIO_USER)` / `ioprio_get(IOPRIO_WHO_USER)` 均被拦截返回 **-1 / ESRCH**，root 与查自身不受影响。
   - 本地仍有未提交的 `opt/scx_oryon/` 4 个修改与 `.workbuddy-ai/`，见下。
 - **4 分区 OOM 教训**：`CONFIG_DEBUG_INFO_DWARF5=y` 下 `SplitModule(4)` 会为每个分区深拷贝 DWARF5 元数据；32 GB WSL2 宿主实测 `total-vm` 43.6 GB、被 OOM Killer 杀掉。`opt/thinlto.py` 的 Full LTO `--lto-partitions` 默认已回退为 **1**；仅在更大内存宿主用 `OP13_LTO_PARTITIONS` 手动调大。
+
+### 五代同口径 PMU（Run #123 实测）
+
+每代两轮，固定命令（root，18s，全核 :k 事件）：
+
+```sh
+simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-refill:k,raw-l1i-tlb-refill:k,branch-misses:k
+```
+
+并行 20 秒轻量活动 loop：dumpsys meminfo --local、ps -A、dumpsys activity activities、cmd activity get-current-user、每轮 20 个小文件写入+读取。#111/#112 的旧脚本无 loop_iterations 埋点（记 n/a）；#115/#120/#123 为实测值。Run #123 两轮：R1 23:06:59–23:07:20（Total test time 18.018284 s，loop_iterations=7，stat_rc=0），R2 23:07:20–23:07:41（18.015028 s，loop_iterations=7，stat_rc=0）；原始计数：R1 cycles 33,952,351,604 / instructions 47,992,180,477 / L1i 63,928,493 / iTLB 4,624,388 / branch 153,390,695，R2 cycles 38,925,090,287 / instructions 53,163,337,297 / L1i 96,717,303 / iTLB 8,337,297 / branch 188,758,322。
+
+| 代际 | 轮次 | loop_iterations | Kernel CPI | L1-icache MPKI | iTLB MPKI | branch-miss MPKI |
+|---|---:|---:|---:|---:|---:|---:|
+| Run #111 | R1 | n/a | 0.6941 | 0.6860 | 0.0574 | 2.8085 |
+| Run #111 | R2 | n/a | 0.6897 | 0.7448 | 0.0586 | 2.8836 |
+| **Run #111** | **均值** | n/a | **0.6919** | **0.7154** | **0.0580** | **2.8461** |
+| Run #112 | R1 | n/a | 0.6875 | 0.8507 | 0.0464 | 2.9417 |
+| Run #112 | R2 | n/a | 0.6786 | 0.6506 | 0.0343 | 2.7708 |
+| **Run #112** | **均值** | n/a | **0.6830** | **0.7506** | **0.0404** | **2.8563** |
+| Run #115 | R1 | 7 | 0.6565 | 0.7461 | 0.0604 | 2.7922 |
+| Run #115 | R2 | 7 | 0.6554 | 0.7143 | 0.0573 | 2.7899 |
+| **Run #115** | **均值** | 7 | **0.6559** | **0.7302** | **0.0588** | **2.7911** |
+| Run #120 | R1 | 8 | 0.6385 | 0.6214 | 0.0448 | 2.7184 |
+| Run #120 | R2 | 8 | 0.6426 | 0.6379 | 0.0460 | 2.7312 |
+| **Run #120** | **均值** | 8 | **0.6406** | **0.6296** | **0.0454** | **2.7248** |
+| Run #123 | R1 | 7 | 0.7075 | 1.3321 | 0.0964 | 3.1962 |
+| Run #123 | R2 | 7 | 0.7322 | 1.8192 | 0.1568 | 3.5505 |
+| **Run #123** | **均值** | 7 | **0.7198** | **1.5757** | **0.1266** | **3.3733** |
+
+**口径说明**：PMU 命令与 loop 操作集与历史一致；但本轮按任务顺序在 II 启动设置/微信/X 后立即测量，#111–#120 验收流程没有这一步，设备前置负载状态不同。因此 #123 数值偏高不能单独作为 Rust Binder 性能回归结论，需在同负载条件下复测确认；#111/#112 的 loop_iterations 旧脚本未记录。
 
 ### CS-PGO 资产与口径
 
@@ -59,7 +90,7 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
    - Run #115 起用 68s `fast_relink` 跳过第二遍 Full LTO，`HDR_SCHEME=3`；`.text` 实测瘦身 1.23 MiB。
    - `pgo` 开关支持 `off` / `gen` / `use`；`use` 使用上面已合并的 B1+CS `vmlinux.profdata`，会自动判断是否带 CS 数据并注入 `--lto-cs-profile-file`。
 2. 取镜像：直接从 Windows 访问 `\\wsl.localhost\Ubuntu-k618\home\lily\k618\out-runs\<run>-<提交>\`（或用 `wsl.exe -d Ubuntu-k618` 查看 `/home/dev/k618/out-runs/`）。
-3. 刷机后以 root 跑 `opt/device_check.sh`，并验证 `io_prefetch` 守护进程在线、`dmesg` 无异常警告；当前运行 Run #120 已通过真机验收（注意 `boot_b` 仍为 Run #119，需先将 Run #120 刷入 `boot_b` 才算持久化），`mm_osvelte` 的 `lowmem_dbg/dump` 可安全执行（返回 0，不再 Panic）。
+3. 刷机后以 root 跑 `opt/device_check.sh`，并验证 `io_prefetch` 守护进程在线、`dmesg` 无异常警告；当前运行 Run #123 已通过真机验收（注意 `boot_b` 仍为 Run #120，需先将 Run #123 刷入 `boot_b` 才算持久化），`mm_osvelte` 的 `lowmem_dbg/dump` 可安全执行（返回 0，不再 Panic）。
 4. memcomp 回归测试在 `opt/memcomp/test/`（`mc64k` 全过；`uffd64k` 仅"相邻且不对齐"布局 12 次 EEXIST 属预期）。
 5. 2026-12-17 只读剖析确认的 CS-PGO 热点（历史；其中 `memcomp` 64B 展开与 `binder_debug` 宏短路已在 Run #115 落地）：`memcomp_store_after_unmap` 的最高 38.6 亿是内联 `page_same_filled` 的整页 64-bit 同值扫描块（后续块计数 24.98 亿→7.90 亿→7.13 亿→5.09 亿递减），不是函数调用次数也不是 LZ4；`memchr_inv` 的 2.31 亿调用点包括 `anon_store.h:17` 的 `mc16_folio_zero_hint`（另有 z_erofs 调用），arm64 未覆盖它、`lib/string.c` 是标量 u64 循环；`LZ4_compress_default` 在 `mm/memcomp.c:2289`，内核 `lib/lz4/lz4_compress.c` 已有 `LZ4_compress_fast`（Default 即 acceleration=1 包装）。`binder_debug` 是 out-of-line varargs 函数，入口块 140,133,089 次、打印分支仅 302/131；手机实际 `binder/debug_mask=7`、`binder_alloc/debug_mask=1`。10s `simpleperf record -a -g ... instructions:k` 中 `format_decode/string/number` 的大头来自 `ipc_log_string` 的 WiFi/PCIe/display 日志、`dynamic_dname`/dma-buf mmap、以及 simpleperf 自身读 `/proc/*/maps`；`tcp_diag_dump` 由 Binder:netd 66% 的 OplusNetdCmd `handleGetTcpStatsCmd` 和 OwmBaseUtils 34% 的 OWM TCP socket tracker 驱动。
 
@@ -74,7 +105,7 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 
 ## 未完成 / 后续方向
 
-**后续大工程路线**：#1 SLUB Sheaves Everywhere 已闭环（Run #120）→ 下一项 #2 原生 Rust Binder 真机替换 → #3 opt/scx_oryon 真机实测打磨 → #4 6.19 SCHED_MM_CID + VMA 无锁扩展。
+**后续大工程路线**：#1 SLUB Sheaves Everywhere 已闭环（Run #120）→ #2 原生 Rust Binder + Oplus Hans 桥接已闭环（Run #123）→ 下一项 #3 opt/scx_oryon 真机实测打磨 → #4 6.19 SCHED_MM_CID + VMA 无锁扩展。
 
 1. **CS-PGO 剩余热点**：2026-12-17 的只读剖析还留下 `page_same_filled` 整页同值扫描、`mc16_folio_zero_hint`、`LZ4_compress_fast` acceleration、`ipc_log_string` / `tcp_diag_dump` 轮询等线索；`memcomp` 64B 展开与 `binder_debug` 宏短路已在 Run #115 落地，其余待评估。
 2. **`opt/scx_oryon/` 自有 `sched_ext` 调度器（下一项 #3；本地有未提交改动）**：

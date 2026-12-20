@@ -1,0 +1,107 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * chaos.h - Shared definitions for the chaos sched_ext scheduler (v2.1)
+ * targeting Snapdragon 8 Elite (SM8750 Oryon 2+6, dual 12 MiB L2 clusters)
+ * paired with the built-in cpufreq_chaos governor on Android 17 / Linux 6.18.
+ */
+#ifndef __CHAOS_H
+#define __CHAOS_H
+
+#define CHAOS_NR_CPUS		8
+#define CHAOS_C0_START		0
+#define CHAOS_C0_END		5	/* 6x Perf @ 3.53 GHz, shared 12 MiB L2, cap 836 */
+#define CHAOS_C1_START		6
+#define CHAOS_C1_END		7	/* 2x Prime @ 4.09 GHz, shared 12 MiB L2, cap 1024 */
+#define CHAOS_C0_CAP		836U
+#define CHAOS_C1_CAP		1024U
+#define CHAOS_C0_MASK		0x3fU
+#define CHAOS_C1_MASK		0xc0U
+#define CHAOS_PACK_MASK		0x03U	/* cpu0..1 for light-load / background packing */
+
+#define CHAOS_PIN_DIR		"/sys/fs/bpf/chaos"
+#define CHAOS_PIN_LINK		"/sys/fs/bpf/chaos/link"
+#define CHAOS_PIN_STATS		"/sys/fs/bpf/chaos/stats"
+#define CHAOS_PIN_CFG		"/sys/fs/bpf/chaos/cfg"
+
+/* 4-Tier autonomous task classification. */
+enum chaos_tier {
+	TIER_INTERACTIVE = 0,	/* Tier 0: UI/render/uclamp/1-hop waker -> low lat + modest C0 floor */
+	TIER_BURST       = 1,	/* Tier 1: short pulse -> low latency, NO artificial perf floor */
+	TIER_NORMAL      = 2,	/* Tier 2: regular compute / balanced workloads */
+	TIER_BACKGROUND  = 3,	/* Tier 3: background / throttled -> pack cpu0..1, capped perf, no C1 */
+};
+
+/* Active tuning profile IDs. */
+enum chaos_profile_id {
+	PROFILE_BALANCED    = 0,
+	PROFILE_PERFORMANCE = 1,
+	PROFILE_POWERSAVE   = 2,
+	PROFILE_CUSTOM      = 3,
+};
+
+/* Custom user DSQ IDs. */
+enum chaos_dsq_id {
+	DSQ_C0_CRIT     = 0,
+	DSQ_C0_NORM     = 1,
+	DSQ_C0_BG       = 2,
+	DSQ_C1_CRIT     = 3,
+	DSQ_C1_NORM     = 4,
+	DSQ_FALLBACK    = 5,	/* Narrow-cpumask Tier 0/1/2 */
+	DSQ_FALLBACK_BG = 6,	/* Narrow-cpumask Tier 3 */
+};
+
+/* Hot-tunable runtime configuration (pinned at /sys/fs/bpf/chaos/cfg). */
+struct chaos_cfg {
+	__u32 profile_id;		/* enum chaos_profile_id */
+	__u32 headroom_pct;		/* Single-layer DVFS headroom % (100..150) */
+	__u32 c0_t0_floor;		/* Tier 0 C0 scx_perf floor (0..1024; 280 ~= 960 MHz) */
+	__u32 c1_min_perf;		/* Active C1 min scx_perf (only when demand >= c1_demote_util) */
+	__u32 c1_promote_util;		/* System util (0..1024) to promote to C1 */
+	__u32 c1_demote_util;		/* System util (0..1024) hysteresis floor on C1 */
+	__u32 c1_promote_uclamp;	/* Effective uclamp_min to promote to C1 */
+	__u32 c1_stay_ms;		/* Anti-ping-pong minimum stay on C1 (ms) */
+	__u32 t0_uclamp_min;		/* Effective uclamp_min threshold for Tier 0 */
+	__u32 t1_burst_us;		/* Max run_avg_us for Tier 1 short burst */
+	__u32 t3_uclamp_max;		/* Effective uclamp_max threshold for Tier 3 */
+	__u32 t3_perf_cap;		/* Max C0 scx_perf for Tier 3 tasks (0 = uncapped) */
+	__u32 slice_t0_us;		/* Tier 0 time slice (us) */
+	__u32 slice_t2_us;		/* Tier 2 C0 time slice (us) */
+	__u32 slice_c1_us;		/* C1 heavy time slice (us) */
+	__u32 crit_inherit_ms;		/* Strict 1-hop Tier 0 wakeup inheritance TTL (ms) */
+	__u32 pack_util_thresh;		/* Max task util for light-load packing onto cpu0..1 */
+	__u32 pack_enable;		/* 1 = enable cpu0..1 packing for light/BG tasks */
+	__u32 c1_overflow_t0;		/* 1 = allow Tier 0 overflow to idle C1 when C0 busy */
+	__u32 dvfs_deadband;		/* Skip scx_bpf_cpuperf_set if |delta| < deadband */
+	__u32 t3_cpuset_bg;		/* 1 = treat non-kthread !ls C0-only cpuset tasks as T3 */
+};
+
+/* Per-CPU telemetry counters (BPF_MAP_TYPE_PERCPU_ARRAY, pinned at /sys/fs/bpf/chaos/stats). */
+enum chaos_stat_idx {
+	STAT_LOCAL_FAST = 0,	/* Direct select_cpu -> SCX_DSQ_LOCAL */
+	STAT_L2_HIT,		/* Placed on same L2 cluster as prev_cpu */
+	STAT_TIER0,		/* Dispatched/enqueued as Tier 0 (interactive) */
+	STAT_TIER1,		/* Dispatched/enqueued as Tier 1 (short burst) */
+	STAT_TIER2,		/* Dispatched/enqueued as Tier 2 (normal) */
+	STAT_TIER3,		/* Dispatched/enqueued as Tier 3 (background) */
+	STAT_T0_UCLAMP,		/* T0 reason: uclamp_min >= t0_uclamp_min */
+	STAT_T0_LATSENS,	/* T0 reason: latency_sensitive && (umin > 0 || nice < 0) */
+	STAT_T0_NICE,		/* T0 reason: static nice <= -4 (kthread <= -10) */
+	STAT_T0_INHERIT,	/* T0 reason: active 1-hop wakeup inheritance */
+	STAT_ENQ_C0_CRIT,
+	STAT_ENQ_C0_NORM,
+	STAT_ENQ_C0_BG,
+	STAT_ENQ_C1_CRIT,
+	STAT_ENQ_C1_NORM,
+	STAT_ENQ_FALLBACK,
+	STAT_ENQ_FALLBACK_BG,
+	STAT_C1_PROMOTE,	/* Promoted to Prime cluster */
+	STAT_C1_STEAL,		/* C1 helped drain C0 critical queue */
+	STAT_PACK_HIT,		/* Light/BG task packed onto cpu0..1 */
+	STAT_WAKER_INHERIT,	/* 1-hop Tier 0 criticality inherited from waker */
+	STAT_DVFS_SET,		/* scx_bpf_cpuperf_set() kfunc issued */
+	STAT_DVFS_SKIP,		/* Skipped by deadband */
+	STAT_DVFS_RATELIMIT,	/* Skipped by 250 us rate-limit gate */
+	STAT_NR,
+};
+
+#endif /* __CHAOS_H */

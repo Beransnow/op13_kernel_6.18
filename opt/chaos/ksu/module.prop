@@ -1,6 +1,6 @@
 id=chaos_sched
 name=Chaos sched_ext
-version=v4.3
-versionCode=430
+version=v4.8
+versionCode=480
 author=whats_up
-description=Native-gated SM8750 sched_ext scheduler (v4.3) with ColorOS sensor bridge, built-in 1:1 chaos cpufreq governor, zero-daemon auto profile, and bootloop-safe rollback to walt.
+description=Native-gated SM8750 sched_ext scheduler (v4.8) with ColorOS sensor bridge, built-in 1:1 chaos cpufreq governor, BPF-exclusive asymmetric DVFS rate limiting, zero-daemon auto profile, and bootloop-safe rollback to walt.

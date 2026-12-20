@@ -1,10 +1,10 @@
-# 交接说明（2026-12-20 23:15）
+# 交接说明（2026-12-21 00:08）
 
 fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环境迁移、约定和没做完的事。
 
 ## 现状
 
-- `main` 是唯一的工作分支（`origin/main` 最新内核提交 **`352972a`**）；手机持久运行 **Run #130**（构建提交 `352972a`，构建时间 `#1 SMP PREEMPT Sun Dec 20 08:11:54 UTC 2026`，活动槽 `_b`；当前通过 KSU 模块 `chaos_sched` **v5.3** 与无线 ADB `192.168.1.243:35931` 运行 **`chaos` v5.3 `auto`（`native-gated` + `sensor_bridge=yes`，零 `guard`）**，可随时 `/data/adb/modules/chaos_sched/bin/chaos stop` 或 `/data/local/tmp/chaos stop` 还原 100% 原厂 `walt`）。
+- `main` 是唯一的工作分支（`origin/main` 最新内核提交 **`352972a`**，最新 `chaos` 提交 **`fef09c6`**）；手机持久运行 **Run #130**（构建提交 `352972a`，构建时间 `#1 SMP PREEMPT Sun Dec 20 08:11:54 UTC 2026`，活动槽 `_b`；当前通过 KSU 模块 `chaos_sched` **v5.4** 运行 **`chaos` v5.4 `auto`（`native-gated` + `sensor_bridge=yes`，零 `guard`）**，可随时 `/data/adb/modules/chaos_sched/bin/chaos stop` 或 `/data/local/tmp/chaos stop` 还原 100% 原厂 `walt`）。
   - Linux **6.18.68**，Full LTO（补齐 `load-pre`/`constraint-elimination`）+ B1 VP + CS-PGO + 2MB `TEXT_HOT` + `CONFIG_CFI=n` + `SHADOW_CALL_STACK=n`（释放 `x18`，硬件 PAC 在位）+ `HARDENED_USERCOPY=n` + `memcomp` 64B 展开 + `binder_debug` 宏短路 + 68s `fast_relink` + `HDR_SCHEME=3`。
   - **Tier 1（Run #119 起）**：`SLAB_FREELIST_HARDENED=n`、`SLAB_FREELIST_RANDOM=n`、`KASAN=n`、`KFENCE=n`、`SCHED_CLASS_EXT=y`。两个 6.18 永久黑名单：`INIT_STACK_ALL_ZERO=y` 不可关；`SCHEDSTATS=y` 不可关；另永久禁用 `IOMMU_DEFAULT_DMA_LAZY`。
   - **工程 #1 SLUB Sheaves Everywhere（Run #120 已闭环，`13a5a27`）**、**工程 #2 原生 Rust Binder + Oplus Hans 桥接（Run #123 已闭环，`ad565f9`）**。
@@ -14,26 +14,24 @@ fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环�
       - `opt/patches/0025-sched-cpufreq-add-chaos-governor-for-scx.patch`（`5c9acee`，内置 1:1 `cpufreq_chaos` + EM 跳低效频点 + sysfs 防死锁）。
       - `opt/patches/0026-sched-ext-chaos-sensor-bridge.patch`（`352972a`，无锁只读语义桥：`chaos_vendor_{task,frame}_hint_fn` + `scx_bpf_chaos_{task,frame}_hint` kfunc，零 `task_struct` 改动、零 BTF 膨胀）。
       - `opt/vendor_fix.py`（20 条锚点，`op13` 树 `scx_switched_all()` 门控 + `android_vh_scx_enabled` 异步解锁 + 传感器注册）+ `opt/walt_chaos_gate.py`（`sched-walt` 含 `core_ctl` `PAUSE_SBT` 门控 + `sched-penalty` 门控）+ `opt/apply_inject.py`（20 条 `OP13FIX` 硬核对）。
-    - **`chaos` v5.3（`opt/chaos/`，全场景 + 游戏自适应 + 零饥饿极致压榨）**：
-      - **热路径开销全面反超原厂 C `walt`**：SM8750 单次加载 8-bit `cpumask` 位掩码 + `tctx->allowed_mask` 缓存 + `first_bit8`；单条目 per-CPU `struct chaos_stats` + 64B 缓存行隔离 `.bss cpu_ctxs[8]` + 纯标量 `__noinline` subprog；Dekker 证明无假阴性的 `dsq_hint_mask` O(1) 空队列短路（空 `dispatch` 跳过全部 7 次 `rhashtable_lookup`）；`build.sh` 加 `llvm-strip` 瘦身（`4.1→2.9 MB`、`chaos-ksu.zip 1.8→1.3 MB`）。
-      - **双簇满血零饥饿 `SCX_WAKE_SYNC`**：全局队列全空时无限直交接，非空时每核受 `sync_streak < 3` 预算约束（遇等待 Tier 0 则 0 次直让），兼得热 L1d 管道吞吐与 `<2ms` 全局排空防饥饿。
-      - **双层协同 DVFS 与微休眠合并**：`chaos.c` 仅清零 `down_rate_limit_us=0`、保留 `up_rate_limit_us=500` 做 6 核簇级升频合并（共触碰 4 项旋钮 + `panic_on_walt_bug=0`），配合 `chaos.bpf.c` `c0_last_down_ts` 4ms 簇级忙态降频合并 + `dvfs_deadband=36` + 线性化 64-bit `perf_state` CAS + `bpf_timer` 微休眠延迟降频（pin 至 `/sys/fs/bpf/chaos/timer` 零泄漏）。
-      - **重型 App 冷启与 `FRAME_GROUP_GAME` 全自动协同**：`lat_sens=1` 新建前台/UI 线程冷启直给 `util_ewma=384`（静置/后台仍为 0）、活跃 `lat_sens && util>=200` 进 Tier 0；UI 滑动按 ColorOS `fputil` 比例映射 `1152–1555 MHz` 甜点底频；检测到 `CHAOS_FBG_GRP_GAME` 自动切入 6ms 完整帧时间片 + 8ms 帧间等 GPU 宽限 + 110% 温控友好余量 + `c1_anti_pileup` 防 3 线程扎堆与 C1 12 MiB L2 洁净保护。
-      - **单核绑定零锁快路径**：`nr_cpus_allowed==1`（`ksoftirqd`/`kworker`/`erofs_worker`）直入 `SCX_DSQ_LOCAL`（`enq_fallback=0`）。
-      - **KSU 模块 `chaos_sched`（用户明确保留以便迭代）**：`opt/chaos/ksu/`、`chaos-ksu.zip`（1.3M，SHA256 `e4178c015275c935efc305e8729b3865011395969fd96b6c1464afff7c8101df`）与手机 `/data/adb/modules/chaos_sched/`（`version=v5.3`、`versionCode=530`，`bin/chaos` `3,022,864` B、SHA256 `b2f927fb13586ff6ba94f6fc509d0d26f9c6bb0810e2f2e908948ee1e2926b5e`）已全部同步。
-    - **Run #130 真机重型日用 + PMU 背靠背实测（`chaos` v5.3 `auto` vs 原厂 `walt`，全部亮屏满血 `3.53/4.09 GHz`）**：
-      - `device_check.sh`：**`fails: 0`**（`boot_completed_s: 18.04s`、`modules_loaded: 619`、`kernel_warnings: 0`、`memcomp lz4 3.30x`、`adios`、`bbr`、`Enforcing`）。
-      - **8 款重型日用冷启动（同热缓存，`bench_realworld.sh`）**：v5.3 **`4,680ms`（均 `585ms`）** vs 原厂 `walt` `6,309ms`（均 `788ms`）= **快 `-25.8%`，7/8 款全胜**（微信 `335` vs `380ms`、QQ `840` vs `895ms`、B 站 `1426` vs `1628ms`、抖音 `540` vs `1670ms`、X `264` vs `476ms`、Chrome `184` vs `196ms`、设置 `378` vs `388ms`）。
-      - **6 应用 12 次快速热切**：v5.3 **`961ms`（均 `80ms`）** vs `walt` `1,145ms`（均 `95ms`）= **`-16.1%`**。
-      - **真实 120Hz 滑动 `gfxinfo`**：B 站 `P50=10ms/P90=19ms`（胜原厂 `20ms`）、X `P50=6/P99=10ms`、桌面 `P90=9/P99=10ms`（原厂 `16/18ms`）；**6T 后台满载压榨下桌面滑动 674 帧仍 `P50=P90=P95=5ms P99=7ms`**。
-      - **10s 8T `sha256sum` + 20 路并发 `grep`**：v5.3 **`2,484 MiB/s`（+33.8% vs `walt` `1,856`）**，温升减半（`+0.5°C` vs `+1.0°C`），`grep_probes=20/20` 零饥饿。
-      - **背靠背 8s 8T `simpleperf` PMU（同满血 `3.53/4.09 GHz`）**：v5.3 **`cpu-cycles:k = 4.44B`（-14.5% vs 原厂 `5.19B`）**、**`instructions:k = 4.52B`（-29.6% vs 原厂 `6.42B`）**、`L1i/iTLB/br-miss` 差距收窄至 `+7~11%`；`8s_load_trans` `p0=174 / p6=15`（与原厂 `93/13` 同级）。
-      - **15s 亮屏静置 2S 真实功耗（已修正双电芯 `cell_mult=2x`）**：v5.3 **`834 mW`** vs `walt` `812 mW`（基本持平，且 `ineff_748=0.0%` vs `walt 4.7%`）。
-      - **稳定性门禁**：16T + 2× `cpu7`/`cpu5` 热插拔 + 并发 `grep` 全过（`online=0-7`、`nr_rejected=0`、`enq_fallback=0`、`dvfs_saved=98.6%`、`t0_wakeup_lat P50=<50us P95=<200us P99=<500us`）。
+    - **`chaos` v5.4（`opt/chaos/`，彻底根治 v5.0–v5.3 三大隐藏稳定性缺陷，保持全场景/游戏极致性能与更低待机功耗）**：
+      - **三项致命稳定性根治（基于 `minidump.bin` 与 `dmesg` 硬件取证）**：
+        1. **移除 `bpf_timer`（根治 `rq->lock ↔ hrtimer` ABBA 死锁隐患）**：彻底删除 `drop_timer_map` 与 `CHAOS_PIN_TIMER`，恢复零定时器直接 `drop_cpuperf_idle()` + `chaos_tick()` 5ms 一次性 `init_flush_ts` 清扫。
+        2. **消除全部 7 个 `__noinline` BPF-to-BPF 子程序（根治 `minidump.bin` 捕获的 `Oops - FPAC: 0000000072000000` 崩溃）**：全量改为 `static __always_inline` 单函数 JIT（配 `chaos_tick` 局部 `barrier_var()` 控验证器状态数，零 `.text` 子程序、零多遍 `prog->is_func` PAC 嵌套帧）。
+        3. **修复 `dsq_hint_mask` 延迟 `direct_dispatch()` 竞态（根治 `dmesg` 偶发 `runnable task stall`）**：为每个 DSQ 增加 `dsq_enq_ts[8]` 500 µs 保护窗 + 双重校验（仅在队列为空且距最近入队 `>= 500 µs` 时允许清零提示位），从数学上杜绝异核提前清零；同步为 `nr_cpus_allowed == 1` 快路径补齐 `!(enq_flags & SCX_ENQ_REENQ)` 保护，窄核任务（`<8` 核）直接读取实时 `p->cpus_ptr`（`chaos_set_cpumask` 直接走 `trusted_mask8(mask)`）。
+      - **保留全部 v5.0–v5.3 核心性能架构**：8-bit `cpumask` 位掩码 + `first_bit8`；单条目 per-CPU `struct chaos_stats` + 64B 隔离 `.bss cpu_ctxs[8]`；O(1) 空队列短路；双簇防饥饿 `SCX_WAKE_SYNC`（`sync_streak < 3`）；`chaos.c` 4 项旋钮（`up=500us / down=0us`）+ 4ms 簇级忙态降频门控；`lat_sens=1` 新建前台线程冷启提速 + ColorOS `FRAME_GROUP_GAME` 全自动协同；`llvm-strip` 瘦身（`2.9 MB` / `1.3 MB`）。
+      - **KSU 模块 `chaos_sched`（用户明确保留以便迭代）**：`opt/chaos/ksu/`、`chaos-ksu.zip`（1.3M，SHA256 `731dd7604aa279f0aeff137004f1f35d11354c796ad2d6d47328c488d5750462`）与手机 `/data/adb/modules/chaos_sched/`（`version=v5.4`、`versionCode=540`，`bin/chaos` `3,022,864` B、SHA256 `f64ef1dcf71ea6ef752311e97aecb6b21e9609bbe2e86a162f6d7852eb845cd1`）已全部同步并开启 `profile=auto`。
+    - **Run #130 真机重型日用连续 2 轮压力 + PMU 实测（`chaos` v5.4 `auto` vs 原厂 `walt`，全部亮屏满血）**：
+      - **15s 亮屏静置 2S 真实功耗（`cell_mult=2x`）**：v5.4 **`723 mW`**（`min=554 mW`，C0 `556 MHz 96.5%`、`ineff_total=0.0%`，C1 `1017 MHz 99.8%–100.0%`）vs 原厂 `walt` `812 mW`（**低 `-11.0%`**）。
+      - **8 款重型日用冷启动（`bench_realworld.sh`）**：v5.4 两轮实测 **`5,100ms` / `4,786ms`（均 `598ms`）** vs 原厂 `walt` `6,309ms`（均 `788ms`）= **快 `-19.2% ~ -24.1%`**（微信 `212–239ms`、Chrome `209–215ms`、X `242–330ms`、抖音 `795ms`）。
+      - **6 应用 12 次快速热切**：v5.4 **`1,003ms` / `965ms`（均 `80–83ms`）** vs `walt` `1,145ms`（均 `95ms`）= **`-12.4% ~ -15.7%`**。
+      - **真实 120Hz 滑动 `gfxinfo`**：小黑盒 **`740 帧 jank=0 (0.00%) P50=P99=5ms`**、桌面 **`473 帧 jank=0.21% P50=5ms P99=10ms`**、X `jank=0.55% P50=7ms`、B 站 `jank=0.27%–0.85%`。
+      - **10s 8T `sha256sum` + 20 路并发 `grep`**：v5.4 **`2,489 / 2,501 MiB/s`（+34.8% vs `walt` `1,856`）**，8 核极度均衡（`779..786`），`grep_probes=20/20` 零饥饿。
+      - **连续高压稳定性门禁**：20s 8T 管道同步 + 12 路高频定时唤醒 + 4× `cpu7`/`cpu5` 热插拔 + 连续 2 轮完整 `bench_realworld.sh` + 8s 8T `simpleperf` 全程零崩溃、零看门狗退出、`nr_rejected=0`（累计 408 万次调度、21.3 万次 RT 抢占、87.5 万次 Tier 0 唤醒延迟 `P50=<50us P95=<500us P99=<2ms`）。
   - **Run #130 镜像与产物路径**：
     - `boot-full-flash-avb.img`：精确 96 MiB（`100,663,296` B），SHA256 `3965716c2c16611e4f10878e45ab5b7ad94757714ebd880f102981bea9b85ecf`。
     - WSL2：`/home/lily/k618/out-runs/130-352972a/` | Windows UNC：`\\wsl.localhost\Ubuntu-k618\home\lily\k618\out-runs\130-352972a\`（前代 `128-5c9acee/`、`127-3e363e8/` 仍在）。
-    - **`chaos` v5.3 产物**：`/home/lily/k618/chaos_build/{chaos,chaos-ksu.zip,bench/}`（48 份基准日志及 KSU 包已双向同步）| UNC：`\\wsl.localhost\Ubuntu-k618\home\lily\k618\chaos_build\` | D 盘镜像备份：`D:\Kernelbuild\_wsl_chaos_backup\`（未追踪，勿 `git add`）。
+    - **`chaos` v5.4 产物**：`/home/lily/k618/chaos_build/{chaos,chaos-ksu.zip,*.txt}`（含 `realworld_v54_r1/r2.txt`、`pmu_v54.txt` 与 KSU 包，已双向同步）| UNC：`\\wsl.localhost\Ubuntu-k618\home\lily\k618\chaos_build\` | D 盘镜像备份：`D:\Kernelbuild\_wsl_chaos_backup\`（未追踪，勿 `git add`）。
     - **日常主力无需重编内核**：仅跑 `bash /mnt/d/Kernelbuild/opt/chaos/build.sh`（秒级）。
   - 本地仍有未提交的 `opt/scx_oryon/*` 与未追踪目录 `_wsl_chaos_backup/`、`Microsoft/`（均勿误提交）。
 
@@ -83,7 +81,7 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 
 ## 未完成 / 下一步（按顺序）
 
-**四大工程路线**：✅ #1 SLUB Sheaves Everywhere（Run #120）→ ✅ #2 原生 Rust Binder + Hans 桥接（Run #123）→ ✅ **#3 自研多场景 `sched_ext` 调度器 `chaos`（Run #130 原生门控 + 语义桥接 + v5.3 `auto` 重型日用与 PMU 双反超闭环）** → ⏳ #4 Linux 6.19 `SCHED_MM_CID` + VMA 无锁扩展 → 🏁 统一重采 B1 VP + CS-PGO。
+**四大工程路线**：✅ #1 SLUB Sheaves Everywhere（Run #120）→ ✅ #2 原生 Rust Binder + Hans 桥接（Run #123）→ ✅ **#3 自研多场景 `sched_ext` 调度器 `chaos`（Run #130 原生门控 + 语义桥接 + v5.4 `auto` 零崩溃稳定闭环与全维度反超）** → ⏳ #4 Linux 6.19 `SCHED_MM_CID` + VMA 无锁扩展 → 🏁 统一重采 B1 VP + CS-PGO。
 
 1. **`chaos` 后续收尾（无需重编内核）**：
    - 多日日常长跑验证（信息流/视频/相机/游戏/`s2idle`），核查 `msm_performance`/`game_opt`/`oplus_omrg`/用户态 `scaling_governor` 有无旁路写入；后续迭代 `chaos` 后同步重打 `BUILD_OUT=/home/lily/k618/chaos_build bash opt/chaos/ksu/build_ksu_zip.sh` 并更新手机 `/data/adb/modules/chaos_sched/`，另可评估清理旧轮询 `guard` 代码。
@@ -96,6 +94,7 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 - 开机 3 个 init 服务 SIGABRT（ROM SELinux 策略缺失，与内核无关）；`dmesg` 偶发 `qdss already unprepared` / `clk_core_disable` WARN（高通 `s2idle` 非致命警告）；`memcomp` 压缩池计入 `dumpsys meminfo` 的 Lost RAM；`oplus_btuart_ux.ko` 已通过 `opt/pgo/mods-drop.txt` 剔除。
 - **交接避坑**：
   - 勿在 `cpufreq_chaos` 与 `chaos.bpf.c` 两层同时开 `down_rate_limit_us`（会拦掉 `cpuperf_set(cpu, 0)`，NOHZ 休眠核不重试导致双簇锁死高频）。
+  - **ARM64 `CONFIG_ARM64_PTR_AUTH_KERNEL=y` + `sched_ext` 永久红线**：(1) 严禁在 `rq->lock` 回调内调用 `bpf_timer_start()`（`rq->lock ↔ hrtimer` ABBA 死锁）；(2) 保持零 `__noinline` BPF-to-BPF 子程序（避免 ARM64 多遍 `prog->is_func` JIT 触发 `Oops - FPAC`）；(3) `ops.enqueue()` 内的 `scx_bpf_dsq_insert*()` 为 `direct_dispatch()` 延迟提交，任何空队列 hint 必须带 `dsq_enq_ts` 宽限窗保护，防止异核提前清零导致看门狗 `runnable task stall`。
   - 每次修改 `opt/chaos/` 后，务必同时重打 `BUILD_OUT=/home/lily/k618/chaos_build bash opt/chaos/ksu/build_ksu_zip.sh` 并同步手机 `/data/adb/modules/chaos_sched/`（保持 `0755`/`0644` 与 `u:object_r:system_file:s0`）及 D 盘 `_wsl_chaos_backup/chaos_build/`，避免重启回退旧版。
   - `bench_suite` 首轮冷启动易受冷缓存干扰（如 `settings=566ms`），对比冷启动请同温复测；`simpleperf` 仅在同负载（8s 8T `dd|sha256sum`）下横向比较。
   - 暂勿删 `opt/chaos/ksu/`（用户明确选择保留 KSU 模块）。

@@ -18,7 +18,7 @@ new file mode 100644
 index 000000000..859073b92
 --- /dev/null
 +++ b/kernel/sched/cpufreq_chaos.c
-@@ -0,0 +1,744 @@
+@@ -0,0 +1,786 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * cpufreq_chaos.c - cpufreq governor driven directly by sched_ext.
@@ -117,8 +117,14 @@ index 000000000..859073b92
 +	if (scx_switched_all()) {
 +		util = effective_cpu_util(cg_cpu->cpu, util, &min, &max);
 +		cg_cpu->bw_min = min;
-+		/* Exact 1:1 SCX mapping, without a second map_util_perf() boost. */
-+		cg_cpu->util = clamp(util, min, max);
++		/*
++		 * Exact 1:1 SCX mapping without a second map_util_perf() boost,
++		 * preserving sugov_effective_cpu_perf() precedence when
++		 * min > max (e.g. DL/IRQ/uclamp_min over uclamp_max).
++		 */
++		if (util < max)
++			max = util;
++		cg_cpu->util = max(min, max);
 +	} else {
 +		util += cpu_util_cfs_boost(cg_cpu->cpu);
 +		util = effective_cpu_util(cg_cpu->cpu, util, &min, &max);
@@ -128,13 +134,14 @@ index 000000000..859073b92
 +}
 +
 +static unsigned int chaos_commit_flags(struct chaos_cpu *cg_cpu,
-+					      unsigned int flags)
++				       unsigned int flags)
 +{
 +	/*
 +	 * Kernel 6.18 has no SCHED_CPUFREQ_DL flag anymore (DL utilization is
 +	 * folded into effective_cpu_util()).  Recreate the old DL rate-limit
-+	 * bypass using the same bandwidth comparison as schedutil's
-+	 * ignore_dl_rate_limit().
++	 * bypass by comparing current DL bandwidth against the previous
++	 * cg_cpu->bw_min BEFORE chaos_get_util() refreshes bw_min, matching
++	 * schedutil's ignore_dl_rate_limit().
 +	 */
 +	if (cpu_bw_dl(cpu_rq(cg_cpu->cpu)) > cg_cpu->bw_min)
 +		flags |= CHAOS_CPUFREQ_DL;
@@ -142,8 +149,26 @@ index 000000000..859073b92
 +	return flags;
 +}
 +
++static bool chaos_can_skip_early(struct chaos_policy *cg_policy, u64 time,
++				 unsigned int flags)
++{
++	s64 min_delay_ns;
++	s64 delta_ns;
++
++	if (!cg_policy->next_freq || cg_policy->need_freq_update ||
++	    (flags & CHAOS_CPUFREQ_DL))
++		return false;
++
++	min_delay_ns = min(READ_ONCE(cg_policy->up_delay_ns),
++			   READ_ONCE(cg_policy->down_delay_ns));
++	delta_ns = time - cg_policy->last_freq_update_time;
++
++	return delta_ns < min_delay_ns;
++}
++
 +static unsigned int chaos_get_next_freq(struct chaos_policy *cg_policy,
-+					unsigned long util, unsigned long max_cap)
++					unsigned long util, unsigned long max_cap,
++					unsigned int *raw_freq_out)
 +{
 +	struct cpufreq_policy *policy = cg_policy->policy;
 +	unsigned int freq = 0;
@@ -169,10 +194,16 @@ index 000000000..859073b92
 +	if (!freq)
 +		freq = map_util_freq(util, get_capacity_ref_freq(policy), max_cap);
 +
++	*raw_freq_out = freq;
++
 +	if (freq == cg_policy->cached_raw_freq && !cg_policy->need_freq_update)
 +		return cg_policy->next_freq;
 +
-+	cg_policy->cached_raw_freq = freq;
++	/*
++	 * Do not update cached_raw_freq until chaos_should_commit() accepts
++	 * this target; otherwise a rate-limited drop would overwrite
++	 * cached_raw_freq while next_freq stays high, latching the old OPP.
++	 */
 +	return cpufreq_driver_resolve_freq(policy, freq);
 +}
 +
@@ -191,7 +222,8 @@ index 000000000..859073b92
 +}
 +
 +static bool chaos_should_commit(struct chaos_policy *cg_policy, u64 time,
-+				unsigned int next_f, unsigned int flags)
++				unsigned int next_f, unsigned int raw_freq,
++				unsigned int flags)
 +{
 +	s64 delta_ns;
 +
@@ -212,15 +244,19 @@ index 000000000..859073b92
 +		cg_policy->need_freq_update = false;
 +
 +		if (cg_policy->next_freq == next_f &&
-+		    !cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS))
++		    !cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS)) {
++			cg_policy->cached_raw_freq = raw_freq;
 +			return false;
++		}
 +
-+		/* A limits change (or DL override) bypasses rate limiting. */
++		/* A limits change bypasses rate limiting. */
 +		goto commit;
 +	}
 +
-+	if (cg_policy->next_freq == next_f)
++	if (cg_policy->next_freq == next_f) {
++		cg_policy->cached_raw_freq = raw_freq;
 +		return false;
++	}
 +
 +	delta_ns = time - cg_policy->last_freq_update_time;
 +
@@ -235,6 +271,7 @@ index 000000000..859073b92
 +
 +commit:
 +	cg_policy->next_freq = next_f;
++	cg_policy->cached_raw_freq = raw_freq;
 +	cg_policy->last_freq_update_time = time;
 +	return true;
 +}
@@ -253,21 +290,24 @@ index 000000000..859073b92
 +	struct chaos_cpu *cg_cpu = container_of(hook, struct chaos_cpu, update_util);
 +	struct chaos_policy *cg_policy = cg_cpu->cg_policy;
 +	unsigned long max_cap;
-+	unsigned int next_f;
++	unsigned int next_f, raw_freq;
 +
 +	if (!cpufreq_this_cpu_can_update(cg_policy->policy))
 +		return;
 +
 +	chaos_note_limits_change(cg_policy);
 +
-+	max_cap = arch_scale_cpu_capacity(cg_cpu->cpu);
 +	cg_cpu->last_update = time;
-+
-+	chaos_get_util(cg_cpu, max_cap);
 +	flags = chaos_commit_flags(cg_cpu, flags);
-+	next_f = chaos_get_next_freq(cg_policy, cg_cpu->util, max_cap);
 +
-+	if (!chaos_should_commit(cg_policy, time, next_f, flags))
++	if (chaos_can_skip_early(cg_policy, time, flags))
++		return;
++
++	max_cap = arch_scale_cpu_capacity(cg_cpu->cpu);
++	chaos_get_util(cg_cpu, max_cap);
++	next_f = chaos_get_next_freq(cg_policy, cg_cpu->util, max_cap, &raw_freq);
++
++	if (!chaos_should_commit(cg_policy, time, next_f, raw_freq, flags))
 +		return;
 +
 +	if (cg_policy->policy->fast_switch_enabled) {
@@ -286,20 +326,22 @@ index 000000000..859073b92
 +	struct chaos_policy *cg_policy = cg_cpu->cg_policy;
 +	struct cpufreq_policy *policy = cg_policy->policy;
 +	unsigned long util = 0, max_cap;
-+	unsigned int next_f, j;
++	unsigned int next_f, raw_freq, j;
 +
 +	max_cap = arch_scale_cpu_capacity(cg_cpu->cpu);
 +
 +	raw_spin_lock(&cg_policy->update_lock);
 +
-+	if (!cpufreq_this_cpu_can_update(policy)) {
-+		raw_spin_unlock(&cg_policy->update_lock);
-+		return;
-+	}
++	if (!cpufreq_this_cpu_can_update(policy))
++		goto unlock;
 +
 +	chaos_note_limits_change(cg_policy);
 +
 +	cg_cpu->last_update = time;
++	flags = chaos_commit_flags(cg_cpu, flags);
++
++	if (chaos_can_skip_early(cg_policy, time, flags))
++		goto unlock;
 +
 +	for_each_cpu(j, policy->cpus) {
 +		struct chaos_cpu *j_cg_cpu = &per_cpu(chaos_cpu, j);
@@ -308,16 +350,16 @@ index 000000000..859073b92
 +		util = max(j_cg_cpu->util, util);
 +	}
 +
-+	flags = chaos_commit_flags(cg_cpu, flags);
-+	next_f = chaos_get_next_freq(cg_policy, util, max_cap);
++	next_f = chaos_get_next_freq(cg_policy, util, max_cap, &raw_freq);
 +
-+	if (chaos_should_commit(cg_policy, time, next_f, flags)) {
++	if (chaos_should_commit(cg_policy, time, next_f, raw_freq, flags)) {
 +		if (policy->fast_switch_enabled)
 +			cpufreq_driver_fast_switch(policy, next_f);
 +		else
 +			chaos_deferred_update(cg_policy);
 +	}
 +
++unlock:
 +	raw_spin_unlock(&cg_policy->update_lock);
 +}
 +

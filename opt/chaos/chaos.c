@@ -1,26 +1,40 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * chaos.c - Zero-resident-daemon bpffs-pinned loader, conflict-surface manager,
- * and live hot-tuner for the chaos sched_ext scheduler (v2.1) on OnePlus 13.
+ * chaos.c - Zero-overhead bpffs-pinned loader, conflict-surface isolator,
+ * native C drift-guard daemon, and live hot-tuner for chaos (v3.0) on
+ * OnePlus 13 (SM8750 / ColorOS 17 / Linux 6.18).
  *
  * Subcommands:
  *   chaos start [balanced|performance|powersave]
+ *       Isolate conflicting ColorOS/WALT knobs (saving originals), switch
+ *       policy0/6 to built-in chaos governor (fallback schedutil), attach &
+ *       pin /sys/fs/bpf/chaos/{link,stats,cfg}. Leaves lb_enable untouched at 1.
+ *   chaos guard [--daemon] [balanced|performance|powersave]
+ *       Attach chaos and run a tiny, adaptive C drift-guard that silently
+ *       re-enforces any conflict knob overwritten by oiface/horae/urcc/perf2
+ *       or CPU hotplug. Restores all saved originals cleanly on SIGTERM/SIGINT
+ *       or if sched_ext unexpectedly transitions to disabled.
  *   chaos stop
+ *       Stop guard daemon (if running), unpin/detach chaos, poll state=disabled
+ *       (20ms x 250) + 50ms settle, and restore all saved original knobs.
  *   chaos status | stats
  *   chaos config
  *   chaos profile <balanced|performance|powersave>
  *   chaos tune <key=val> [key2=val2 ...]
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <bpf/bpf.h>
@@ -29,11 +43,100 @@
 #include "chaos.h"
 #include "chaos.skel.h"
 
+#define CHAOS_STATE_DIR		"/data/adb/chaos"
+#define CHAOS_ORIG_DIR		"/data/adb/chaos/orig"
+#define CHAOS_GUARD_PID		"/data/adb/chaos/guard.pid"
+#define CHAOS_GUARD_STATUS	"/data/adb/chaos/guard.status"
 #define CHAOS_WALT_BUG_PATH	"/proc/sys/walt/panic_on_walt_bug"
-#define CHAOS_WALT_BUG_BAK	"/data/local/tmp/.chaos_walt_bug"
 #define CHAOS_GOV_AVAIL_PATH	"/sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors"
 #define CHAOS_GOV_P0_PATH	"/sys/devices/system/cpu/cpufreq/policy0/scaling_governor"
 #define CHAOS_GOV_P6_PATH	"/sys/devices/system/cpu/cpufreq/policy6/scaling_governor"
+
+static volatile sig_atomic_t g_stop_req;
+
+static void handle_sig(int sig)
+{
+	(void)sig;
+	g_stop_req = 1;
+}
+
+struct conflict_knob {
+	const char *tag;
+	const char *path;
+	const char *target;		/* NULL = dynamic target governor */
+	const char *fallback_orig;	/* Used only if no saved original exists */
+	bool        drain_after;	/* Brief settle after disabling Oplus UX hooks */
+	bool        is_gov;
+};
+
+/*
+ * Declarative conflict surface (lb_enable, audio/enable, scmi thermal limits,
+ * and ufs_qcom cpufreq work are intentionally excluded).
+ */
+static const struct conflict_knob conflict_knobs[] = {
+	{
+		"sched_assist",
+		"/proc/oplus_scheduler/sched_assist/sched_assist_enabled",
+		"0", "3", false, false,
+	},
+	{
+		"sched_ddl",
+		"/proc/oplus_scheduler/sched_assist/sched_ddl_enabled",
+		"0", "1", false, false,
+	},
+	{
+		"sched_group",
+		"/proc/oplus_scheduler/sched_assist/sched_group_enabled",
+		"0", "3", true, false,
+	},
+	{
+		"frame_boost",
+		"/proc/sys/fbg/frame_boost_enabled",
+		"0", "1", false, false,
+	},
+	{
+		"frame_boost_stage",
+		"/proc/sys/fbg/frame_boost_stage_enabled",
+		"0", "1", false, false,
+	},
+	{
+		"input_boost_ms",
+		"/proc/sys/walt/input_boost/input_boost_ms",
+		"0", "100", false, false,
+	},
+	{
+		"input_boost_freq",
+		"/proc/sys/walt/input_boost/input_boost_freq",
+		"0 0 0 0 0 0 0 0", "748800 0 0 0 0 0 0 0", false, false,
+	},
+	{
+		"core_ctl0",
+		"/sys/devices/system/cpu/cpu0/core_ctl/enable",
+		"0", "1", false, false,
+	},
+	{
+		"core_ctl6",
+		"/sys/devices/system/cpu/cpu6/core_ctl/enable",
+		"0", "1", false, false,
+	},
+	{
+		"bouncing",
+		"/sys/module/cpufreq_bouncing/parameters/enable",
+		"0", "1", false, false,
+	},
+	{
+		"gov0",
+		CHAOS_GOV_P0_PATH,
+		NULL, "walt", false, true,
+	},
+	{
+		"gov6",
+		CHAOS_GOV_P6_PATH,
+		NULL, "walt", false, true,
+	},
+};
+
+#define NR_CONFLICT_KNOBS (sizeof(conflict_knobs) / sizeof(conflict_knobs[0]))
 
 static const char *const stat_names[STAT_NR] = {
 	[STAT_LOCAL_FAST]      = "local_fast",
@@ -60,12 +163,15 @@ static const char *const stat_names[STAT_NR] = {
 	[STAT_DVFS_SET]        = "dvfs_set",
 	[STAT_DVFS_SKIP]       = "dvfs_skip_deadband",
 	[STAT_DVFS_RATELIMIT]  = "dvfs_skip_ratelimit",
+	[STAT_RT_PREEMPT]      = "rt_preempt",
+	[STAT_RT_REENQ]        = "rt_reenq_local",
+	[STAT_YIELD]           = "task_yield",
 };
 
 static const struct chaos_cfg preset_balanced = {
 	.profile_id        = PROFILE_BALANCED,
-	.headroom_pct      = 112,
-	.c0_t0_floor       = 280,	/* ~960 MHz (SM8750 C0 sweet spot, cost 1288) */
+	.headroom_pct      = 110,
+	.c0_t0_floor       = 235,	/* ~810 MHz -> EM skips 748 to 960 MHz only on T0 */
 	.c1_min_perf       = 0,		/* No idle floor on Prime (hw min 1017 MHz) */
 	.c1_promote_util   = 760,	/* ~91% of C0 cap 836 (above 2745 MHz knee) */
 	.c1_demote_util    = 520,
@@ -194,7 +300,12 @@ static bool get_profile_preset(const char *name, struct chaos_cfg *out)
 	return false;
 }
 
-/* Write sysfs node, clearing ColorOS/horae 0444 read-only locks if present. */
+static void ensure_state_dirs(void)
+{
+	mkdir(CHAOS_STATE_DIR, 0700);
+	mkdir(CHAOS_ORIG_DIR, 0700);
+}
+
 static int write_sysfs(const char *path, const char *val)
 {
 	struct stat st;
@@ -225,10 +336,39 @@ static int read_sysfs(const char *path, char *buf, size_t sz)
 	close(fd);
 	if (n >= 0) {
 		buf[n] = '\0';
-		while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+		while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
+				 buf[n - 1] == ' ' || buf[n - 1] == '\t'))
 			buf[--n] = '\0';
 	}
 	return err;
+}
+
+/* Normalize ColorOS proc formats ("enabled=3" -> "3", tabs -> single spaces). */
+static void normalize_knob_val(const char *in, char *out, size_t sz)
+{
+	const char *p = in;
+
+	if (!strncmp(p, "enabled=", 8))
+		p += 8;
+
+	size_t o = 0;
+	bool in_ws = false;
+
+	while (*p && o + 1 < sz) {
+		if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+			if (o > 0 && !in_ws) {
+				out[o++] = ' ';
+				in_ws = true;
+			}
+		} else {
+			out[o++] = *p;
+			in_ws = false;
+		}
+		p++;
+	}
+	if (o > 0 && out[o - 1] == ' ')
+		o--;
+	out[o] = '\0';
 }
 
 static int write_text_file(const char *path, const char *val)
@@ -271,9 +411,15 @@ static const char *select_target_governor(void)
 	return "schedutil";
 }
 
+static void orig_file_path(const char *tag, char *buf, size_t sz)
+{
+	snprintf(buf, sz, "%s/%s", CHAOS_ORIG_DIR, tag);
+}
+
 static int save_walt_bug_original(void)
 {
 	char orig[64];
+	char bpath[128];
 	int err = read_sysfs(CHAOS_WALT_BUG_PATH, orig, sizeof(orig));
 
 	if (err) {
@@ -286,10 +432,11 @@ static int save_walt_bug_original(void)
 			CHAOS_WALT_BUG_PATH);
 		return -EINVAL;
 	}
-	err = write_text_file(CHAOS_WALT_BUG_BAK, orig);
+	ensure_state_dirs();
+	orig_file_path("panic_on_walt_bug", bpath, sizeof(bpath));
+	err = write_text_file(bpath, orig);
 	if (err) {
-		fprintf(stderr, "chaos: write %s failed: %s\n",
-			CHAOS_WALT_BUG_BAK, strerror(-err));
+		fprintf(stderr, "chaos: write %s failed: %s\n", bpath, strerror(-err));
 		return err;
 	}
 	return 0;
@@ -298,26 +445,126 @@ static int save_walt_bug_original(void)
 static void restore_walt_bug_original(void)
 {
 	char orig[64];
-	int err = read_sysfs(CHAOS_WALT_BUG_BAK, orig, sizeof(orig));
+	char bpath[128];
+
+	orig_file_path("panic_on_walt_bug", bpath, sizeof(bpath));
+	int err = read_sysfs(bpath, orig, sizeof(orig));
 
 	if (err) {
-		if (err != -ENOENT)
-			fprintf(stderr, "chaos: read %s failed: %s; skip panic_on_walt_bug restore\n",
-				CHAOS_WALT_BUG_BAK, strerror(-err));
-		unlink(CHAOS_WALT_BUG_BAK);
+		unlink(bpath);
 		return;
 	}
-	if (!orig[0]) {
-		fprintf(stderr, "chaos: %s is empty; skip panic_on_walt_bug restore\n",
-			CHAOS_WALT_BUG_BAK);
-		unlink(CHAOS_WALT_BUG_BAK);
-		return;
+	if (orig[0]) {
+		err = write_sysfs(CHAOS_WALT_BUG_PATH, orig);
+		if (err)
+			fprintf(stderr, "chaos: restore %s to '%s' failed: %s\n",
+				CHAOS_WALT_BUG_PATH, orig, strerror(-err));
 	}
-	err = write_sysfs(CHAOS_WALT_BUG_PATH, orig);
-	if (err)
-		fprintf(stderr, "chaos: restore %s to '%s' failed: %s\n",
-			CHAOS_WALT_BUG_PATH, orig, strerror(-err));
-	unlink(CHAOS_WALT_BUG_BAK);
+	unlink(bpath);
+}
+
+static void save_conflict_originals(void)
+{
+	char raw[128], norm[128], bpath[128];
+
+	ensure_state_dirs();
+	for (size_t i = 0; i < NR_CONFLICT_KNOBS; i++) {
+		const struct conflict_knob *k = &conflict_knobs[i];
+
+		orig_file_path(k->tag, bpath, sizeof(bpath));
+		if (access(bpath, F_OK) == 0)
+			continue;	/* Keep earliest pre-chaos original */
+		if (read_sysfs(k->path, raw, sizeof(raw)) == 0 && raw[0]) {
+			normalize_knob_val(raw, norm, sizeof(norm));
+			if (norm[0])
+				write_text_file(bpath, norm);
+		}
+	}
+}
+
+static const char *isolate_oppo_conflicts(void)
+{
+	const char *gov = select_target_governor();
+
+	save_conflict_originals();
+	for (size_t i = 0; i < NR_CONFLICT_KNOBS; i++) {
+		const struct conflict_knob *k = &conflict_knobs[i];
+		const char *want = k->is_gov ? gov : k->target;
+
+		write_sysfs(k->path, want);
+		if (k->drain_after)
+			usleep(80000);
+	}
+	return gov;
+}
+
+static void restore_oppo_conflicts(void)
+{
+	char orig[128], bpath[128];
+
+	for (int i = (int)NR_CONFLICT_KNOBS - 1; i >= 0; i--) {
+		const struct conflict_knob *k = &conflict_knobs[i];
+		const char *val = k->fallback_orig;
+
+		orig_file_path(k->tag, bpath, sizeof(bpath));
+		if (read_sysfs(bpath, orig, sizeof(orig)) == 0 && orig[0])
+			val = orig;
+		write_sysfs(k->path, val);
+		unlink(bpath);
+	}
+}
+
+static int enforce_conflicts_once(const char *gov, unsigned long *per_knob)
+{
+	char raw[128], norm[128];
+	int fixed = 0;
+
+	for (size_t i = 0; i < NR_CONFLICT_KNOBS; i++) {
+		const struct conflict_knob *k = &conflict_knobs[i];
+		const char *want = k->is_gov ? gov : k->target;
+
+		if (read_sysfs(k->path, raw, sizeof(raw)) != 0)
+			continue;
+		normalize_knob_val(raw, norm, sizeof(norm));
+		if (strcmp(norm, want) != 0) {
+			if (write_sysfs(k->path, want) == 0) {
+				per_knob[i]++;
+				fixed++;
+			}
+		}
+	}
+	return fixed;
+}
+
+static void write_guard_status(unsigned long total, const unsigned long *per_knob)
+{
+	char buf[512];
+	int off = snprintf(buf, sizeof(buf), "pid=%d fixes_total=%lu",
+			   (int)getpid(), total);
+
+	for (size_t i = 0; i < NR_CONFLICT_KNOBS && off < (int)sizeof(buf) - 32; i++) {
+		if (per_knob[i] > 0)
+			off += snprintf(buf + off, sizeof(buf) - (size_t)off,
+					" %s=%lu", conflict_knobs[i].tag, per_knob[i]);
+	}
+	snprintf(buf + off, sizeof(buf) - (size_t)off, "\n");
+	write_text_file(CHAOS_GUARD_STATUS, buf);
+}
+
+static pid_t read_guard_pid(void)
+{
+	char buf[32];
+
+	if (read_sysfs(CHAOS_GUARD_PID, buf, sizeof(buf)) != 0 || !buf[0])
+		return -1;
+	long pid = strtol(buf, NULL, 10);
+	if (pid <= 1)
+		return -1;
+	if (kill((pid_t)pid, 0) != 0) {
+		unlink(CHAOS_GUARD_PID);
+		return -1;
+	}
+	return (pid_t)pid;
 }
 
 static int wait_sched_ext_disabled(void)
@@ -325,7 +572,6 @@ static int wait_sched_ext_disabled(void)
 	char state[32] = "unknown";
 	int last_err = 0;
 
-	/* Poll every 20 ms, up to 5000 ms, for an explicit disabled state. */
 	for (int i = 0; i < 250; i++) {
 		int err = read_sysfs("/sys/kernel/sched_ext/state", state, sizeof(state));
 
@@ -342,38 +588,6 @@ static int wait_sched_ext_disabled(void)
 		fprintf(stderr, "chaos: timeout waiting for sched_ext disabled (state=%s after 5000 ms)\n",
 			state);
 	return -1;
-}
-
-static const char *isolate_oppo_conflicts(void)
-{
-	const char *gov = select_target_governor();
-
-	/*
-	 * Leave lb_enable untouched at its default 1 so sa_balance.c gates
-	 * both Oplus LB and WALT walt_lb_tick via is_hmbird_enabled().
-	 */
-	write_sysfs("/proc/oplus_scheduler/sched_assist/sched_assist_enabled", "0");
-	write_sysfs("/proc/oplus_scheduler/sched_assist/sched_ddl_enabled", "0");
-
-	usleep(80000);
-
-	write_sysfs("/sys/devices/system/cpu/cpu0/core_ctl/enable", "0");
-	write_sysfs("/sys/devices/system/cpu/cpu6/core_ctl/enable", "0");
-	write_sysfs("/sys/module/cpufreq_bouncing/parameters/enable", "0");
-	write_sysfs(CHAOS_GOV_P0_PATH, gov);
-	write_sysfs(CHAOS_GOV_P6_PATH, gov);
-	return gov;
-}
-
-static void restore_oppo_conflicts(void)
-{
-	write_sysfs(CHAOS_GOV_P0_PATH, "walt");
-	write_sysfs(CHAOS_GOV_P6_PATH, "walt");
-	write_sysfs("/sys/module/cpufreq_bouncing/parameters/enable", "1");
-	write_sysfs("/sys/devices/system/cpu/cpu0/core_ctl/enable", "1");
-	write_sysfs("/sys/devices/system/cpu/cpu6/core_ctl/enable", "1");
-	write_sysfs("/proc/oplus_scheduler/sched_assist/sched_ddl_enabled", "1");
-	write_sysfs("/proc/oplus_scheduler/sched_assist/sched_assist_enabled", "3");
 }
 
 static void print_cfg(const struct chaos_cfg *c)
@@ -492,12 +706,12 @@ static int cmd_start(const char *prof_arg)
 
 	char state[32] = "unknown";
 	read_sysfs("/sys/kernel/sched_ext/state", state, sizeof(state));
-	printf("chaos: started (state=%s, profile=%s, pinned=%s, gov=%s, core_ctl=0, bouncing=0, sched_ddl=0, sched_assist=0, lb_enable=untouched, panic_on_walt_bug=0)\n",
-	       state, profile_name(init_cfg.profile_id), CHAOS_PIN_LINK, gov);
+	printf("chaos: started (state=%s, profile=%s, pinned=%s, gov=%s, knobs=%zu, lb_enable=untouched, panic_on_walt_bug=0)\n",
+	       state, profile_name(init_cfg.profile_id), CHAOS_PIN_LINK, gov, NR_CONFLICT_KNOBS);
 	return strcmp(state, "enabled") == 0 ? 0 : 1;
 }
 
-static int cmd_stop(void)
+static int stop_internal(bool quiet)
 {
 	char state[32] = "unknown";
 
@@ -514,10 +728,131 @@ static int cmd_stop(void)
 	usleep(50000);
 	restore_oppo_conflicts();
 	restore_walt_bug_original();
+	unlink(CHAOS_GUARD_PID);
+	unlink(CHAOS_GUARD_STATUS);
 
 	read_sysfs("/sys/kernel/sched_ext/state", state, sizeof(state));
-	printf("chaos: stopped (state=%s, restored gov=walt, core_ctl=1, bouncing=1, sched_ddl=1, sched_assist=3, lb_enable=untouched, panic_on_walt_bug=restored)\n",
-	       state);
+	if (!quiet) {
+		printf("chaos: stopped (state=%s, restored %zu knobs + panic_on_walt_bug, lb_enable=untouched)\n",
+		       state, NR_CONFLICT_KNOBS);
+	}
+	return 0;
+}
+
+static int cmd_stop(void)
+{
+	pid_t gpid = read_guard_pid();
+
+	if (gpid > 1) {
+		kill(gpid, SIGTERM);
+		for (int i = 0; i < 60; i++) {
+			if (kill(gpid, 0) != 0)
+				break;
+			usleep(100000);
+		}
+		if (access(CHAOS_PIN_LINK, F_OK) != 0 &&
+		    read_guard_pid() <= 1) {
+			char state[32] = "unknown";
+
+			read_sysfs("/sys/kernel/sched_ext/state", state, sizeof(state));
+			if (!strcmp(state, "disabled")) {
+				printf("chaos: stopped (guard pid=%d exited cleanly, state=disabled)\n",
+				       (int)gpid);
+				return 0;
+			}
+		}
+	}
+	return stop_internal(false);
+}
+
+static int cmd_guard(int argc, char **argv)
+{
+	bool daemonize = false;
+	const char *prof_arg = NULL;
+
+	for (int i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "--daemon") || !strcmp(argv[i], "-d"))
+			daemonize = true;
+		else if (!prof_arg)
+			prof_arg = argv[i];
+	}
+
+	if (read_guard_pid() > 1) {
+		fprintf(stderr, "chaos: guard already running (run 'chaos stop' first)\n");
+		return 1;
+	}
+
+	if (access(CHAOS_PIN_LINK, F_OK) != 0) {
+		if (cmd_start(prof_arg) != 0)
+			return 1;
+	}
+
+	if (daemonize) {
+		pid_t pid = fork();
+		if (pid < 0) {
+			perror("chaos: fork");
+			return 1;
+		}
+		if (pid > 0) {
+			printf("chaos: guard daemon launched (pid=%d)\n", (int)pid);
+			return 0;
+		}
+		setsid();
+		int devnull = open("/dev/null", O_RDWR);
+		if (devnull >= 0) {
+			dup2(devnull, STDIN_FILENO);
+			dup2(devnull, STDOUT_FILENO);
+			dup2(devnull, STDERR_FILENO);
+			if (devnull > 2)
+				close(devnull);
+		}
+	}
+
+	ensure_state_dirs();
+	char pbuf[32];
+	snprintf(pbuf, sizeof(pbuf), "%d\n", (int)getpid());
+	write_text_file(CHAOS_GUARD_PID, pbuf);
+
+	/* Keep guard at minimal priority so it never perturbs interactive threads. */
+	nice(19);
+
+	g_stop_req = 0;
+	signal(SIGTERM, handle_sig);
+	signal(SIGINT, handle_sig);
+
+	const char *gov = select_target_governor();
+	unsigned long per_knob[NR_CONFLICT_KNOBS] = { 0 };
+	unsigned long total_fixes = 0;
+	int fast_cycles = 5;
+
+	write_guard_status(0, per_knob);
+
+	while (!g_stop_req) {
+		char state[32] = "unknown";
+
+		if (read_sysfs("/sys/kernel/sched_ext/state", state, sizeof(state)) == 0 &&
+		    strcmp(state, "enabled") != 0) {
+			/* Failsafe: sched_ext exited unexpectedly; restore walt & exit. */
+			stop_internal(true);
+			return 0;
+		}
+
+		int fixed = enforce_conflicts_once(gov, per_knob);
+		if (fixed > 0) {
+			total_fixes += (unsigned long)fixed;
+			fast_cycles = 5;
+			write_guard_status(total_fixes, per_knob);
+		}
+
+		if (fast_cycles > 0) {
+			fast_cycles--;
+			usleep(300000);		/* 300 ms burst right after attach/drift */
+		} else {
+			usleep(1500000);	/* 1.5 s calm steady state (~0.00% CPU) */
+		}
+	}
+
+	stop_internal(daemonize);
 	return 0;
 }
 
@@ -651,8 +986,9 @@ static int cmd_config(void)
 static int cmd_status(void)
 {
 	char state[32] = "unknown", rej[32] = "?", gov0[32] = "?", gov6[32] = "?";
-	char cc0[16] = "?", cc6[16] = "?", cb[16] = "?", sa[32] = "?", lb[32] = "?";
-	char ops[64] = "?";
+	char cc0[16] = "?", cc6[16] = "?", cb[16] = "?", sa[32] = "?", sg[16] = "?";
+	char fb[16] = "?", ib[16] = "?", lb[32] = "?", ops[64] = "?";
+	char gstat[256] = "";
 	const char *prof = "-";
 
 	read_sysfs("/sys/kernel/sched_ext/state", state, sizeof(state));
@@ -664,6 +1000,9 @@ static int cmd_status(void)
 	read_sysfs("/sys/devices/system/cpu/cpu6/core_ctl/enable", cc6, sizeof(cc6));
 	read_sysfs("/sys/module/cpufreq_bouncing/parameters/enable", cb, sizeof(cb));
 	read_sysfs("/proc/oplus_scheduler/sched_assist/sched_assist_enabled", sa, sizeof(sa));
+	read_sysfs("/proc/oplus_scheduler/sched_assist/sched_group_enabled", sg, sizeof(sg));
+	read_sysfs("/proc/sys/fbg/frame_boost_enabled", fb, sizeof(fb));
+	read_sysfs("/proc/sys/walt/input_boost/input_boost_ms", ib, sizeof(ib));
 	read_sysfs("/proc/oplus_scheduler/sched_assist/lb_enable", lb, sizeof(lb));
 
 	int cfd = bpf_obj_get(CHAOS_PIN_CFG);
@@ -676,9 +1015,16 @@ static int cmd_status(void)
 		close(cfd);
 	}
 
-	printf("state=%s ops=%s profile=%s nr_rejected=%s pinned=%d gov=%s/%s core_ctl=%s/%s bouncing=%s sa=%s lb=%s\n",
+	pid_t gpid = read_guard_pid();
+	printf("state=%s ops=%s profile=%s nr_rejected=%s pinned=%d gov=%s/%s core_ctl=%s/%s bouncing=%s sa=%s sg=%s fb=%s ib=%sms lb=%s\n",
 	       state, ops, prof, rej, access(CHAOS_PIN_LINK, F_OK) == 0 ? 1 : 0,
-	       gov0, gov6, cc0, cc6, cb, sa, lb);
+	       gov0, gov6, cc0, cc6, cb, sa, sg, fb, ib, lb);
+	if (gpid > 1) {
+		read_sysfs(CHAOS_GUARD_STATUS, gstat, sizeof(gstat));
+		printf("guard=running %s\n", gstat[0] ? gstat : "(initializing)");
+	} else {
+		printf("guard=stopped\n");
+	}
 
 	int fd = bpf_obj_get(CHAOS_PIN_STATS);
 	if (fd < 0)
@@ -727,6 +1073,7 @@ static void usage(void)
 	fprintf(stderr,
 		"usage:\n"
 		"  chaos start [balanced|performance|powersave]\n"
+		"  chaos guard [--daemon] [balanced|performance|powersave]\n"
 		"  chaos stop\n"
 		"  chaos status | stats\n"
 		"  chaos config\n"
@@ -742,6 +1089,8 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "start"))
 		return cmd_start(argc >= 3 ? argv[2] : NULL);
+	if (!strcmp(argv[1], "guard"))
+		return cmd_guard(argc - 2, argv + 2);
 	if (!strcmp(argv[1], "stop"))
 		return cmd_stop();
 	if (!strcmp(argv[1], "status") || !strcmp(argv[1], "stats"))

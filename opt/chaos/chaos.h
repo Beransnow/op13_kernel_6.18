@@ -101,6 +101,9 @@ enum chaos_stat_idx {
 	STAT_DVFS_SET,		/* scx_bpf_cpuperf_set() kfunc issued */
 	STAT_DVFS_SKIP,		/* Skipped by deadband */
 	STAT_DVFS_RATELIMIT,	/* Skipped by 250 us rate-limit gate */
+	STAT_RT_PREEMPT,	/* cpu_release() invoked by RT/DL/STOP preemption */
+	STAT_RT_REENQ,		/* Tasks flushed from local DSQ on cpu_release() */
+	STAT_YIELD,		/* Task yielded slice cleanly */
 	STAT_NR,
 };
 

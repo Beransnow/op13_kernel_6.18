@@ -4,28 +4,32 @@ fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环�
 
 ## 现状
 
-- `main` 是唯一的工作分支（`origin/main` 最新内核提交 **`5c9acee`**）；手机当前持久运行 **Run #127**（构建提交 `3e363e8`，含内置 `chaos` 调频器与 `0024` WALT newidle 活锁修复）。
+- `main` 是唯一的工作分支（`origin/main` 最新内核提交 **`5c9acee`**）；手机当前持久运行 **Run #128**（构建提交 `5c9acee`，含内置 `chaos` 调频器、`5c9acee` sysfs 防死锁修复与 `0024` WALT newidle 活锁修复；手机当前已安全还原至 `walt` 待命）。
   - Linux **6.18.68**，Full LTO（补齐 `load-pre`/`constraint-elimination`）+ B1 VP + CS-PGO + 2MB `TEXT_HOT` + `CONFIG_CFI=n` + `SHADOW_CALL_STACK=n`（释放 `x18`，硬件 PAC 在位）+ `HARDENED_USERCOPY=n` + `memcomp` 64B 展开 + `binder_debug` 宏短路 + 68s `fast_relink` + `HDR_SCHEME=3`。
   - **Tier 1（Run #119 起）**：`SLAB_FREELIST_HARDENED=n`、`SLAB_FREELIST_RANDOM=n`、`KASAN=n`、`KFENCE=n`、`SCHED_CLASS_EXT=y`。两个 6.18 永久黑名单：`INIT_STACK_ALL_ZERO=y` 不可关（`trace_android_vh_*` 传参未初始化会在极早期 `alloc_slab_page` 触发写只读内存 Oops，同 `5d2c372`）；`SCHEDSTATS=y` 不可关（`oplus_bsp_schedinfo`/`oplus_bsp_task_sched` 直接引用 `register_trace_sched_stat_{wait,sleep,blocked}`）；另永久禁用 `IOMMU_DEFAULT_DMA_LAZY`。
   - **工程 #1 SLUB Sheaves Everywhere（Run #120 已闭环，`13a5a27`，`opt/patches/0022-mm-slub-sheaves-everywhere.patch`）**：dmesg `SLUB: sheaves everywhere: 33 kmalloc caches enabled (sheaf32=288B sheaf16=160B) + auto <=2048B`；唯一缓存中 `sheaf_capacity>0` 172 个（123×32 + 49×16）。
   - **工程 #2 原生 Rust Binder + Oplus Hans 桥接（Run #123 已闭环，`ad565f9`，`opt/patches/0023-rust-binder-bridge-oplus-hans-vendor-hooks.patch`）**：纯内置 Rust Binder（`CONFIG_ANDROID_BINDER_IPC_RUST=y`、`# CONFIG_ANDROID_BINDER_IPC is not set`），桥接 `rust_binder_vh_{preset,trans,reply}`；5 个 Oplus 模块全 Live，`hans_handler` 冻结正常、零 Oops。
-  - **工程 #3 自研通用多场景 `sched_ext` 调度器 `chaos`（进行中 — 四层地基已打完前两层）**：
-    - **统一命名**：全栈去 `scx_` 前缀，统一叫 **`chaos`**——内置 cpufreq 调频器名 `chaos`、`sched_ext` `ops.name` 为 `chaos`、后续目录/二进制/bpffs pin/KSU 模块统一为 `opt/chaos/`、`chaos`、`/sys/fs/bpf/chaos/{link,stats,cfg}`。
-    - **关键内核补丁 1（`ecf3834`，Run #124 验收通过）**：`opt/patches/0024-sched-fair-skip-vendor-newidle-balance-when-scx-enabled.patch`。根治外置 `sched-walt.ko` `walt_newidle_balance()` 将低优先级 `ext_sched_class` 误判为高优先级并返回 `pulled_task=-1` 引发 `RETRY_TASK` 无限活锁；`scx_minimal` M2（partial）与 M3（switch_all）均真机 PASS。
-    - **关键内核补丁 2（`8c2cf43` + `3e363e8` + `5c9acee`，Layer 2 内置 `chaos` 调频器）**：`opt/patches/0025-sched-cpufreq-add-chaos-governor-for-scx.patch`（零 ABI 改动，可 `mode=gki_only`）。
-      - `scx_switched_all()` 时精确 1:1 映射 `(scx_perf * max_cap) >> SCHED_CAPACITY_SHIFT`（彻底消除 `schedutil` 二次 `1.25×` 与 C0 `1024/836` 放大）；非全切时安全回退 `sugov_effective_cpu_perf()`。
-      - 支持非对称限速 `up_rate_limit_us=500` / `down_rate_limit_us=4000` + EM 低效 OPP 跳过 `skip_ineff_opp=1`（自动跳过 SM8750 C0 的低效 `384`/`748 MHz`）。
-      - `3e363e8` 修复审计发现的 3 个 Bug（`cached_raw_freq` 降频限速锁频、`CHAOS_CPUFREQ_DL` 死代码顺序、`min > max` 边界反转）并加 O(1) 提前剪枝；**`5c9acee` 修复 Run #127 真机测出的 `chaos_{up,down}_rate_limit_us_store()` 重复加锁 `attr_set->update_lock` 自死锁**（`governor_store()` 已持有该锁）。
-    - **v1 原型（`opt/scx_oryon/`，本地未提交，留作对照/回退）真机实证**：
-      - 查明并修复 `stop` 崩溃两根因：① **严禁写 `lb_enable=0`**（保持 `1` 让 `sa_balance.c` 走 `is_hmbird_enabled()` 同时压制 Oplus LB 与 WALT `walt_lb_tick()`）；② `stop` 必须轮询 `/sys/kernel/sched_ext/state == "disabled"`（20ms×250）+ `usleep(50000)` 后再逆序恢复节点（`panic_on_walt_bug` 须保存原值 `1162141211` 并在 stop 后恢复）。
-      - 真机通过 3 档压测门限（10s 常规、15s 12 线程压测、2 轮 `cpu7/cpu5` 热插拔；stop 207ms、9/9 节点恢复、0 重启），并**连续稳定运行 10 小时 15 分 48 秒**（`local_fast` 3197 万次、L2 命中率 93.9%、`nr_rejected=0`、桌面 Janky 1.09%、P50 5ms / P95 8ms）。
-      - 10h 长跑发现 ColorOS 后台守护进程（`oiface`/`horae`/`urcc-service`/`perf2-hal-service`）会把 `sched_assist_enabled` 写回 `3`、`cpufreq_bouncing` 写回 `1`（热插拔会把 `core_ctl` 写回 `1/1`），留待 Layer 4 KSU 模块做轻量守护。
-  - **Run #127 镜像与验收（当前手机持久刷入版本）**：
-    - `boot-full-flash-avb.img`：精确 96 MiB（`100,663,296` B，AVB VBMeta `2368 B`），SHA256 `c31ff227e57c7bd52a6a661628bf2dfad82f887df4606a7a6f3987dbe03b3cca`，构建时间 `#1 SMP PREEMPT Sun Dec 20 06:06:11 UTC 2026`。
-    - WSL2 存档：`/home/lily/k618/out-runs/127-3e363e8/`（Windows UNC：`\\wsl.localhost\Ubuntu-k618\home\lily\k618\out-runs\127-3e363e8\`）；上一代稳定存档 `/home/lily/k618/out-runs/124-ecf3834/`（`00f479ee...`）。
-    - **持久化状态**：活动槽 `_b`，`/dev/block/by-name/boot_b` 实测 SHA256 与 Run #127 完全一致（已持久刷入）。
-    - **真机验收**：`device_check.sh` **`fails: 0`**（`modules_loaded: 619`、`kernel_warnings: 0`、`memcomp` `lz4` `3.42x`、`adios`、`bbr`、`Enforcing`）；全量 `dmesg`（20,532 行）8 项异常全为 0，`Loaded Rust Binder`、`SLUB: sheaves everywhere` 在位；`scaling_available_governors` 显示 `walt conservative powersave performance chaos schedutil`，且用户已在 Scene/FKM 将 `policy0`/`policy6` 切至 `chaos` 正常运行（C0 `1152–3532 MHz`、C1 `1017 MHz`）。
-    - **⚠ 待刷 Run #128**：Run #127 不含 `5c9acee`（写入 `policy*/chaos/{up,down}_rate_limit_us` 会自死锁，重启刷 Run #128 前勿再写这两个节点）。热工作区已由 Run #127 `mode=full` 完全重建，直接跑一次 **`mode=gki_only`**（~3–4 分钟）即可产出带 `5c9acee` 的 Run #128。
+  - **工程 #3 自研通用多场景 `sched_ext` 调度器 `chaos`（四层地基全部落地并真机闭环 — v3.0）**：
+    - **统一命名**：全栈去 `scx_` 前缀，统一叫 **`chaos`**——内置 cpufreq 调频器名 `chaos`、`sched_ext` `ops.name` 为 `chaos`、`opt/chaos/`、静态二进制 `chaos`、bpffs pin `/sys/fs/bpf/chaos/{link,stats,cfg}`、KernelSU 模块 `chaos-ksu.zip`。
+    - **关键内核补丁 1（`ecf3834`，Run #124 验收通过）**：`opt/patches/0024-sched-fair-skip-vendor-newidle-balance-when-scx-enabled.patch`。
+    - **关键内核补丁 2（`8c2cf43` + `3e363e8` + `5c9acee`，Run #128 验收通过）**：`opt/patches/0025-sched-cpufreq-add-chaos-governor-for-scx.patch`。`5c9acee` 修复 sysfs 写入死锁已在 Run #128 真机验证 `policy{0,6}/chaos/{up_rate_limit_us,down_rate_limit_us,skip_ineff_opp}` 秒返零死锁。
+    - **v3.0 核心（`opt/chaos/`，已提交 `3307744` 并升级 v3.0）**：
+      - 四级自主分类 + 双轨 16 ms 累积忙碌窗口（Track A + Track B，彻底修复短周期管道/IPC 低估）+ 精确 1:1 调频契约 + 250 µs DVFS kfunc 限流（节省 **49%–74%** `scx_bpf_cpuperf_set()`）。
+      - 根治 `root_task_group`（`tg->parent == NULL`）`uclamp_min=1024` 误判（`t0_why_uclamp: 1500→0`）；`disp_seq` 周期保底排空 + `SLICE_T3_NS=2.5 ms` 数学无饥饿；C0 队列非空时 C1 空闲溢出与 `DSQ_C0_NORM` 工作窃取。
+      - 更广接管回调：`cpu_release` + `scx_bpf_reenqueue_local()` / `cpu_acquire`（RT/DL 抢占感知，实测立即救回 **95%+** 阻塞任务）、`set_cpumask` O(1) 缓存、`yield()`。
+      - 原生 C `chaos guard --daemon` 轻量守护（自适应 `300 ms`/`1.5 s`、`nice=19`）：接管并自动纠偏 **12 个冲突节点**（`sched_assist`/`sched_ddl`/`sched_group`/`frame_boost`/`frame_boost_stage`/`input_boost_ms`/`input_boost_freq` [根除 `748.8 MHz` 低效触摸升频]/`core_ctl{0,6}`/`cpufreq_bouncing`/`policy{0,6}` `chaos` 调频器）+ `panic_on_walt_bug`；严守 `lb_enable=1`、`audio/enable`、`scmi` 热控与 `ufs_qcom` 不动；`SIGTERM` 或 `sched_ext` 异常退出时自动 12/12 位级还原。
+      - Layer 4 KernelSU 模块（`opt/chaos/ksu/` → `/home/lily/k618/chaos_build/chaos-ksu.zip`）：开机自动启动、2 次启动失败自动回退 `walt` 防重启循环、`action.sh` 一键循环切换 `balanced → performance → powersave → disabled`。
+    - **Run #128 同温热缓存 A/B 实测（v3.0 原生 C guard vs 原厂 `walt_final`）**：
+      - 5 应用冷启动：`balanced` **`985ms`（-9.7%）** / `performance` **`994ms`（-8.9%）** / `powersave` **`1066ms`（-2.3%）** vs `walt_final` `1091ms`。
+      - 桌面滑动 `gfxinfo`：三档全 **`0.00%` Janky、`P50=P90=P95=5ms`、`P99=6ms`** vs `walt_final` `1/681 (0.15%) P99=7ms`。
+      - 10s 8 线程 `sha256sum`：`powersave` **`1525 MiB/s`（+8.2%）** / `balanced` **`1565 MiB/s`（+11.0%）** / `performance` **`1716 MiB/s`（+21.7%）** vs `walt_final` `1410 MiB/s`。
+      - 轻载 `ineff_748`：全三档 **`0.0%`** vs `walt_final` `5.4%`；L2 簇命中率 **92.0%–96.5%**；16T + 2× 热插拔酷刑 PASS，`stop` 120 ms 完整还原。
+  - **Run #128 镜像与验收（当前手机持久刷入版本）**：
+    - `boot-full-flash-avb.img`：精确 96 MiB（`100,663,296` B），SHA256 `f947efdd3772a11cd9b4671160509742417c829d01711f68d28ff12dc11af1b0`，构建时间 `#1 SMP PREEMPT Sun Dec 20 06:43:27 UTC 2026`。
+    - WSL2 存档：`/home/lily/k618/out-runs/128-5c9acee/`（Windows UNC：`\\wsl.localhost\Ubuntu-k618\home\lily\k618\out-runs\128-5c9acee\`）；前代存档 `/home/lily/k618/out-runs/127-3e363e8/`、`/home/lily/k618/out-runs/124-ecf3834/`。
+    - **真机验收**：`device_check.sh` **`fails: 0`**（`modules_loaded: 619`、`kernel_warnings: 0`、`memcomp` `lz4` `3.35x`、`adios`、`bbr`、`Enforcing`）；`Loaded Rust Binder`、`SLUB: sheaves everywhere` 在位，9 项崩溃/锁死全 0。
+    - **chaos 产物**：`/home/lily/k618/chaos_build/{chaos,chaos-ksu.zip}`（UNC：`\\wsl.localhost\Ubuntu-k618\home\lily\k618\chaos_build\`）。
+    - **日常迭代无需重编内核**：仅需跑 `opt/chaos/build.sh` 与 `opt/chaos/ksu/build_ksu_zip.sh`（秒级）。
   - **其余已闭环基线**（详见历史记录）：`mm_osvelte` 已根治、`io_prefetch` v2 含 `trim_profiles.sh` 双格式修复与重启保档已验证（51 个 `.prof` 存活）、`fgetpriority` 跨 UID 拦截已验证（kprobe 回退）、`opt/pins.py` 与 `.env` 代理在位、Full LTO 默认 `--lto-partitions=1`（32 GB 宿主防 OOM）。
   - 本地仍有未提交的 `opt/scx_oryon/` 4 个修改与 `.workbuddy-ai/`（均勿误提交）。
 
@@ -75,19 +79,13 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 
 ## 未完成 / 下一步（按顺序）
 
-**四大工程路线**：✅ #1 SLUB Sheaves Everywhere（Run #120）→ ✅ #2 原生 Rust Binder + Hans 桥接（Run #123）→ 🔥 **#3 自研多场景 `sched_ext` 调度器 `chaos`**（当前）→ ⏳ #4 Linux 6.19 `SCHED_MM_CID` + VMA 无锁扩展 → 🏁 统一重采 B1 VP + CS-PGO。
+**四大工程路线**：✅ #1 SLUB Sheaves Everywhere（Run #120）→ ✅ #2 原生 Rust Binder + Hans 桥接（Run #123）→ ✅ **#3 自研多场景 `sched_ext` 调度器 `chaos`（v3.0 + C guard + KSU 模块，Run #128 已真机闭环）** → ⏳ #4 Linux 6.19 `SCHED_MM_CID` + VMA 无锁扩展 → 🏁 统一重采 B1 VP + CS-PGO。
 
-1. **立即项 A — 编译并刷入 Run #128（`mode=gki_only`，~3–4 分钟）**：
-   - 将 `5c9acee`（`chaos` 调频器 sysfs 写入防死锁修复）编入内核，开机后验收写入 `policy{0,6}/chaos/{up_rate_limit_us,down_rate_limit_us,skip_ineff_opp}` 秒返不卡死。
-2. **立即项 B — 落地 `opt/chaos/`（Layer 1 `bench_suite.sh` + Layer 3 `chaos` v2 核心，可派给执行模型）**：
-   - 全部去 `scx_` 前缀：`opt/chaos/{chaos.h,chaos.bpf.c,chaos.c,build.sh,bench_suite.sh}`，二进制 `chaos`，pin `/sys/fs/bpf/chaos/{link,stats,cfg}`。
-   - 核心升级：双轨利用率引擎（per-task + per-CPU 聚合 `cctx->util_ewma`）、四级任务分类（Tier 0 真交互 / Tier 1 短脉冲低延迟不拉底频 / Tier 2 普通 / Tier 3 后台限流打包 `cpu0..1`）、对齐 SM8750 EM 的 C0/C1 曲线、pinned `cfg` map 热调（`chaos profile balanced|performance|powersave` 与 `chaos tune key=val` 毫秒级免重启生效）、默认切换 `policy0/6` 到内置 `chaos` 调频器（写入前处理 `0444` 权限，完整继承 `lb_enable=untouched`、`panic_on_walt_bug` 备份恢复与 `stop` 轮询 `disabled` 安全逻辑）。
-   - `bench_suite.sh`：纯 Android `/system/bin/sh`（禁 bashisms / GNU `sed \x1b`），覆盖 15s 轻载功耗（µA×µV→mW）+ `time_in_state` OPP 分布（含 `384`/`748 MHz` 占比）、5 应用冷启动、桌面 `gfxinfo` 滑动帧率、10s 多核吞吐 + `dmesg -r` 体检。
-3. **A/B 真机实测与调优**：
-   - 在 Run #128 上跑 `bench_suite.sh` 对比 `walt` vs `chaos`（`balanced`/`performance`/`powersave`），按实测数据精细标定参数；达标后清理旧 `opt/scx_oryon/` 未提交草稿。
-4. **Layer 4 — `chaos` KernelSU 生产模块**：
-   - 开机自动挂载、防重启循环自动回退 `walt`、轻量守护被 ColorOS 后台改回的 `sched_assist_enabled=0` / `cpufreq_bouncing=0` / `core_ctl=0`。
-5. **工程 #4**：Linux 6.19 `SCHED_MM_CID` 重写 + Per-VMA 无锁扩展；之后统一重采 B1+CS PGO。
+1. **可选 — 安装 `chaos-ksu.zip` 进行日常长跑验证**：
+   - 将 `/home/lily/k618/chaos_build/chaos-ksu.zip` 刷入 KernelSU 重启，观察长跑功耗/温控/`guard` 纠偏计数与 `balanced` 轻载均值；稳定后可按需清理旧 `opt/scx_oryon/` 草稿。
+2. **可选 — `chaos` v3.1 精细化方向**：
+   - `guard` 改为 `inotify` 事件驱动或配合 `oiface` 场景切换自动切换 `balanced`/`performance`；排查 `balanced` 轻载偶发高均值（vs `powersave` 762 MHz）。
+3. **工程 #4**：Linux 6.19 `SCHED_MM_CID` 重写 + Per-VMA 无锁扩展；之后统一重采 B1+CS PGO。
 
 ## 已知问题（已查明，无需修）
 

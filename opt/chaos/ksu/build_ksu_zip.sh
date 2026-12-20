@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build flashable KernelSU zip for Chaos sched_ext v4.8.
+# Build flashable KernelSU zip for Chaos sched_ext v5.0.
 set -euo pipefail
 
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

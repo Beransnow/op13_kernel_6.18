@@ -200,6 +200,10 @@ static const char *const stat_names[STAT_NR] = {
 	[STAT_LAT_LT8M]        = "t0_lat_2_8ms",
 	[STAT_LAT_GE8M]        = "t0_lat_ge8ms",
 	[STAT_T0_PREEMPT]      = "t0_preempt",
+	[STAT_PINNED_LOCAL]    = "pinned_local_fast",
+	[STAT_WAKE_SYNC_HIT]   = "wake_sync_hit",
+	[STAT_DVFS_IDLE_DEFER] = "dvfs_idle_defer",
+	[STAT_DVFS_TIMER_DROP] = "dvfs_timer_drop",
 };
 
 static const struct chaos_cfg preset_auto = {
@@ -833,6 +837,8 @@ static int cmd_start(const char *prof_arg, bool force_legacy)
 	bpf_map__pin(skel->maps.stats, CHAOS_PIN_STATS);
 	unlink(CHAOS_PIN_CFG);
 	bpf_map__pin(skel->maps.cfg, CHAOS_PIN_CFG);
+	unlink(CHAOS_PIN_TIMER);
+	bpf_map__pin(skel->maps.drop_timer_map, CHAOS_PIN_TIMER);
 
 	bpf_link__destroy(link);
 	chaos_bpf__destroy(skel);
@@ -852,6 +858,7 @@ static int stop_internal(bool quiet)
 	unlink(CHAOS_PIN_LINK);
 	unlink(CHAOS_PIN_STATS);
 	unlink(CHAOS_PIN_CFG);
+	unlink(CHAOS_PIN_TIMER);
 	rmdir(CHAOS_PIN_DIR);
 
 	if (wait_sched_ext_disabled() != 0) {
@@ -1171,19 +1178,20 @@ static int cmd_status(void)
 	int ncpus = libbpf_num_possible_cpus();
 	if (ncpus <= 0 || ncpus > 64)
 		ncpus = CHAOS_NR_CPUS;
-	__u64 vals[64];
+	struct chaos_stats *percpu = calloc((size_t)ncpus, sizeof(*percpu));
 	unsigned long long sums[STAT_NR] = { 0 };
+	__u32 zero = 0;
 
-	for (__u32 i = 0; i < STAT_NR; i++) {
-		memset(vals, 0, sizeof(vals));
-		if (bpf_map_lookup_elem(fd, &i, vals) == 0) {
+	if (percpu && bpf_map_lookup_elem(fd, &zero, percpu) == 0) {
+		for (__u32 i = 0; i < STAT_NR; i++) {
 			unsigned long long sum = 0;
 			for (int c = 0; c < ncpus; c++)
-				sum += vals[c];
+				sum += percpu[c].cnt[i];
 			sums[i] = sum;
 			printf("  %-22s %llu\n", stat_names[i], sum);
 		}
 	}
+	free(percpu);
 	close(fd);
 
 	unsigned long long t_tot = sums[STAT_TIER0] + sums[STAT_TIER1] +
@@ -1196,12 +1204,14 @@ static int cmd_status(void)
 		       100.0 * (double)sums[STAT_TIER3] / (double)t_tot);
 	}
 	unsigned long long d_tot = sums[STAT_DVFS_SET] + sums[STAT_DVFS_SKIP] +
-				   sums[STAT_DVFS_RATELIMIT];
+				   sums[STAT_DVFS_RATELIMIT] + sums[STAT_DVFS_IDLE_DEFER];
 	if (d_tot > 0) {
-		printf("  dvfs_saved             %.1f%% (deadband=%.1f%% ratelimit=%.1f%%)\n",
-		       100.0 * (double)(sums[STAT_DVFS_SKIP] + sums[STAT_DVFS_RATELIMIT]) / (double)d_tot,
+		printf("  dvfs_saved             %.1f%% (deadband=%.1f%% ratelimit=%.1f%% idle_defer=%.1f%%)\n",
+		       100.0 * (double)(sums[STAT_DVFS_SKIP] + sums[STAT_DVFS_RATELIMIT] +
+					sums[STAT_DVFS_IDLE_DEFER]) / (double)d_tot,
 		       100.0 * (double)sums[STAT_DVFS_SKIP] / (double)d_tot,
-		       100.0 * (double)sums[STAT_DVFS_RATELIMIT] / (double)d_tot);
+		       100.0 * (double)sums[STAT_DVFS_RATELIMIT] / (double)d_tot,
+		       100.0 * (double)sums[STAT_DVFS_IDLE_DEFER] / (double)d_tot);
 	}
 	unsigned long long l_tot = sums[STAT_LAT_LT50] + sums[STAT_LAT_LT200] +
 				   sums[STAT_LAT_LT500] + sums[STAT_LAT_LT2M] +

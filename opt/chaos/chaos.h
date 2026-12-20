@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * chaos.h - Shared definitions for the chaos sched_ext scheduler (v2.1)
+ * chaos.h - Shared definitions for the chaos sched_ext scheduler (v5.0)
  * targeting Snapdragon 8 Elite (SM8750 Oryon 2+6, dual 12 MiB L2 clusters)
  * paired with the built-in cpufreq_chaos governor on Android 17 / Linux 6.18.
  */
@@ -22,6 +22,7 @@
 #define CHAOS_PIN_LINK		"/sys/fs/bpf/chaos/link"
 #define CHAOS_PIN_STATS		"/sys/fs/bpf/chaos/stats"
 #define CHAOS_PIN_CFG		"/sys/fs/bpf/chaos/cfg"
+#define CHAOS_PIN_TIMER		"/sys/fs/bpf/chaos/timer"
 
 /* 4-Tier autonomous task classification. */
 enum chaos_tier {
@@ -115,7 +116,16 @@ enum chaos_stat_idx {
 	STAT_LAT_LT8M,		/* 2..8 ms */
 	STAT_LAT_GE8M,		/* >= 8 ms */
 	STAT_T0_PREEMPT,	/* Tier 0 preempted lower-tier CPU via SCX_KICK_PREEMPT */
+	STAT_PINNED_LOCAL,	/* Per-CPU pinned task fast-pathed to SCX_DSQ_LOCAL */
+	STAT_WAKE_SYNC_HIT,	/* Synchronous wakeup placed directly on waker CPU */
+	STAT_DVFS_IDLE_DEFER,	/* Micro-idle cpuperf(0) drop deferred to avoid churn */
+	STAT_DVFS_TIMER_DROP,	/* Deferred idle cpuperf(0) completed by 1-shot timer */
 	STAT_NR,
+};
+
+/* Single-entry per-CPU stats block (1 lookup per callback, zero helper storm). */
+struct chaos_stats {
+	__u64 cnt[STAT_NR];
 };
 
 #endif /* __CHAOS_H */

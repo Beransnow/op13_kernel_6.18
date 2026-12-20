@@ -149,6 +149,8 @@ static const char *const stat_names[STAT_NR] = {
 	[STAT_T0_LATSENS]      = "t0_why_latsens",
 	[STAT_T0_NICE]         = "t0_why_nice",
 	[STAT_T0_INHERIT]      = "t0_why_inherit",
+	[STAT_T0_VENDOR]       = "t0_why_vendor",
+	[STAT_FRAME_BOOST_HIT] = "frame_boost_hit",
 	[STAT_ENQ_C0_CRIT]     = "enq_c0_crit",
 	[STAT_ENQ_C0_NORM]     = "enq_c0_norm",
 	[STAT_ENQ_C0_BG]       = "enq_c0_bg",
@@ -166,6 +168,37 @@ static const char *const stat_names[STAT_NR] = {
 	[STAT_RT_PREEMPT]      = "rt_preempt",
 	[STAT_RT_REENQ]        = "rt_reenq_local",
 	[STAT_YIELD]           = "task_yield",
+	[STAT_LAT_LT50]        = "t0_lat_lt50us",
+	[STAT_LAT_LT200]       = "t0_lat_50_200us",
+	[STAT_LAT_LT500]       = "t0_lat_200_500us",
+	[STAT_LAT_LT2M]        = "t0_lat_500_2000us",
+	[STAT_LAT_LT8M]        = "t0_lat_2_8ms",
+	[STAT_LAT_GE8M]        = "t0_lat_ge8ms",
+};
+
+static const struct chaos_cfg preset_auto = {
+	.profile_id        = PROFILE_AUTO,
+	.headroom_pct      = 106,	/* Whisper-cool idle; surges to 116% on active frame */
+	.c0_t0_floor       = 0,		/* No idle floor; surges to 235 (~960 MHz) on frame */
+	.c1_min_perf       = 0,		/* hw min 1017 MHz at idle */
+	.c1_promote_util   = 760,
+	.c1_demote_util    = 520,
+	.c1_promote_uclamp = 560,
+	.c1_stay_ms        = 28,
+	.t0_uclamp_min     = 128,
+	.t1_burst_us       = 1500,
+	.t3_uclamp_max     = 512,
+	.t3_perf_cap       = 520,
+	.slice_t0_us       = 3000,
+	.slice_t2_us       = 5000,
+	.slice_c1_us       = 6000,
+	.crit_inherit_ms   = 8,
+	.pack_util_thresh  = 240,
+	.pack_enable       = 1,
+	.c1_overflow_t0    = 1,
+	.dvfs_deadband     = 24,
+	.t3_cpuset_bg      = 1,
+	.use_vendor_hints  = 1,
 };
 
 static const struct chaos_cfg preset_balanced = {
@@ -190,6 +223,7 @@ static const struct chaos_cfg preset_balanced = {
 	.c1_overflow_t0    = 1,
 	.dvfs_deadband     = 24,
 	.t3_cpuset_bg      = 1,
+	.use_vendor_hints  = 1,
 };
 
 static const struct chaos_cfg preset_performance = {
@@ -214,6 +248,7 @@ static const struct chaos_cfg preset_performance = {
 	.c1_overflow_t0    = 1,
 	.dvfs_deadband     = 18,
 	.t3_cpuset_bg      = 1,
+	.use_vendor_hints  = 1,
 };
 
 static const struct chaos_cfg preset_powersave = {
@@ -238,6 +273,7 @@ static const struct chaos_cfg preset_powersave = {
 	.c1_overflow_t0    = 0,
 	.dvfs_deadband     = 28,
 	.t3_cpuset_bg      = 1,
+	.use_vendor_hints  = 1,
 };
 
 struct tune_desc {
@@ -271,11 +307,13 @@ static const struct tune_desc tune_table[] = {
 	TUNE_FIELD(c1_overflow_t0,      0, 1),
 	TUNE_FIELD(dvfs_deadband,       0, 128),
 	TUNE_FIELD(t3_cpuset_bg,        0, 1),
+	TUNE_FIELD(use_vendor_hints,    0, 1),
 };
 
 static const char *profile_name(__u32 id)
 {
 	switch (id) {
+	case PROFILE_AUTO:        return "auto";
 	case PROFILE_BALANCED:    return "balanced";
 	case PROFILE_PERFORMANCE: return "performance";
 	case PROFILE_POWERSAVE:   return "powersave";
@@ -285,6 +323,10 @@ static const char *profile_name(__u32 id)
 
 static bool get_profile_preset(const char *name, struct chaos_cfg *out)
 {
+	if (!strcmp(name, "auto")) {
+		*out = preset_auto;
+		return true;
+	}
 	if (!strcmp(name, "balanced")) {
 		*out = preset_balanced;
 		return true;
@@ -463,7 +505,34 @@ static void restore_walt_bug_original(void)
 	unlink(bpath);
 }
 
-static void save_conflict_originals(void)
+static bool kernel_has_native_chaos_gate(void)
+{
+	static int cached = -1;
+
+	if (cached >= 0)
+		return cached == 1;
+
+	FILE *f = fopen("/proc/kallsyms", "r");
+	if (!f) {
+		cached = 0;
+		return false;
+	}
+	char line[256];
+	bool found = false;
+
+	while (fgets(line, sizeof(line), f)) {
+		if (strstr(line, " chaos_vendor_task_hint_fn\n") ||
+		    strstr(line, " chaos_vendor_task_hint_fn\t")) {
+			found = true;
+			break;
+		}
+	}
+	fclose(f);
+	cached = found ? 1 : 0;
+	return found;
+}
+
+static void save_conflict_originals(bool gov_only)
 {
 	char raw[128], norm[128], bpath[128];
 
@@ -471,6 +540,8 @@ static void save_conflict_originals(void)
 	for (size_t i = 0; i < NR_CONFLICT_KNOBS; i++) {
 		const struct conflict_knob *k = &conflict_knobs[i];
 
+		if (gov_only && !k->is_gov)
+			continue;
 		orig_file_path(k->tag, bpath, sizeof(bpath));
 		if (access(bpath, F_OK) == 0)
 			continue;	/* Keep earliest pre-chaos original */
@@ -482,39 +553,53 @@ static void save_conflict_originals(void)
 	}
 }
 
-static const char *isolate_oppo_conflicts(void)
+static const char *isolate_oppo_conflicts(bool gov_only, size_t *touched_out)
 {
 	const char *gov = select_target_governor();
+	size_t touched = 0;
 
-	save_conflict_originals();
+	save_conflict_originals(gov_only);
 	for (size_t i = 0; i < NR_CONFLICT_KNOBS; i++) {
 		const struct conflict_knob *k = &conflict_knobs[i];
 		const char *want = k->is_gov ? gov : k->target;
 
+		if (gov_only && !k->is_gov)
+			continue;
 		write_sysfs(k->path, want);
+		touched++;
 		if (k->drain_after)
 			usleep(80000);
 	}
+	if (touched_out)
+		*touched_out = touched;
 	return gov;
 }
 
-static void restore_oppo_conflicts(void)
+static size_t restore_oppo_conflicts(void)
 {
 	char orig[128], bpath[128];
+	bool gov_only = kernel_has_native_chaos_gate();
+	size_t restored = 0;
 
 	for (int i = (int)NR_CONFLICT_KNOBS - 1; i >= 0; i--) {
 		const struct conflict_knob *k = &conflict_knobs[i];
 		const char *val = k->fallback_orig;
+		bool has_saved;
 
 		orig_file_path(k->tag, bpath, sizeof(bpath));
-		if (read_sysfs(bpath, orig, sizeof(orig)) == 0 && orig[0])
+		has_saved = (read_sysfs(bpath, orig, sizeof(orig)) == 0 && orig[0]);
+		if (gov_only && !k->is_gov && !has_saved)
+			continue;
+		if (has_saved)
 			val = orig;
 		write_sysfs(k->path, val);
 		unlink(bpath);
+		restored++;
 	}
+	return restored;
 }
 
-static int enforce_conflicts_once(const char *gov, unsigned long *per_knob)
+static int enforce_conflicts_once(const char *gov, bool gov_only, unsigned long *per_knob)
 {
 	char raw[128], norm[128];
 	int fixed = 0;
@@ -523,6 +608,8 @@ static int enforce_conflicts_once(const char *gov, unsigned long *per_knob)
 		const struct conflict_knob *k = &conflict_knobs[i];
 		const char *want = k->is_gov ? gov : k->target;
 
+		if (gov_only && !k->is_gov)
+			continue;
 		if (read_sysfs(k->path, raw, sizeof(raw)) != 0)
 			continue;
 		normalize_knob_val(raw, norm, sizeof(norm));
@@ -601,17 +688,19 @@ static void print_cfg(const struct chaos_cfg *c)
 	}
 }
 
-static int cmd_start(const char *prof_arg)
+static int cmd_start(const char *prof_arg, bool force_legacy)
 {
 	struct chaos_bpf *skel = NULL;
 	struct bpf_link *link = NULL;
-	struct chaos_cfg init_cfg = preset_balanced;
+	struct chaos_cfg init_cfg = preset_auto;
+	bool native_gate = !force_legacy && kernel_has_native_chaos_gate();
 	const char *gov;
+	size_t touched_knobs = 0;
 	__u32 zero = 0;
 	int err;
 
 	if (prof_arg && !get_profile_preset(prof_arg, &init_cfg)) {
-		fprintf(stderr, "chaos: unknown profile '%s' (expected balanced|performance|powersave)\n",
+		fprintf(stderr, "chaos: unknown profile '%s' (expected auto|balanced|performance|powersave)\n",
 			prof_arg);
 		return 1;
 	}
@@ -670,7 +759,7 @@ static int cmd_start(const char *prof_arg)
 		return 1;
 	}
 
-	gov = isolate_oppo_conflicts();
+	gov = isolate_oppo_conflicts(native_gate, &touched_knobs);
 
 	link = SCX_OPS_ATTACH(skel, chaos_ops, chaos_bpf);
 	if (!link) {
@@ -706,8 +795,9 @@ static int cmd_start(const char *prof_arg)
 
 	char state[32] = "unknown";
 	read_sysfs("/sys/kernel/sched_ext/state", state, sizeof(state));
-	printf("chaos: started (state=%s, profile=%s, pinned=%s, gov=%s, knobs=%zu, lb_enable=untouched, panic_on_walt_bug=0)\n",
-	       state, profile_name(init_cfg.profile_id), CHAOS_PIN_LINK, gov, NR_CONFLICT_KNOBS);
+	printf("chaos: started (state=%s, mode=%s, profile=%s, pinned=%s, gov=%s, knobs=%zu, lb_enable=untouched, panic_on_walt_bug=0)\n",
+	       state, native_gate ? "native-gated" : "legacy-isolated",
+	       profile_name(init_cfg.profile_id), CHAOS_PIN_LINK, gov, touched_knobs);
 	return strcmp(state, "enabled") == 0 ? 0 : 1;
 }
 
@@ -726,7 +816,7 @@ static int stop_internal(bool quiet)
 	}
 
 	usleep(50000);
-	restore_oppo_conflicts();
+	size_t restored = restore_oppo_conflicts();
 	restore_walt_bug_original();
 	unlink(CHAOS_GUARD_PID);
 	unlink(CHAOS_GUARD_STATUS);
@@ -734,7 +824,7 @@ static int stop_internal(bool quiet)
 	read_sysfs("/sys/kernel/sched_ext/state", state, sizeof(state));
 	if (!quiet) {
 		printf("chaos: stopped (state=%s, restored %zu knobs + panic_on_walt_bug, lb_enable=untouched)\n",
-		       state, NR_CONFLICT_KNOBS);
+		       state, restored);
 	}
 	return 0;
 }
@@ -783,7 +873,7 @@ static int cmd_guard(int argc, char **argv)
 	}
 
 	if (access(CHAOS_PIN_LINK, F_OK) != 0) {
-		if (cmd_start(prof_arg) != 0)
+		if (cmd_start(prof_arg, false) != 0)
 			return 1;
 	}
 
@@ -821,6 +911,7 @@ static int cmd_guard(int argc, char **argv)
 	signal(SIGINT, handle_sig);
 
 	const char *gov = select_target_governor();
+	bool gov_only = kernel_has_native_chaos_gate();
 	unsigned long per_knob[NR_CONFLICT_KNOBS] = { 0 };
 	unsigned long total_fixes = 0;
 	int fast_cycles = 5;
@@ -837,7 +928,7 @@ static int cmd_guard(int argc, char **argv)
 			return 0;
 		}
 
-		int fixed = enforce_conflicts_once(gov, per_knob);
+		int fixed = enforce_conflicts_once(gov, gov_only, per_knob);
 		if (fixed > 0) {
 			total_fixes += (unsigned long)fixed;
 			fast_cycles = 5;
@@ -862,7 +953,7 @@ static int cmd_profile(const char *prof_arg)
 	__u32 zero = 0;
 
 	if (!get_profile_preset(prof_arg, &next_cfg)) {
-		fprintf(stderr, "chaos: unknown profile '%s' (expected balanced|performance|powersave)\n",
+		fprintf(stderr, "chaos: unknown profile '%s' (expected auto|balanced|performance|powersave)\n",
 			prof_arg);
 		return 1;
 	}
@@ -1016,8 +1107,11 @@ static int cmd_status(void)
 	}
 
 	pid_t gpid = read_guard_pid();
-	printf("state=%s ops=%s profile=%s nr_rejected=%s pinned=%d gov=%s/%s core_ctl=%s/%s bouncing=%s sa=%s sg=%s fb=%s ib=%sms lb=%s\n",
-	       state, ops, prof, rej, access(CHAOS_PIN_LINK, F_OK) == 0 ? 1 : 0,
+	bool native_gate = kernel_has_native_chaos_gate();
+	printf("state=%s ops=%s mode=%s sensor_bridge=%s profile=%s nr_rejected=%s pinned=%d gov=%s/%s core_ctl=%s/%s bouncing=%s sa=%s sg=%s fb=%s ib=%sms lb=%s\n",
+	       state, ops, native_gate ? "native-gated" : "legacy-isolated",
+	       native_gate ? "yes" : "no", prof, rej,
+	       access(CHAOS_PIN_LINK, F_OK) == 0 ? 1 : 0,
 	       gov0, gov6, cc0, cc6, cb, sa, sg, fb, ib, lb);
 	if (gpid > 1) {
 		read_sysfs(CHAOS_GUARD_STATUS, gstat, sizeof(gstat));
@@ -1065,6 +1159,34 @@ static int cmd_status(void)
 		       100.0 * (double)sums[STAT_DVFS_SKIP] / (double)d_tot,
 		       100.0 * (double)sums[STAT_DVFS_RATELIMIT] / (double)d_tot);
 	}
+	unsigned long long l_tot = sums[STAT_LAT_LT50] + sums[STAT_LAT_LT200] +
+				   sums[STAT_LAT_LT500] + sums[STAT_LAT_LT2M] +
+				   sums[STAT_LAT_LT8M] + sums[STAT_LAT_GE8M];
+	if (l_tot > 0) {
+		static const char *const blabels[6] = {
+			"<50us", "<200us", "<500us", "<2ms", "<8ms", ">=8ms"
+		};
+		unsigned long long bvals[6] = {
+			sums[STAT_LAT_LT50], sums[STAT_LAT_LT200], sums[STAT_LAT_LT500],
+			sums[STAT_LAT_LT2M], sums[STAT_LAT_LT8M], sums[STAT_LAT_GE8M]
+		};
+		unsigned long long acc = 0;
+		const char *p50 = "-", *p95 = "-", *p99 = "-";
+
+		for (int b = 0; b < 6; b++) {
+			acc += bvals[b];
+			double pct = 100.0 * (double)acc / (double)l_tot;
+
+			if (p50[0] == '-' && pct >= 50.0)
+				p50 = blabels[b];
+			if (p95[0] == '-' && pct >= 95.0)
+				p95 = blabels[b];
+			if (p99[0] == '-' && pct >= 99.0)
+				p99 = blabels[b];
+		}
+		printf("  t0_wakeup_lat          n=%llu P50=%s P95=%s P99=%s\n",
+		       l_tot, p50, p95, p99);
+	}
 	return 0;
 }
 
@@ -1072,12 +1194,12 @@ static void usage(void)
 {
 	fprintf(stderr,
 		"usage:\n"
-		"  chaos start [balanced|performance|powersave]\n"
-		"  chaos guard [--daemon] [balanced|performance|powersave]\n"
+		"  chaos start [auto|balanced|performance|powersave] [--legacy]\n"
+		"  chaos guard [--daemon] [auto|balanced|performance|powersave]\n"
 		"  chaos stop\n"
 		"  chaos status | stats\n"
 		"  chaos config\n"
-		"  chaos profile <balanced|performance|powersave>\n"
+		"  chaos profile <auto|balanced|performance|powersave>\n"
 		"  chaos tune <key=val> [key2=val2 ...]\n");
 }
 
@@ -1087,8 +1209,18 @@ int main(int argc, char **argv)
 		usage();
 		return 1;
 	}
-	if (!strcmp(argv[1], "start"))
-		return cmd_start(argc >= 3 ? argv[2] : NULL);
+	if (!strcmp(argv[1], "start")) {
+		const char *prof = NULL;
+		bool legacy = false;
+
+		for (int i = 2; i < argc; i++) {
+			if (!strcmp(argv[i], "--legacy"))
+				legacy = true;
+			else if (!prof)
+				prof = argv[i];
+		}
+		return cmd_start(prof, legacy);
+	}
 	if (!strcmp(argv[1], "guard"))
 		return cmd_guard(argc - 2, argv + 2);
 	if (!strcmp(argv[1], "stop"))

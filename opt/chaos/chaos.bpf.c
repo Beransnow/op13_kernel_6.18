@@ -43,29 +43,63 @@ char _license[] SEC("license") = "GPL";
 #define SLICE_T3_NS		(2500000ULL)	/* 2.5 ms slice for Tier 3 background */
 #define DVFS_MIN_INTERVAL_NS	(250000ULL)	/* 250 us rate-limit gate on kfunc */
 
-/* Compile-time fallback defaults (mirrors PROFILE_BALANCED, v3.0 calibrated). */
+/* Weak vendor semantic sensor kfuncs (exported by Run #129+ 0026 patch). */
+extern u64 scx_bpf_chaos_task_hint(const struct task_struct *p) __ksym __weak;
+extern u64 scx_bpf_chaos_frame_hint(u32 cluster_id) __ksym __weak;
+
+/* Exact ColorOS bitmasks from sa_common.h & frame_group.c. */
+#define CHAOS_SA_LIGHT		(1U << 0)
+#define CHAOS_SA_HEAVY		(1U << 1)
+#define CHAOS_SA_ANIMATOR	(1U << 2)
+#define CHAOS_SA_LISTPICK	(1U << 3)
+#define CHAOS_SA_SWIFT		(1U << 14)
+#define CHAOS_SA_CRIT_MASK	(CHAOS_SA_LIGHT | CHAOS_SA_HEAVY | CHAOS_SA_ANIMATOR | \
+				 CHAOS_SA_LISTPICK | CHAOS_SA_SWIFT)
+#define CHAOS_SA_HEAVY_MASK	(CHAOS_SA_HEAVY | CHAOS_SA_ANIMATOR)
+
+#define CHAOS_IM_SF		(1U << 1)
+#define CHAOS_IM_RE		(1U << 3)
+#define CHAOS_IM_CAM		(1U << 5)
+#define CHAOS_IM_AUDIO		(1U << 6)
+#define CHAOS_IM_LAUNCHER	(1U << 8)
+#define CHAOS_IM_CRIT_MASK	(CHAOS_IM_SF | CHAOS_IM_RE | CHAOS_IM_CAM | \
+				 CHAOS_IM_AUDIO | CHAOS_IM_LAUNCHER)
+
+#define CHAOS_FBG_COMP		(1U << 3)
+#define CHAOS_FBG_GAME		(1U << 4)
+#define CHAOS_FBG_IME		(1U << 5)
+#define CHAOS_FBG_CRIT_MASK	(CHAOS_FBG_COMP | CHAOS_FBG_GAME | CHAOS_FBG_IME)
+
+/* frame_hint active_mask / pref_mask bits (enum FRAME_GROUP_ID: SF=2, GAME=3, IME=4). */
+#define CHAOS_FBG_GRP_SF	(1U << 2)
+#define CHAOS_FBG_GRP_GAME	(1U << 3)
+#define CHAOS_FBG_GRP_IME	(1U << 4)
+#define CHAOS_FBG_GRP_CRIT_MASK	(CHAOS_FBG_GRP_SF | CHAOS_FBG_GRP_GAME | CHAOS_FBG_GRP_IME)
+
+/* Compile-time fallback defaults (mirrors PROFILE_AUTO, v4.0 adaptive). */
 static const struct chaos_cfg default_cfg = {
-	.profile_id        = PROFILE_BALANCED,
-	.headroom_pct      = 110,
-	.c0_t0_floor       = 235,	/* ~810 MHz -> EM skips 748 to 960 MHz only on T0 */
+	.profile_id        = PROFILE_AUTO,
+	.headroom_pct      = 106,
+	.c0_t0_floor       = 0,		/* Whisper-cool idle; surges dynamically on active frame */
 	.c1_min_perf       = 0,
 	.c1_promote_util   = 760,
 	.c1_demote_util    = 520,
 	.c1_promote_uclamp = 560,
-	.c1_stay_ms        = 32,
+	.c1_stay_ms        = 28,
 	.t0_uclamp_min     = 128,
 	.t1_burst_us       = 1500,
 	.t3_uclamp_max     = 512,
-	.t3_perf_cap       = 580,
+	.t3_perf_cap       = 520,
 	.slice_t0_us       = 3000,
 	.slice_t2_us       = 5000,
 	.slice_c1_us       = 6000,
 	.crit_inherit_ms   = 8,
-	.pack_util_thresh  = 220,
+	.pack_util_thresh  = 240,
 	.pack_enable       = 1,
 	.c1_overflow_t0    = 1,
 	.dvfs_deadband     = 24,
 	.t3_cpuset_bg      = 1,
+	.use_vendor_hints  = 1,
 };
 
 UEI_DEFINE(uei);
@@ -85,6 +119,7 @@ struct task_ctx {
 	u64 run_avg_ns;			/* EWMA single execution burst */
 	u64 c1_enter_ts;		/* Anti-ping-pong timestamp for Prime stay */
 	u64 inherit_until_ts;		/* Deadline of 1-hop inherited Tier 0 boost */
+	u64 enq_ts;			/* Wakeup/enqueue timestamp for latency histogram */
 	u32 util_ewma;			/* System-normalized task util (0..1024) */
 	u32 cpumask_gen;		/* Matches hotplug_gen when cached flags valid */
 	u16 uclamp_min;			/* Cached effective uclamp_min (0..1024) */
@@ -94,7 +129,8 @@ struct task_ctx {
 	u8  t0_direct;			/* 1 = direct Tier 0 (eligible to grant 1-hop) */
 	u8  allows_c0;			/* Cached: allows all online C0 CPUs */
 	u8  allows_c1;			/* Cached: allows all online C1 CPUs */
-	u8  pad[3];
+	u8  vendor_hot;			/* Cached: ColorOS UX/IM/FBG critical task */
+	u8  pad[2];
 };
 
 struct cpu_ctx {
@@ -188,6 +224,36 @@ static __always_inline struct cpu_ctx *get_cctx(void)
 	u32 zero = 0;
 
 	return bpf_map_lookup_elem(&cpu_stor, &zero);
+}
+
+static __always_inline u64 read_vendor_task_hint(struct task_struct *p)
+{
+	if (bpf_ksym_exists(scx_bpf_chaos_task_hint))
+		return scx_bpf_chaos_task_hint(p);
+	return 0;
+}
+
+static __always_inline u64 read_vendor_frame_hint(u32 cluster_id)
+{
+	if (bpf_ksym_exists(scx_bpf_chaos_frame_hint))
+		return scx_bpf_chaos_frame_hint(cluster_id);
+	return 0;
+}
+
+static __always_inline void record_t0_latency(u64 lat_ns)
+{
+	if (lat_ns < 50000ULL)
+		stat_inc(STAT_LAT_LT50);
+	else if (lat_ns < 200000ULL)
+		stat_inc(STAT_LAT_LT200);
+	else if (lat_ns < 500000ULL)
+		stat_inc(STAT_LAT_LT500);
+	else if (lat_ns < 2000000ULL)
+		stat_inc(STAT_LAT_LT2M);
+	else if (lat_ns < 8000000ULL)
+		stat_inc(STAT_LAT_LT8M);
+	else
+		stat_inc(STAT_LAT_GE8M);
 }
 
 /*
@@ -444,14 +510,38 @@ static __always_inline void cctx_account_busy(struct cpu_ctx *cctx, s32 cpu,
 static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 					   struct cpu_ctx *cctx, u64 now,
 					   u32 task_util, u32 umin, u32 umax,
-					   u8 tier)
+					   u8 tier, bool vendor_hot)
 {
 	u32 cpu_util = cctx ? cctx->util_ewma : 0;
 	u32 demand = task_util > cpu_util ? task_util : cpu_util;
+	u32 headroom = c->headroom_pct;
+	u32 c0_floor = c->c0_t0_floor;
 	u32 target;
 
+	/*
+	 * PROFILE_AUTO adaptive surge: whisper-cool at calm idle, surges when
+	 * ColorOS reports active SF/GAME/IME frame pressure.
+	 */
+	if (c->profile_id == PROFILE_AUTO && c->use_vendor_hints) {
+		u64 fhint = read_vendor_frame_hint(0xffffffffU);
+		u32 factive = (u32)((fhint >> 16) & 0xffffU);
+		u32 fputil = (u32)(fhint & 0xffffU);
+
+		/*
+		 * Gate strictly on real policy_util (>=120): SF/RenderEngine
+		 * stay listed in frame_boost_groups[] even on a static screen.
+		 */
+		if ((factive & CHAOS_FBG_GRP_CRIT_MASK) && fputil >= 120) {
+			if (headroom < 116)
+				headroom = 116;
+			if (tier == TIER_INTERACTIVE && c0_floor < 235)
+				c0_floor = 235;
+			stat_inc(STAT_FRAME_BOOST_HIT);
+		}
+	}
+
 	/* Single-layer configurable headroom (cpufreq_chaos has no second 1.25x). */
-	demand = (demand * c->headroom_pct) / 100U;
+	demand = (demand * headroom) / 100U;
 
 	if (umin > demand)
 		demand = umin;
@@ -465,8 +555,8 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 	 */
 	if (is_c0_cpu(cpu)) {
 		target = (demand * 1255U) >> 10;
-		if (tier == TIER_INTERACTIVE && target < c->c0_t0_floor)
-			target = c->c0_t0_floor;
+		if (tier == TIER_INTERACTIVE && c0_floor > 0 && target < c0_floor)
+			target = c0_floor;
 		if (tier == TIER_BACKGROUND && c->t3_perf_cap > 0 && target > c->t3_perf_cap)
 			target = c->t3_perf_cap;
 	} else {
@@ -533,13 +623,29 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 	u8 tier = TIER_NORMAL;
 	bool direct_t0 = false;
 	bool want_c1 = false;
+	bool vendor_crit = false;
+	bool vendor_heavy = false;
 
 	read_task_hints(p, &umin, &umax, &lat_sens);
 	*out_umin = umin;
 	*out_umax = umax;
 
-	/* Tier 3: Background / throttled (unless explicitly boosted via uclamp_min). */
-	if (umin < c->t0_uclamp_min &&
+	if (c->use_vendor_hints && !is_kthread) {
+		u64 thint = read_vendor_task_hint(p);
+		u32 ux = (u32)(thint & 0xffffffffULL);
+		u32 im = (u32)((thint >> 32) & 0xffffULL);
+		u32 fbg_st = (u32)((thint >> 48) & 0xffULL);
+
+		if ((ux & CHAOS_SA_CRIT_MASK) || (im & CHAOS_IM_CRIT_MASK) ||
+		    (fbg_st & CHAOS_FBG_CRIT_MASK))
+			vendor_crit = true;
+		if ((ux & CHAOS_SA_HEAVY_MASK) ||
+		    (fbg_st & (CHAOS_FBG_COMP | CHAOS_FBG_GAME)))
+			vendor_heavy = true;
+	}
+
+	/* Tier 3: Background / throttled (unless boosted by uclamp or ColorOS UX/FBG). */
+	if (umin < c->t0_uclamp_min && !vendor_crit &&
 	    (umax <= c->t3_uclamp_max || nice >= 10 ||
 	     policy == CHAOS_SCHED_BATCH || policy == CHAOS_SCHED_IDLE ||
 	     (c->t3_cpuset_bg && !is_kthread && !lat_sens && umin == 0 &&
@@ -557,6 +663,9 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 		} else if ((!is_kthread && nice <= -4) || (is_kthread && nice <= -10)) {
 			direct_t0 = true;
 			stat_inc(STAT_T0_NICE);
+		} else if (vendor_crit) {
+			direct_t0 = true;
+			stat_inc(STAT_T0_VENDOR);
 		}
 
 		if (direct_t0) {
@@ -595,7 +704,18 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 	 * with utilization-aware anti-ping-pong hysteresis (never glue idle tasks!).
 	 */
 	if (tier != TIER_BACKGROUND && tctx && task_allows_all_c1(p, tctx)) {
-		if (umin >= c->c1_promote_uclamp || tctx->util_ewma >= c->c1_promote_util) {
+		u32 promo_util = c->c1_promote_util;
+
+		if (vendor_heavy && c->use_vendor_hints) {
+			u64 fhint1 = read_vendor_frame_hint(1);
+			u32 fpref1 = (u32)((fhint1 >> 32) & 0xffffU);
+
+			if (fpref1 & (CHAOS_FBG_GRP_SF | CHAOS_FBG_GRP_GAME)) {
+				promo_util = promo_util > 120 ? promo_util - 120 : 0;
+				stat_inc(STAT_FRAME_BOOST_HIT);
+			}
+		}
+		if (umin >= c->c1_promote_uclamp || tctx->util_ewma >= promo_util) {
 			want_c1 = true;
 		} else if (tctx->last_cluster == 1 &&
 			   tctx->util_ewma >= (c->c1_demote_util >> 1)) {
@@ -610,6 +730,7 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 	if (tctx) {
 		tctx->tier = tier;
 		tctx->t0_direct = direct_t0 ? 1 : 0;
+		tctx->vendor_hot = vendor_crit ? 1 : 0;
 		tctx->uclamp_min = (u16)umin;
 		tctx->uclamp_max = (u16)umax;
 	}
@@ -778,6 +899,8 @@ s32 BPF_STRUCT_OPS(chaos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wa
 	scx_bpf_put_cpumask(idle_mask);
 
 	if (cpu >= 0) {
+		if (tctx)
+			tctx->enq_ts = now;
 		stat_inc(STAT_LOCAL_FAST);
 		stat_inc_tier(tier);
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL,
@@ -831,6 +954,8 @@ void BPF_STRUCT_OPS(chaos_enqueue, struct task_struct *p, u64 enq_flags)
 
 	eval_task(p, tctx, c, now, (enq_flags & SCX_ENQ_WAKEUP) != 0,
 		  &tier, &want_c1, &umin, &umax);
+	if (tctx)
+		tctx->enq_ts = now;
 	stat_inc_tier(tier);
 
 	/*
@@ -960,13 +1085,29 @@ void BPF_STRUCT_OPS(chaos_dispatch, s32 cpu, struct task_struct *prev)
 		}
 		/*
 		 * Work-steal C0 normal tasks when C0 is saturated so heavy
-		 * multi-core workloads always scale across all 8 cores
-		 * (powersave waits for >= 2 queued to keep light bursts on C0).
+		 * multi-core workloads scale across all 8 cores without waking
+		 * C1 on single-task idle blips in AUTO/powersave modes.
 		 */
-		if (scx_bpf_dsq_nr_queued(DSQ_C0_NORM) > (get_cfg()->c1_overflow_t0 ? 0 : 1) &&
-		    scx_bpf_dsq_move_to_local(DSQ_C0_NORM)) {
-			stat_inc(STAT_C1_STEAL);
-			return;
+		{
+			const struct chaos_cfg *c = get_cfg();
+			s32 steal_min = 1;
+
+			if (c->profile_id == PROFILE_AUTO) {
+				if (c->use_vendor_hints) {
+					u64 fhint1 = read_vendor_frame_hint(1);
+					u32 fpref1 = (u32)((fhint1 >> 32) & 0xffffU);
+
+					if (fpref1 & CHAOS_FBG_GRP_CRIT_MASK)
+						steal_min = 0;
+				}
+			} else if (c->c1_overflow_t0) {
+				steal_min = 0;
+			}
+			if (scx_bpf_dsq_nr_queued(DSQ_C0_NORM) > steal_min &&
+			    scx_bpf_dsq_move_to_local(DSQ_C0_NORM)) {
+				stat_inc(STAT_C1_STEAL);
+				return;
+			}
 		}
 		/* Watchdog safety: drain narrow BG tasks only if explicitly pinned to C1. */
 		if (scx_bpf_dsq_nr_queued(DSQ_FALLBACK_BG) > 0 &&
@@ -1040,11 +1181,11 @@ void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 		if (!cctx->is_busy && cctx->last_idle_ts && now > cctx->last_idle_ts) {
 			u64 idle_ns = now - cctx->last_idle_ts;
 
-			if (idle_ns >= UTIL_WINDOW_NS * 4)
+			if (idle_ns >= UTIL_WINDOW_NS * 2)
 				cctx->util_ewma = 0;
-			else if (idle_ns >= UTIL_WINDOW_NS * 2)
-				cctx->util_ewma >>= 2;
 			else if (idle_ns >= UTIL_WINDOW_NS)
+				cctx->util_ewma >>= 2;
+			else if (idle_ns >= (UTIL_WINDOW_NS >> 1))
 				cctx->util_ewma >>= 1;
 
 			if (cctx->win_start_ns && now > cctx->win_start_ns &&
@@ -1099,9 +1240,15 @@ void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 				tctx->win_busy_ns = 0;
 			}
 		}
-		update_cpuperf(cpu, c, cctx, now, tctx->util_ewma, umin, umax, tctx->tier);
+		if (tctx->enq_ts && now > tctx->enq_ts) {
+			if (tctx->tier == TIER_INTERACTIVE)
+				record_t0_latency(now - tctx->enq_ts);
+			tctx->enq_ts = 0;
+		}
+		update_cpuperf(cpu, c, cctx, now, tctx->util_ewma, umin, umax,
+			       tctx->tier, tctx->vendor_hot != 0);
 	} else {
-		update_cpuperf(cpu, c, cctx, now, 160, umin, umax, TIER_NORMAL);
+		update_cpuperf(cpu, c, cctx, now, 64, umin, umax, TIER_NORMAL, false);
 	}
 }
 
@@ -1206,13 +1353,39 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 	if (sat > cluster_cap)
 		sat = cluster_cap;
 
-	cctx_account_busy(cctx, cpu, now, false, true);
+	u64 run_ns = (tctx && tctx->last_run_ts && now > tctx->last_run_ts)
+		     ? (now - tctx->last_run_ts) : 0;
+	u64 c_elapsed = (cctx && cctx->win_start_ns && now > cctx->win_start_ns)
+			? (now - cctx->win_start_ns) : 0;
+	u64 c_busy_est = cctx ? cctx->busy_ns : 0;
+	bool cpu_hot;
+	bool sustained;
+
+	if (cctx && cctx->is_busy && cctx->last_busy_ts && now > cctx->last_busy_ts) {
+		u64 d = now - cctx->last_busy_ts;
+
+		if (d > MAX_DUR_CLAMP_NS)
+			d = MAX_DUR_CLAMP_NS;
+		c_busy_est += d;
+	}
+	/*
+	 * Calm-idle immune yet pipe/IPC responsive: ramp on tick when EITHER
+	 * the current task ran >=2.5 ms uninterrupted OR the CPU duty cycle
+	 * over the last >=4 ms is >=75% busy (e.g. dd|sha256sum, binder, render).
+	 */
+	cpu_hot = c_elapsed >= 4000000ULL && (c_busy_est * 100ULL >= c_elapsed * 75ULL);
+	sustained = run_ns >= 2500000ULL || cpu_hot;
+
+	cctx_account_busy(cctx, cpu, now, false, sustained);
+
+	if (cctx && cpu_hot && sat > cctx->util_ewma)
+		cctx->util_ewma = (cctx->util_ewma + sat) >> 1;
 
 	if (tctx) {
-		/* Sustained runnable tick: smooth exponential ramp-up from low OPP. */
-		if (sat > tctx->util_ewma)
+		if (sustained && sat > tctx->util_ewma)
 			tctx->util_ewma = (tctx->util_ewma + sat) >> 1;
-		update_cpuperf(cpu, c, cctx, now, tctx->util_ewma, umin, umax, tctx->tier);
+		update_cpuperf(cpu, c, cctx, now, tctx->util_ewma, umin, umax,
+			       tctx->tier, tctx->vendor_hot != 0);
 	}
 }
 

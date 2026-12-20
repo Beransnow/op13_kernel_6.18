@@ -37,6 +37,7 @@ enum chaos_profile_id {
 	PROFILE_PERFORMANCE = 1,
 	PROFILE_POWERSAVE   = 2,
 	PROFILE_CUSTOM      = 3,
+	PROFILE_AUTO        = 4,	/* Single adaptive brain (sensor-driven) */
 };
 
 /* Custom user DSQ IDs. */
@@ -73,6 +74,7 @@ struct chaos_cfg {
 	__u32 c1_overflow_t0;		/* 1 = allow Tier 0 overflow to idle C1 when C0 busy */
 	__u32 dvfs_deadband;		/* Skip scx_bpf_cpuperf_set if |delta| < deadband */
 	__u32 t3_cpuset_bg;		/* 1 = treat non-kthread !ls C0-only cpuset tasks as T3 */
+	__u32 use_vendor_hints;		/* 1 = consume ColorOS task/frame sensor bridge kfuncs */
 };
 
 /* Per-CPU telemetry counters (BPF_MAP_TYPE_PERCPU_ARRAY, pinned at /sys/fs/bpf/chaos/stats). */
@@ -87,6 +89,8 @@ enum chaos_stat_idx {
 	STAT_T0_LATSENS,	/* T0 reason: latency_sensitive && (umin > 0 || nice < 0) */
 	STAT_T0_NICE,		/* T0 reason: static nice <= -4 (kthread <= -10) */
 	STAT_T0_INHERIT,	/* T0 reason: active 1-hop wakeup inheritance */
+	STAT_T0_VENDOR,		/* T0 reason: ColorOS UX/IM/FBG semantic hint */
+	STAT_FRAME_BOOST_HIT,	/* Active frame_group hint triggered boost/C1 promo */
 	STAT_ENQ_C0_CRIT,
 	STAT_ENQ_C0_NORM,
 	STAT_ENQ_C0_BG,
@@ -104,6 +108,12 @@ enum chaos_stat_idx {
 	STAT_RT_PREEMPT,	/* cpu_release() invoked by RT/DL/STOP preemption */
 	STAT_RT_REENQ,		/* Tasks flushed from local DSQ on cpu_release() */
 	STAT_YIELD,		/* Task yielded slice cleanly */
+	STAT_LAT_LT50,		/* Interactive wakeup->run < 50 us */
+	STAT_LAT_LT200,		/* 50..200 us */
+	STAT_LAT_LT500,		/* 200..500 us */
+	STAT_LAT_LT2M,		/* 500..2000 us */
+	STAT_LAT_LT8M,		/* 2..8 ms */
+	STAT_LAT_GE8M,		/* >= 8 ms */
 	STAT_NR,
 };
 

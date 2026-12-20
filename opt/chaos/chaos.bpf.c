@@ -41,7 +41,9 @@ char _license[] SEC("license") = "GPL";
 #define VTIME_T1_CREDIT_NS	(1000000ULL)	/* 1.0 ms priority lead for Tier 1 bursts */
 #define SLICE_T1_NS		(3500000ULL)	/* 3.5 ms slice for Tier 1 short bursts */
 #define SLICE_T3_NS		(2500000ULL)	/* 2.5 ms slice for Tier 3 background */
-#define DVFS_MIN_INTERVAL_NS	(250000ULL)	/* 250 us rate-limit gate on kfunc */
+#define DVFS_MIN_INTERVAL_NS	(250000ULL)	/* 250 us fast upward ramp gate */
+#define DVFS_DOWN_INTERVAL_NS	(2000000ULL)	/* 2 ms downward non-zero gate (down_rate_limit=4ms) */
+#define TASK_HINTS_TTL_NS	(250000ULL)	/* 250 us select_cpu->enqueue tg hint dedup */
 #define VENDOR_THINT_TTL_NS	(4000000ULL)	/* 4 ms per-task vendor hint cache */
 #define VENDOR_FHINT_TTL_NS	(1000000ULL)	/* 1 ms per-CPU vendor frame hint cache */
 
@@ -124,6 +126,7 @@ struct task_ctx {
 	u64 enq_ts;			/* Wakeup/enqueue timestamp for latency histogram */
 	u64 vendor_thint;		/* Cached scx_bpf_chaos_task_hint(p) */
 	u64 vendor_thint_ts;		/* Timestamp of last vendor task hint read */
+	u64 hints_ts;			/* Timestamp of last tg uclamp/lat_sens read */
 	u32 util_ewma;			/* System-normalized task util (0..1024) */
 	u32 cpumask_gen;		/* Matches hotplug_gen when cached flags valid */
 	u16 uclamp_min;			/* Cached effective uclamp_min (0..1024) */
@@ -134,7 +137,8 @@ struct task_ctx {
 	u8  allows_c0;			/* Cached: allows all online C0 CPUs */
 	u8  allows_c1;			/* Cached: allows all online C1 CPUs */
 	u8  vendor_hot;			/* Cached: ColorOS UX/IM/FBG critical task */
-	u8  pad[2];
+	u8  lat_sens;			/* Cached: task_group latency_sensitive flag */
+	u8  pad[1];
 };
 
 struct cpu_ctx {
@@ -325,12 +329,34 @@ static __always_inline u32 cpu_cap_cur(s32 cpu)
  * into one load insn (which the BPF verifier rejects).
  */
 static __always_inline void read_task_hints(struct task_struct *p,
+					    struct task_ctx *tctx, u64 now,
 					    u32 *out_umin, u32 *out_umax,
 					    bool *out_lat_sens)
 {
 	u32 umin, umax = 1024;
 	u32 tg_min = 0, tg_max = 0;
 	bool lat_sens = false;
+
+	/*
+	 * Fast path: reuse cached tg uclamp/lat_sens within 2 ms (eliminates
+	 * duplicate bpf_probe_read_kernel across select_cpu -> enqueue pairs),
+	 * while still honoring instant per-task active uclamp overrides.
+	 */
+	if (tctx && tctx->hints_ts && now >= tctx->hints_ts &&
+	    (now - tctx->hints_ts) < TASK_HINTS_TTL_NS) {
+		umin = p->uclamp[0].active ? p->uclamp[0].value : tctx->uclamp_min;
+		umax = p->uclamp[1].active ? p->uclamp[1].value
+					   : (tctx->uclamp_max ? tctx->uclamp_max : 1024);
+		if (umin > 1024)
+			umin = 1024;
+		if (umax == 0 || umax > 1024)
+			umax = 1024;
+		*out_umin = umin;
+		*out_umax = umax;
+		*out_lat_sens = tctx->lat_sens != 0;
+		return;
+	}
+
 	struct task_group *tg = BPF_CORE_READ(p, sched_task_group);
 
 	if (tg) {
@@ -381,6 +407,10 @@ static __always_inline void read_task_hints(struct task_struct *p,
 	if (umax == 0 || umax > 1024)
 		umax = 1024;
 
+	if (tctx) {
+		tctx->lat_sens = lat_sens ? 1 : 0;
+		tctx->hints_ts = now;
+	}
 	*out_umin = umin;
 	*out_umax = umax;
 	*out_lat_sens = lat_sens;
@@ -625,10 +655,13 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 		}
 		if (target != 0 && target != SCX_CPUPERF_ONE &&
 		    target <= prev + 128 &&
-		    cctx->last_perf_ts && now > cctx->last_perf_ts &&
-		    (now - cctx->last_perf_ts) < DVFS_MIN_INTERVAL_NS) {
-			stat_inc(STAT_DVFS_RATELIMIT);
-			return;
+		    cctx->last_perf_ts && now > cctx->last_perf_ts) {
+			u64 min_iv = target < prev ? DVFS_DOWN_INTERVAL_NS
+						   : DVFS_MIN_INTERVAL_NS;
+			if ((now - cctx->last_perf_ts) < min_iv) {
+				stat_inc(STAT_DVFS_RATELIMIT);
+				return;
+			}
 		}
 		cctx->last_perf = target;
 		cctx->last_perf_ts = now;
@@ -671,7 +704,7 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 	bool vendor_crit = false;
 	bool vendor_heavy = false;
 
-	read_task_hints(p, &umin, &umax, &lat_sens);
+	read_task_hints(p, tctx, now, &umin, &umax, &lat_sens);
 	*out_umin = umin;
 	*out_umax = umax;
 
@@ -864,9 +897,11 @@ s32 BPF_STRUCT_OPS(chaos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wa
 		return prev_cpu;
 	}
 
+	u32 rt_busy = __sync_fetch_and_add(&rt_busy_mask, 0);
+
 	if (want_c1) {
-		/* Prefer prev_cpu if already on C1 (keeps L1d + 12 MiB L2 hot). */
-		if (is_c1_cpu(prev_cpu) &&
+		/* Prefer prev_cpu if already on C1 and not RT-preempted (keeps L1d + 12 MiB L2 hot). */
+		if (is_c1_cpu(prev_cpu) && !(rt_busy & (1U << (prev_cpu & 7))) &&
 		    bpf_cpumask_test_cpu(prev_cpu, idle_mask) &&
 		    bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
 		    scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
@@ -912,7 +947,7 @@ s32 BPF_STRUCT_OPS(chaos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wa
 			}
 		}
 
-		if (cpu < 0 && is_c0_cpu(prev_cpu) &&
+		if (cpu < 0 && is_c0_cpu(prev_cpu) && !(rt_busy & (1U << (prev_cpu & 7))) &&
 		    bpf_cpumask_test_cpu(prev_cpu, idle_mask) &&
 		    bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
 		    scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {

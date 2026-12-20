@@ -134,6 +134,31 @@ static const struct conflict_knob conflict_knobs[] = {
 		CHAOS_GOV_P6_PATH,
 		NULL, "walt", false, true,
 	},
+	/*
+	 * Single authoritative DVFS rate limiter lives in chaos.bpf.c (250us up /
+	 * 4ms non-zero down, exempting target=0 idle drops). Zeroing cpufreq_chaos
+	 * duplicate limits prevents NOHZ-idle Fmax latching on both C0 and C1.
+	 */
+	{
+		"chaos_up0",
+		"/sys/devices/system/cpu/cpufreq/policy0/chaos/up_rate_limit_us",
+		"0", "500", false, true,
+	},
+	{
+		"chaos_dn0",
+		"/sys/devices/system/cpu/cpufreq/policy0/chaos/down_rate_limit_us",
+		"0", "4000", false, true,
+	},
+	{
+		"chaos_up6",
+		"/sys/devices/system/cpu/cpufreq/policy6/chaos/up_rate_limit_us",
+		"0", "500", false, true,
+	},
+	{
+		"chaos_dn6",
+		"/sys/devices/system/cpu/cpufreq/policy6/chaos/down_rate_limit_us",
+		"0", "4000", false, true,
+	},
 };
 
 #define NR_CONFLICT_KNOBS (sizeof(conflict_knobs) / sizeof(conflict_knobs[0]))
@@ -562,11 +587,27 @@ static const char *isolate_oppo_conflicts(bool gov_only, size_t *touched_out)
 	save_conflict_originals(gov_only);
 	for (size_t i = 0; i < NR_CONFLICT_KNOBS; i++) {
 		const struct conflict_knob *k = &conflict_knobs[i];
-		const char *want = k->is_gov ? gov : k->target;
+		const char *want = k->target ? k->target : gov;
 
 		if (gov_only && !k->is_gov)
 			continue;
-		write_sysfs(k->path, want);
+		if (strncmp(k->tag, "chaos_", 6) == 0) {
+			if (strcmp(gov, "chaos") != 0)
+				continue;
+			/* Save policy{0,6}/chaos tunables only after gov=chaos creates them. */
+			char raw[128], norm[128], bpath[128];
+
+			orig_file_path(k->tag, bpath, sizeof(bpath));
+			if (access(bpath, F_OK) != 0 &&
+			    read_sysfs(k->path, raw, sizeof(raw)) == 0 && raw[0]) {
+				normalize_knob_val(raw, norm, sizeof(norm));
+				if (norm[0])
+					write_text_file(bpath, norm);
+			}
+			write_sysfs(k->path, want);
+		} else {
+			write_sysfs(k->path, want);
+		}
 		touched++;
 		if (k->drain_after)
 			usleep(80000);
@@ -607,9 +648,11 @@ static int enforce_conflicts_once(const char *gov, bool gov_only, unsigned long 
 
 	for (size_t i = 0; i < NR_CONFLICT_KNOBS; i++) {
 		const struct conflict_knob *k = &conflict_knobs[i];
-		const char *want = k->is_gov ? gov : k->target;
+		const char *want = k->target ? k->target : gov;
 
 		if (gov_only && !k->is_gov)
+			continue;
+		if (!strncmp(k->tag, "chaos_", 6) && strcmp(gov, "chaos") != 0)
 			continue;
 		if (read_sysfs(k->path, raw, sizeof(raw)) != 0)
 			continue;

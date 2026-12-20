@@ -62,5 +62,6 @@ EXTRA_LFLAGS=()
 	"$DIR/chaos.c" "$OUT/libbpf/libbpf.a" \
 	-lelf -lz -lzstd -static -o "$OUT/chaos"
 
+/usr/lib/llvm-22/bin/llvm-strip --strip-all "$OUT/chaos"
 ls -lh "$OUT/chaos"
 echo "[chaos] OK: $OUT/chaos"

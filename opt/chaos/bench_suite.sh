@@ -123,6 +123,13 @@ if [ -d /sys/devices/system/cpu/cpufreq/policy0/chaos ]; then
 	echo "chaos_g : p0 up=$(read_val /sys/devices/system/cpu/cpufreq/policy0/chaos/up_rate_limit_us)us down=$(read_val /sys/devices/system/cpu/cpufreq/policy0/chaos/down_rate_limit_us)us skip_ineff=$(read_val /sys/devices/system/cpu/cpufreq/policy0/chaos/skip_ineff_opp)"
 fi
 echo "battery : status=$(read_val /sys/class/power_supply/battery/status) cap=$(read_val /sys/class/power_supply/battery/capacity)% temp=$(read_val /sys/class/power_supply/battery/temp)"
+WAKE_STATE=$(dumpsys power 2>/dev/null | grep -m 1 "mWakefulness=" | sed 's/.*mWakefulness=//' || echo "unknown")
+P0_MAX=$(read_val /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq)
+P6_MAX=$(read_val /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq)
+echo "display : wakefulness=$WAKE_STATE p0_max=$P0_MAX p6_max=$P6_MAX"
+if [ "$WAKE_STATE" != "Awake" ]; then
+	echo "  WARN: screen is NOT Awake ($WAKE_STATE); ColorOS caps max_freq and disables launcher rendering!"
+fi
 if [ "$(read_val /sys/kernel/sched_ext/state)" = "enabled" ] && [ -x "$CHAOS_BIN" ]; then
 	echo "--- pre-bench chaos status ---"
 	"$CHAOS_BIN" status || true
@@ -137,6 +144,14 @@ fi
 
 cp /sys/devices/system/cpu/cpufreq/policy0/stats/time_in_state "$TMP_DIR/p0_pre1" 2>/dev/null || true
 cp /sys/devices/system/cpu/cpufreq/policy6/stats/time_in_state "$TMP_DIR/p6_pre1" 2>/dev/null || true
+
+CELL_MULT=1
+if [ -r /sys/class/oplus_chg/battery/battery_log_content ]; then
+	# OnePlus 13 uses a 2S dual-cell series pack: voltage_now reports single-cell
+	# (~4.3 V) while current_now reports series loop current (mA), so true pack
+	# power = (vbat_max + vbat_min) * ibat ~= 2 * voltage_now * current_now.
+	CELL_MULT=2
+fi
 
 SUM_MW=0
 MIN_MW=999999
@@ -159,7 +174,7 @@ while [ "$i" -lt 15 ]; do
 		else
 			MV="$ABS_VOL"
 		fi
-		MW=$(( MA * MV / 1000 ))
+		MW=$(( MA * MV * CELL_MULT / 1000 ))
 		SUM_MW=$(( SUM_MW + MW ))
 		if [ "$MW" -lt "$MIN_MW" ]; then MIN_MW="$MW"; fi
 		if [ "$MW" -gt "$MAX_MW" ]; then MAX_MW="$MW"; fi
@@ -174,7 +189,7 @@ cp /sys/devices/system/cpu/cpufreq/policy6/stats/time_in_state "$TMP_DIR/p6_post
 
 if [ "$SAMPLES" -gt 0 ]; then
 	AVG_MW=$(( SUM_MW / SAMPLES ))
-	echo "  power_15s: samples=$SAMPLES avg=${AVG_MW}mW min=${MIN_MW}mW max=${MAX_MW}mW"
+	echo "  power_15s: samples=$SAMPLES cell_mult=${CELL_MULT}x avg=${AVG_MW}mW min=${MIN_MW}mW max=${MAX_MW}mW"
 else
 	echo "  power_15s: battery sysfs unavailable"
 fi

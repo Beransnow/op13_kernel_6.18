@@ -135,24 +135,15 @@ static const struct conflict_knob conflict_knobs[] = {
 		NULL, "walt", false, true,
 	},
 	/*
-	 * Single authoritative DVFS rate limiter lives in chaos.bpf.c (250us up /
-	 * 4ms non-zero down, exempting target=0 idle drops). Zeroing cpufreq_chaos
-	 * duplicate limits prevents NOHZ-idle Fmax latching on both C0 and C1.
+	 * Zero cpufreq_chaos down_rate_limit_us ONLY (keep up_rate_limit_us at
+	 * stock 500 us for cluster-level upward coalescing across all 6 C0 cores).
+	 * With down_delay_ns=0, idle drops are NEVER blocked (zero NOHZ Fmax latch),
+	 * while chaos.bpf.c + 1.5ms/8ms bpf_timer acts as the sole downward limiter.
 	 */
-	{
-		"chaos_up0",
-		"/sys/devices/system/cpu/cpufreq/policy0/chaos/up_rate_limit_us",
-		"0", "500", false, true,
-	},
 	{
 		"chaos_dn0",
 		"/sys/devices/system/cpu/cpufreq/policy0/chaos/down_rate_limit_us",
 		"0", "4000", false, true,
-	},
-	{
-		"chaos_up6",
-		"/sys/devices/system/cpu/cpufreq/policy6/chaos/up_rate_limit_us",
-		"0", "500", false, true,
 	},
 	{
 		"chaos_dn6",
@@ -204,6 +195,8 @@ static const char *const stat_names[STAT_NR] = {
 	[STAT_WAKE_SYNC_HIT]   = "wake_sync_hit",
 	[STAT_DVFS_IDLE_DEFER] = "dvfs_idle_defer",
 	[STAT_DVFS_TIMER_DROP] = "dvfs_timer_drop",
+	[STAT_C1_ANTI_PILEUP]  = "c1_anti_pileup",
+	[STAT_GAME_BOOST_HIT]  = "game_boost_hit",
 };
 
 static const struct chaos_cfg preset_auto = {
@@ -226,7 +219,7 @@ static const struct chaos_cfg preset_auto = {
 	.pack_util_thresh  = 240,
 	.pack_enable       = 1,
 	.c1_overflow_t0    = 1,
-	.dvfs_deadband     = 24,
+	.dvfs_deadband     = 36,
 	.t3_cpuset_bg      = 1,
 	.use_vendor_hints  = 1,
 };

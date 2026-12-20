@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Boot-time one-shot launcher for Chaos sched_ext (v5.0, zero-daemon native-gated)
+# Boot-time one-shot launcher for Chaos sched_ext (v5.3, zero-daemon native-gated)
 # with 2-fail bootloop protection back to stock walt.
 MODDIR=${0%/*}
 BIN="$MODDIR/bin/chaos"

@@ -1,6 +1,6 @@
 id=chaos_sched
 name=Chaos sched_ext
-version=v5.0
-versionCode=500
+version=v5.3
+versionCode=530
 author=whats_up
-description=Native-gated SM8750 sched_ext scheduler (v5.0) with ColorOS sensor bridge, 1:1 chaos cpufreq governor, 1.5ms bpf_timer micro-idle DVFS coalescing, O(1) bitmask placement, zero-contention pinned local dispatch, and bootloop-safe rollback to walt.
+description=Native-gated SM8750 sched_ext scheduler (v5.3) with ColorOS sensor bridge, 1:1 chaos governor, Dekker O(1) DSQ bypass, starvation-free WAKE_SYNC, GAME frame synergy, top-app launch boost, and bootloop-safe rollback to walt.

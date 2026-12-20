@@ -138,7 +138,7 @@ static const struct conflict_knob conflict_knobs[] = {
 	 * Zero cpufreq_chaos down_rate_limit_us ONLY (keep up_rate_limit_us at
 	 * stock 500 us for cluster-level upward coalescing across all 6 C0 cores).
 	 * With down_delay_ns=0, idle drops are NEVER blocked (zero NOHZ Fmax latch),
-	 * while chaos.bpf.c + 1.5ms/8ms bpf_timer acts as the sole downward limiter.
+	 * while chaos.bpf.c acts as the sole busy downward rate limiter.
 	 */
 	{
 		"chaos_dn0",
@@ -193,8 +193,6 @@ static const char *const stat_names[STAT_NR] = {
 	[STAT_T0_PREEMPT]      = "t0_preempt",
 	[STAT_PINNED_LOCAL]    = "pinned_local_fast",
 	[STAT_WAKE_SYNC_HIT]   = "wake_sync_hit",
-	[STAT_DVFS_IDLE_DEFER] = "dvfs_idle_defer",
-	[STAT_DVFS_TIMER_DROP] = "dvfs_timer_drop",
 	[STAT_C1_ANTI_PILEUP]  = "c1_anti_pileup",
 	[STAT_GAME_BOOST_HIT]  = "game_boost_hit",
 };
@@ -830,8 +828,8 @@ static int cmd_start(const char *prof_arg, bool force_legacy)
 	bpf_map__pin(skel->maps.stats, CHAOS_PIN_STATS);
 	unlink(CHAOS_PIN_CFG);
 	bpf_map__pin(skel->maps.cfg, CHAOS_PIN_CFG);
-	unlink(CHAOS_PIN_TIMER);
-	bpf_map__pin(skel->maps.drop_timer_map, CHAOS_PIN_TIMER);
+	/* Clean up any legacy timer pin left by v5.0-v5.3. */
+	unlink("/sys/fs/bpf/chaos/timer");
 
 	bpf_link__destroy(link);
 	chaos_bpf__destroy(skel);
@@ -851,7 +849,7 @@ static int stop_internal(bool quiet)
 	unlink(CHAOS_PIN_LINK);
 	unlink(CHAOS_PIN_STATS);
 	unlink(CHAOS_PIN_CFG);
-	unlink(CHAOS_PIN_TIMER);
+	unlink("/sys/fs/bpf/chaos/timer");
 	rmdir(CHAOS_PIN_DIR);
 
 	if (wait_sched_ext_disabled() != 0) {
@@ -1197,14 +1195,12 @@ static int cmd_status(void)
 		       100.0 * (double)sums[STAT_TIER3] / (double)t_tot);
 	}
 	unsigned long long d_tot = sums[STAT_DVFS_SET] + sums[STAT_DVFS_SKIP] +
-				   sums[STAT_DVFS_RATELIMIT] + sums[STAT_DVFS_IDLE_DEFER];
+				   sums[STAT_DVFS_RATELIMIT];
 	if (d_tot > 0) {
-		printf("  dvfs_saved             %.1f%% (deadband=%.1f%% ratelimit=%.1f%% idle_defer=%.1f%%)\n",
-		       100.0 * (double)(sums[STAT_DVFS_SKIP] + sums[STAT_DVFS_RATELIMIT] +
-					sums[STAT_DVFS_IDLE_DEFER]) / (double)d_tot,
+		printf("  dvfs_saved             %.1f%% (deadband=%.1f%% ratelimit=%.1f%%)\n",
+		       100.0 * (double)(sums[STAT_DVFS_SKIP] + sums[STAT_DVFS_RATELIMIT]) / (double)d_tot,
 		       100.0 * (double)sums[STAT_DVFS_SKIP] / (double)d_tot,
-		       100.0 * (double)sums[STAT_DVFS_RATELIMIT] / (double)d_tot,
-		       100.0 * (double)sums[STAT_DVFS_IDLE_DEFER] / (double)d_tot);
+		       100.0 * (double)sums[STAT_DVFS_RATELIMIT] / (double)d_tot);
 	}
 	unsigned long long l_tot = sums[STAT_LAT_LT50] + sums[STAT_LAT_LT200] +
 				   sums[STAT_LAT_LT500] + sums[STAT_LAT_LT2M] +

@@ -43,6 +43,7 @@ char _license[] SEC("license") = "GPL";
 #define SLICE_T3_NS		(2500000ULL)	/* 2.5 ms slice for Tier 3 background */
 #define DVFS_MIN_INTERVAL_NS	(250000ULL)	/* 250 us fast upward ramp gate */
 #define DVFS_DOWN_INTERVAL_NS	(2000000ULL)	/* 2 ms downward non-zero gate (down_rate_limit=4ms) */
+#define EVAL_DEDUP_TTL_NS	(50000ULL)	/* 50 us select_cpu->enqueue eval_task dedup */
 #define TASK_HINTS_TTL_NS	(250000ULL)	/* 250 us select_cpu->enqueue tg hint dedup */
 #define VENDOR_THINT_TTL_NS	(4000000ULL)	/* 4 ms per-task vendor hint cache */
 #define VENDOR_FHINT_TTL_NS	(1000000ULL)	/* 1 ms per-CPU vendor frame hint cache */
@@ -113,6 +114,7 @@ static u64 vtime_c1;
 static u32 online_mask = 0xffU;
 static u32 rt_busy_mask;		/* Bitmask of CPUs preempted by RT/DL/STOP */
 static u32 hotplug_gen = 1U;		/* Bumped on cpu_online/cpu_offline */
+static u32 cpu_t3_mask;			/* Bitmask of CPUs currently running Tier 3 BG */
 
 struct task_ctx {
 	u64 vtime;			/* Per-task virtual time */
@@ -127,6 +129,7 @@ struct task_ctx {
 	u64 vendor_thint;		/* Cached scx_bpf_chaos_task_hint(p) */
 	u64 vendor_thint_ts;		/* Timestamp of last vendor task hint read */
 	u64 hints_ts;			/* Timestamp of last tg uclamp/lat_sens read */
+	u64 eval_ts;			/* Timestamp of last eval_task() */
 	u32 util_ewma;			/* System-normalized task util (0..1024) */
 	u32 cpumask_gen;		/* Matches hotplug_gen when cached flags valid */
 	u16 uclamp_min;			/* Cached effective uclamp_min (0..1024) */
@@ -138,7 +141,7 @@ struct task_ctx {
 	u8  allows_c1;			/* Cached: allows all online C1 CPUs */
 	u8  vendor_hot;			/* Cached: ColorOS UX/IM/FBG critical task */
 	u8  lat_sens;			/* Cached: task_group latency_sensitive flag */
-	u8  pad[1];
+	u8  last_want_c1;		/* Cached want_c1 from last eval_task() */
 };
 
 struct cpu_ctx {
@@ -155,7 +158,8 @@ struct cpu_ctx {
 	u32 last_perf;			/* Last scx_bpf_cpuperf_set() target */
 	u32 disp_seq;			/* Anti-starvation fair-drain dispatch counter */
 	u8  is_busy;
-	u8  pad[3];
+	u8  cur_tier;			/* Cached local tier (0=other/idle, 2=T2, 3=T3) */
+	u8  pad[2];
 };
 
 struct {
@@ -670,8 +674,26 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 	scx_bpf_cpuperf_set(cpu, target);
 }
 
+static __always_inline void set_cpu_tier_mask(s32 cpu, struct cpu_ctx *cctx, u8 tier)
+{
+	u8 is_t3 = (tier == TIER_BACKGROUND) ? 1 : 0;
+	u32 bit;
+
+	if (cctx) {
+		if (cctx->cur_tier == is_t3)
+			return;
+		cctx->cur_tier = is_t3;
+	}
+	bit = 1U << (cpu & 7);
+	if (is_t3)
+		__sync_fetch_and_or(&cpu_t3_mask, bit);
+	else
+		__sync_fetch_and_and(&cpu_t3_mask, ~bit);
+}
+
 static __always_inline void drop_cpuperf_idle(s32 cpu, struct cpu_ctx *cctx, u64 now)
 {
+	set_cpu_tier_mask(cpu, cctx, 0);
 	if (cctx) {
 		cctx->last_idle_ts = now;
 		cctx->is_busy = 0;
@@ -813,6 +835,8 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 		tctx->vendor_hot = vendor_crit ? 1 : 0;
 		tctx->uclamp_min = (u16)umin;
 		tctx->uclamp_max = (u16)umax;
+		tctx->last_want_c1 = want_c1 ? 1 : 0;
+		tctx->eval_ts = now;
 	}
 
 	*out_tier = tier;
@@ -888,6 +912,8 @@ s32 BPF_STRUCT_OPS(chaos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wa
 
 		scx_bpf_put_cpumask(idle_mask);
 		if (cpu >= 0) {
+			if (tctx)
+				tctx->enq_ts = now;
 			stat_inc(STAT_LOCAL_FAST);
 			stat_inc_tier(tier);
 			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL,
@@ -1025,6 +1051,43 @@ static __always_inline bool kick_idle_range(struct task_struct *p, s32 lo, s32 h
 	return false;
 }
 
+/*
+ * Preempt a busy CPU in [lo..hi] currently running a lower-tier task
+ * (prefer Tier 3 background over Tier 2 normal; never preempt Tier 0/1 or RT).
+ */
+static __always_inline bool preempt_lower_tier_range(struct task_struct *p,
+						     s32 lo, s32 hi)
+{
+	u32 t3 = __sync_fetch_and_add(&cpu_t3_mask, 0);
+	u32 avail;
+	s32 victim = -1;
+
+	if (!t3)
+		return false;
+	avail = __sync_fetch_and_add(&online_mask, 0) &
+		~__sync_fetch_and_add(&rt_busy_mask, 0);
+	t3 &= avail;
+	if (!t3)
+		return false;
+
+	#pragma unroll
+	for (s32 c = CHAOS_C0_START; c <= CHAOS_C1_END; c++) {
+		if (c < lo || c > hi)
+			continue;
+		if ((t3 & (1U << c)) && bpf_cpumask_test_cpu(c, p->cpus_ptr)) {
+			victim = c;
+			break;
+		}
+	}
+
+	if (victim >= 0) {
+		stat_inc(STAT_T0_PREEMPT);
+		scx_bpf_kick_cpu(victim, SCX_KICK_PREEMPT);
+		return true;
+	}
+	return false;
+}
+
 void BPF_STRUCT_OPS(chaos_enqueue, struct task_struct *p, u64 enq_flags)
 {
 	const struct chaos_cfg *c = get_cfg();
@@ -1034,8 +1097,17 @@ void BPF_STRUCT_OPS(chaos_enqueue, struct task_struct *p, u64 enq_flags)
 	bool want_c1 = false;
 	u32 umin = 0, umax = 1024;
 
-	eval_task(p, tctx, c, now, (enq_flags & SCX_ENQ_WAKEUP) != 0,
-		  &tier, &want_c1, &umin, &umax);
+	/* Reuse fresh select_cpu() classification within 50 us (zero double work). */
+	if ((enq_flags & SCX_ENQ_WAKEUP) && tctx && tctx->eval_ts &&
+	    now >= tctx->eval_ts && (now - tctx->eval_ts) < EVAL_DEDUP_TTL_NS) {
+		tier = tctx->tier;
+		want_c1 = tctx->last_want_c1 != 0;
+		umin = tctx->uclamp_min;
+		umax = tctx->uclamp_max ? tctx->uclamp_max : 1024;
+	} else {
+		eval_task(p, tctx, c, now, (enq_flags & SCX_ENQ_WAKEUP) != 0,
+			  &tier, &want_c1, &umin, &umax);
+	}
 	if (tctx)
 		tctx->enq_ts = now;
 	stat_inc_tier(tier);
@@ -1088,7 +1160,9 @@ void BPF_STRUCT_OPS(chaos_enqueue, struct task_struct *p, u64 enq_flags)
 						 slice_for_task(c, tier, true),
 						 vtime, enq_flags);
 		}
-		kick_idle_range(p, CHAOS_C1_START, CHAOS_C1_END);
+		if (!kick_idle_range(p, CHAOS_C1_START, CHAOS_C1_END) &&
+		    tier == TIER_INTERACTIVE && tctx && tctx->t0_direct)
+			preempt_lower_tier_range(p, CHAOS_C1_START, CHAOS_C1_END);
 		return;
 	}
 
@@ -1113,7 +1187,9 @@ void BPF_STRUCT_OPS(chaos_enqueue, struct task_struct *p, u64 enq_flags)
 			scx_bpf_dsq_insert_vtime(p, DSQ_C0_CRIT,
 						 slice_for_task(c, tier, false),
 						 vtime, enq_flags);
-			kick_idle_range(p, CHAOS_C0_START, CHAOS_C0_END);
+			if (!kick_idle_range(p, CHAOS_C0_START, CHAOS_C0_END) &&
+			    tctx && tctx->t0_direct)
+				preempt_lower_tier_range(p, CHAOS_C0_START, CHAOS_C0_END);
 		} else if (tier == TIER_BACKGROUND) {
 			stat_inc(STAT_ENQ_C0_BG);
 			scx_bpf_dsq_insert_vtime(p, DSQ_C0_BG,
@@ -1292,6 +1368,8 @@ void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 	if (umax == 0 || umax > 1024)
 		umax = 1024;
 
+	set_cpu_tier_mask(cpu, cctx, tctx ? tctx->tier : TIER_NORMAL);
+
 	/* Decay per-CPU EWMA across idle gap and mark CPU busy. */
 	if (cctx) {
 		if (!cctx->is_busy && cctx->last_idle_ts && now > cctx->last_idle_ts) {
@@ -1376,6 +1454,7 @@ void BPF_STRUCT_OPS(chaos_stopping, struct task_struct *p, bool runnable)
 	struct cpu_ctx *cctx = get_cctx();
 	u64 dur = 0;
 
+	set_cpu_tier_mask(cpu, cctx, 0);
 	cctx_account_busy(cctx, cpu, now, true, false);
 
 	if (tctx && tctx->last_run_ts && now > tctx->last_run_ts) {
@@ -1498,6 +1577,10 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 		cctx->util_ewma = (cctx->util_ewma + sat) >> 1;
 
 	if (tctx) {
+		if (tctx->tier == TIER_BACKGROUND &&
+		    ((is_c1_cpu(cpu) && scx_bpf_dsq_nr_queued(DSQ_C1_CRIT) > 0) ||
+		     (is_c0_cpu(cpu) && scx_bpf_dsq_nr_queued(DSQ_C0_CRIT) > 0)))
+			p->scx.slice = 0;
 		if (sustained && sat > tctx->util_ewma)
 			tctx->util_ewma = (tctx->util_ewma + sat) >> 1;
 		update_cpuperf(cpu, c, cctx, now, tctx->util_ewma, umin, umax,

@@ -174,6 +174,7 @@ static const char *const stat_names[STAT_NR] = {
 	[STAT_LAT_LT2M]        = "t0_lat_500_2000us",
 	[STAT_LAT_LT8M]        = "t0_lat_2_8ms",
 	[STAT_LAT_GE8M]        = "t0_lat_ge8ms",
+	[STAT_T0_PREEMPT]      = "t0_preempt",
 };
 
 static const struct chaos_cfg preset_auto = {

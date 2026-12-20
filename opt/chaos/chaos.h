@@ -114,6 +114,7 @@ enum chaos_stat_idx {
 	STAT_LAT_LT2M,		/* 500..2000 us */
 	STAT_LAT_LT8M,		/* 2..8 ms */
 	STAT_LAT_GE8M,		/* >= 8 ms */
+	STAT_T0_PREEMPT,	/* Tier 0 preempted lower-tier CPU via SCX_KICK_PREEMPT */
 	STAT_NR,
 };
 

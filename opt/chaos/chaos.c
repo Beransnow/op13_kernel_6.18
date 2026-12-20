@@ -135,17 +135,16 @@ static const struct conflict_knob conflict_knobs[] = {
 		NULL, "walt", false, true,
 	},
 	/*
-	 * Zero both up_rate_limit_us and down_rate_limit_us on cpufreq_chaos so
-	 * chaos.bpf.c is the single authoritative DVFS rate limiter:
+	 * Set up_rate_limit_us=200 and down_rate_limit_us=0 on cpufreq_chaos:
 	 *  - down_delay_ns=0 guarantees instant idle drops (zero NOHZ Fmax latch);
-	 *  - up_delay_ns=0 prevents a 500 us recovery lockout right after a brief
-	 *    micro-idle drop, while chaos.bpf.c still rate-limits small upward
-	 *    nudges (500 us) and busy downward steps (4 ms cluster-wide).
+	 *  - up_delay_ns=200 (0.2 ms) coalesces multi-core SCMI burst storms
+	 *    (-45% DVFS transitions, -10% EM CPU power) without perceptible
+	 *    launch/frame latency, while chaos.bpf.c enforces busy downward gating.
 	 */
 	{
 		"chaos_up0",
 		"/sys/devices/system/cpu/cpufreq/policy0/chaos/up_rate_limit_us",
-		"0", "500", false, true,
+		"200", "500", false, true,
 	},
 	{
 		"chaos_dn0",
@@ -155,7 +154,7 @@ static const struct conflict_knob conflict_knobs[] = {
 	{
 		"chaos_up6",
 		"/sys/devices/system/cpu/cpufreq/policy6/chaos/up_rate_limit_us",
-		"0", "500", false, true,
+		"200", "500", false, true,
 	},
 	{
 		"chaos_dn6",

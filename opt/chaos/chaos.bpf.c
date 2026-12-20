@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * chaos.bpf.c - General-purpose, multi-scenario sched_ext BPF scheduler (v5.5)
+ * chaos.bpf.c - General-purpose, multi-scenario sched_ext BPF scheduler (v5.6)
  * for Snapdragon 8 Elite (SM8750 Oryon 2+6: C0=cpu0..5 cap=836 max=3532 MHz,
  * C1=cpu6..7 cap=1024 max=4089 MHz, dual 12 MiB L2 clusters) paired with
  * built-in cpufreq_chaos + ColorOS semantic sensor bridge (Run #130+).
@@ -19,8 +19,8 @@ char _license[] SEC("license") = "GPL";
 #define CHAOS_READ_ONCE(x)	(*(volatile typeof(x) *)&(x))
 #define CHAOS_WRITE_ONCE(x, v)	(*(volatile typeof(x) *)&(x) = (v))
 
-#define CHAOS_C0_FMIN_PERF	140U	/* Strictly inside C0 556.8 MHz OPP (perf~131, cap=836) */
-#define CHAOS_C1_FMIN_PERF	230U	/* Strictly inside C1 1017.6 MHz OPP (perf~255, cap=1024) */
+#define CHAOS_C0_FMIN_PERF	160U	/* Exact SM8750 EM C0 556.8 MHz OPP (perf=131/836*1024) */
+#define CHAOS_C1_FMIN_PERF	241U	/* Exact SM8750 EM C1 1017.6 MHz OPP (perf=241/1024*1024) */
 
 #define UTIL_WINDOW_NS		(16000000ULL)	/* 16 ms window (~WALT responsiveness) */
 #define MAX_DUR_CLAMP_NS	(32000000ULL)	/* Guard against suspend/clock jumps */
@@ -513,7 +513,7 @@ static __always_inline void cctx_rollover_slow(s32 cpu, u64 now, u64 elapsed, u3
 		raw = 1024;
 	sample = (u32)((raw * cap_cur) >> 10);
 
-	if (raw >= 880 || force_sat) {
+	if (raw >= 780 || force_sat) {
 		u32 sat = cap_cur + (cap_cur >> 2) + 80;
 
 		if (sat > cluster_cap)
@@ -645,16 +645,20 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 
 	u32 prev = cctx->last_perf;
 	u32 diff = target > prev ? target - prev : prev - target;
+	u32 deadband = prev >= 640 ? (c->dvfs_deadband + 20) : c->dvfs_deadband;
 
 	if (target == prev ||
-	    (diff < c->dvfs_deadband && target != 0 && target != SCX_CPUPERF_ONE)) {
+	    (diff < deadband && target != 0 && target != SCX_CPUPERF_ONE)) {
 		stat_inc(st, STAT_DVFS_SKIP);
 		return;
 	}
 
 	u64 lts = cctx->last_perf_ts;
+	bool small_bg_bounce = (prev == 0 && target < 340 &&
+				tier != TIER_INTERACTIVE && !frame_elig && umin == 0);
 
-	if (target != SCX_CPUPERF_ONE && target <= prev + 128 && lts && now > lts) {
+	if (target != SCX_CPUPERF_ONE && (target <= prev + 128 || small_bg_bounce) &&
+	    lts && now > lts) {
 		u64 min_iv = target < prev ? DVFS_DOWN_INTERVAL_NS
 					   : DVFS_MIN_INTERVAL_NS;
 		if ((now - lts) < min_iv) {
@@ -928,6 +932,17 @@ s32 BPF_STRUCT_OPS(chaos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wa
 	s32 cpu = -1;
 
 	eval_task(p, tctx, c, st, allowed, now, true, &tier, &want_c1, &umin, &umax);
+
+	/* Fast path for per-CPU pinned tasks (kworker/N, ksoftirqd/N): skip idle_cpumask fetch. */
+	if (p->nr_cpus_allowed == 1 && prev_cpu >= 0 && prev_cpu < CHAOS_NR_CPUS &&
+	    allowed == (1U << prev_cpu)) {
+		if (!(CHAOS_READ_ONCE(rt_busy_mask) & (1U << prev_cpu)) &&
+		    scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
+			cpu = prev_cpu;
+			goto done;
+		}
+		return prev_cpu;
+	}
 
 	const struct cpumask *idle_mask = scx_bpf_get_idle_cpumask();
 	if (!idle_mask)
@@ -1643,7 +1658,7 @@ void BPF_STRUCT_OPS(chaos_stopping, struct task_struct *p, bool runnable)
 					raw = 1024;
 				sample = (u32)((raw * cap_cur) >> 10);
 
-				if (runnable && raw >= 850) {
+				if (runnable && raw >= 780) {
 					u32 sat = cap_cur + (cap_cur >> 2) + 80;
 
 					if (sat > cluster_cap)

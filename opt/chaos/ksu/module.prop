@@ -1,6 +1,6 @@
 id=chaos_sched
 name=Chaos sched_ext
-version=v5.5
-versionCode=550
+version=v5.6
+versionCode=560
 author=whats_up
-description=Native-gated SM8750 sched_ext scheduler (v5.5): zero-subprog JIT, timer-free symmetric 0us DVFS + C1 down-gate, C0 EM knee 700/480, active-frame fputil floor, zero-kfunc idle fast-return, and bootloop-safe rollback to walt.
+description=Native-gated SM8750 sched_ext scheduler (v5.6): zero-subprog JIT, exact EM Fmin + 200us/0us SCMI-coalesced DVFS, aligned saturation & high-freq deadband, pinned select_cpu fast-path, and bootloop-safe rollback to walt.

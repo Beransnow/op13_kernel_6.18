@@ -18,7 +18,7 @@ new file mode 100644
 index 000000000..859073b92
 --- /dev/null
 +++ b/kernel/sched/cpufreq_chaos.c
-@@ -0,0 +1,786 @@
+@@ -0,0 +1,784 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * cpufreq_chaos.c - cpufreq governor driven directly by sched_ext.
@@ -416,11 +416,10 @@ index 000000000..859073b92
 +	if (kstrtouint(buf, 10, &val) || val > CHAOS_RATE_LIMIT_US_MAX)
 +		return -EINVAL;
 +
-+	mutex_lock(&attr_set->update_lock);
++	/* governor_store() already holds attr_set->update_lock. */
 +	WRITE_ONCE(tunables->up_rate_limit_us, val);
 +	list_for_each_entry(cg_policy, &attr_set->policy_list, tunables_hook)
 +		chaos_update_delays(cg_policy);
-+	mutex_unlock(&attr_set->update_lock);
 +
 +	return count;
 +}
@@ -443,11 +442,10 @@ index 000000000..859073b92
 +	if (kstrtouint(buf, 10, &val) || val > CHAOS_RATE_LIMIT_US_MAX)
 +		return -EINVAL;
 +
-+	mutex_lock(&attr_set->update_lock);
++	/* governor_store() already holds attr_set->update_lock. */
 +	WRITE_ONCE(tunables->down_rate_limit_us, val);
 +	list_for_each_entry(cg_policy, &attr_set->policy_list, tunables_hook)
 +		chaos_update_delays(cg_policy);
-+	mutex_unlock(&attr_set->update_lock);
 +
 +	return count;
 +}

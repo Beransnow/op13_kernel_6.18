@@ -653,7 +653,8 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 		u32 prev = cctx->last_perf;
 		u32 diff = target > prev ? target - prev : prev - target;
 
-		if (diff < c->dvfs_deadband && target != 0 && target != SCX_CPUPERF_ONE) {
+		if (target == prev ||
+		    (diff < c->dvfs_deadband && target != 0 && target != SCX_CPUPERF_ONE)) {
 			stat_inc(STAT_DVFS_SKIP);
 			return;
 		}
@@ -695,7 +696,8 @@ static __always_inline void drop_cpuperf_idle(s32 cpu, struct cpu_ctx *cctx, u64
 {
 	set_cpu_tier_mask(cpu, cctx, 0);
 	if (cctx) {
-		cctx->last_idle_ts = now;
+		if (!cctx->last_idle_ts)
+			cctx->last_idle_ts = now;
 		cctx->is_busy = 0;
 		if (cctx->last_perf == 0)
 			return;
@@ -1388,6 +1390,7 @@ void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 				cctx->busy_ns = 0;
 			}
 		}
+		cctx->last_idle_ts = 0;
 		if (!cctx->win_start_ns)
 			cctx->win_start_ns = now;
 		cctx->last_busy_ts = now;

@@ -81,10 +81,12 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 
 **四大工程路线**：✅ #1 SLUB Sheaves Everywhere（Run #120）→ ✅ #2 原生 Rust Binder + Hans 桥接（Run #123）→ ✅ **#3 自研多场景 `sched_ext` 调度器 `chaos`（v3.0 + C guard + KSU 模块，Run #128 已真机闭环）** → ⏳ #4 Linux 6.19 `SCHED_MM_CID` + VMA 无锁扩展 → 🏁 统一重采 B1 VP + CS-PGO。
 
-1. **可选 — 安装 `chaos-ksu.zip` 进行日常长跑验证**：
-   - 将 `/home/lily/k618/chaos_build/chaos-ksu.zip` 刷入 KernelSU 重启，观察长跑功耗/温控/`guard` 纠偏计数与 `balanced` 轻载均值；稳定后可按需清理旧 `opt/scx_oryon/` 草稿。
-2. **可选 — `chaos` v3.1 精细化方向**：
-   - `guard` 改为 `inotify` 事件驱动或配合 `oiface` 场景切换自动切换 `balanced`/`performance`；排查 `balanced` 轻载偶发高均值（vs `powersave` 762 MHz）。
+1. **准备 Run #129（`mode=full`，用户手动触发）—— `chaos` 原生所有权门控（去 KSU 模块 / 去轮询 `guard`）**：
+   - 已落地 `opt/vendor_fix.py`（16 条锚点，覆盖 `op13` 树 `cpufreq_bouncing.c` [+ `android_vh_scx_enabled` 异步解锁]、`frame_group.c` [含 `fbg_update_freq_hook`、保留 `policy_util`/`preferred_cluster` 语义]、`cfbt_boost.c`、`sa_balance.c`、`sa_fair.c` [含 `oplus_check_preempt_wakeup`]）、`opt/walt_chaos_gate.py`（`sched-walt`: `input-boost.c`/`walt_lb.c`/`walt.c`；`sched-penalty`: `penalty.c`，保留 CRLF/LF）、以及 `opt/apply_inject.py`（注入 `scripts/build_walt.sh` 与 `OP13FIX` 硬核对；`opt/vendor_fix.py` 已在 `VK1` 键内会自动失效 `vendor-prep-cache`）。
+   - 全部 9 个受改 C 文件已在 `/tmp` 副本通过真实 Kbuild `clang` 编译（0 错误、0 新增警告，全部发出 `U __scx_switched_all`）与二次幂等验证。
+   - **Run #129 刷入验收后**：验证纯 `chaos start balanced`（**不启 `guard`、不装 KSU 模块**）下 ColorOS 守护自由运行时零 `2438MHz` 钳制、`ineff_748=0.0%`、`core_ctl` 不隔离核心，且 `walt` 模式 100% 原厂；再精简 `chaos.c`、评估构建期 `init.rc` one-shot 自启（零模块）、融合 ColorOS 语义传感器（`frame_group`/`UX`/`touch`）与自适应单主模式。
+2. **精雕 `chaos` 与微基准闭环**：
+   - 排查 `balanced` 轻载偶发高均值（vs `powersave` 762 MHz）；建立 BPF 开销、唤醒延迟直方图、帧节奏 P99/P99.9 与能效（mW/工作量）基准；仅在算法定型且实测卡在 BPF 边界时才评估局部下沉内核 C。
 3. **工程 #4**：Linux 6.19 `SCHED_MM_CID` 重写 + Per-VMA 无锁扩展；之后统一重采 B1+CS PGO。
 
 ## 已知问题（已查明，无需修）

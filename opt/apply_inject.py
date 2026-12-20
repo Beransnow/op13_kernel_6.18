@@ -347,6 +347,22 @@ vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ev->props.err_
 vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c|op13: rate-limited
 vendor/oplus/kernel/mm/mm_osvelte/lowmem-dbg.c|op13 fork: 6.18 Rust ashmem private_data
 vendor/oplus/kernel/mm/mm_osvelte/proc-memstat.c|op13 fork: 6.18 Rust ashmem private_data
+vendor/oplus/kernel/cpu/cpufreq_bouncing/cpufreq_bouncing.c|chaos-gate: cpufreq_bouncing header
+vendor/oplus/kernel/cpu/cpufreq_bouncing/cpufreq_bouncing.c|chaos-gate: cpufreq_bouncing cb_update
+vendor/oplus/kernel/cpu/cpufreq_bouncing/cpufreq_bouncing.c|chaos-gate: cpufreq_bouncing qos_work
+vendor/oplus/kernel/cpu/cpufreq_bouncing/cpufreq_bouncing.c|chaos-gate: cpufreq_bouncing scx hook
+vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c|chaos-gate: frame_group policy_util
+vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c|chaos-gate: frame_group def_update
+vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c|chaos-gate: frame_group sf_update
+vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c|chaos-gate: frame_group input_update
+vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c|chaos-gate: frame_group ed_hook
+vendor/oplus/kernel/cpu/sched/frame_boost/cfbt_boost.c|chaos-gate: cfbt notify_update_freq
+vendor/oplus/kernel/cpu/sched/frame_boost/cfbt_boost.c|chaos-gate: cfbt select_task_rq
+vendor/oplus/kernel/cpu/sched/sched_assist/sa_balance.c|chaos-gate: sa_balance tick
+vendor/oplus/kernel/cpu/sched/sched_assist/sa_balance.c|chaos-gate: sa_balance newidle
+vendor/oplus/kernel/cpu/sched/sched_assist/sa_fair.c|chaos-gate: sa_fair replace_next
+vendor/oplus/kernel/cpu/sched/sched_assist/sa_fair.c|chaos-gate: sa_fair check_preempt
+vendor/oplus/kernel/cpu/sched/sched_assist/sa_fair.c|chaos-gate: sa_fair can_migrate
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"
@@ -660,6 +676,31 @@ def patch_build_vendor():
     write(rel, s)
 
 
+def patch_build_walt():
+    """Inject native scx_switched_all() ownership gating into sched-walt and sched-penalty."""
+    rel = "scripts/build_walt.sh"
+    s = read(rel)
+    changed = False
+    w_anchor = 'python3 -I "$ROOT/scripts/walt_fix.py" "$W/walt"\n'
+    w_line = 'python3 -I "$ROOT/opt/walt_chaos_gate.py" "$W/walt"\n'
+    if w_line not in s:
+        if s.count(w_anchor) != 1:
+            raise SystemExit("[opt] build_walt.sh: walt_fix.py anchor count != 1")
+        s = s.replace(w_anchor, w_anchor + w_line, 1)
+        changed = True
+        print("[opt] build_walt.sh: 注入 opt/walt_chaos_gate.py（sched-walt 原生门控）")
+    p_anchor = 'python3 -I "$ROOT/scripts/vendor_fix618.py" "$P"\n'
+    p_line = 'python3 -I "$ROOT/opt/walt_chaos_gate.py" --penalty "$P"\n'
+    if p_line not in s:
+        if s.count(p_anchor) != 1:
+            raise SystemExit("[opt] build_walt.sh: penalty vendor_fix618.py anchor count != 1")
+        s = s.replace(p_anchor, p_anchor + p_line, 1)
+        changed = True
+        print("[opt] build_walt.sh: 注入 opt/walt_chaos_gate.py --penalty（sched-penalty 原生门控）")
+    if changed:
+        write(rel, s)
+
+
 def patch_build_bootimg():
     rel = "scripts/build_bootimg.sh"
     s = read(rel)
@@ -763,6 +804,7 @@ if __name__ == "__main__":
     patch_prep_common()
     patch_perf_tune()
     patch_build_vendor()
+    patch_build_walt()
     patch_build_bootimg()
     subprocess.run([sys.executable, "-I", str(root / "opt" / "fast_relink.py"), str(root)], check=True)
     print("[opt] apply_inject 完成")

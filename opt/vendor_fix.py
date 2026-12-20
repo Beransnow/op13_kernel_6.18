@@ -87,6 +87,353 @@ FIXES = [
      "\t}\n"
      "#endif /* CONFIG_ASHMEM */\n",
      "op13 fork: 6.18 Rust ashmem private_data"),
+    # ---- op13 fork: chaos 原生所有权门控（scx_switched_all() / __scx_switched_all）----
+    # WALT 模式下为单条 NOP（零开销、100% 官调）；chaos（full-switch sched_ext）接管时
+    # 静默所有 ColorOS 冲突执行器，保留 frame_group policy_util / preferred_cluster 等传感器语义。
+    # 1) cpufreq_bouncing: 释放 freq_qos 2438MHz 钳制，禁止在 chaos 期间重新限频；
+    #    同时注册 android_vh_scx_enabled 在切入瞬间异步解锁（防止切到 cpufreq_chaos 后 cb_update 不再调用）。
+    ("**/cpufreq_bouncing/cpufreq_bouncing.c",
+     "#include <linux/cpufreq_bouncing.h>\n",
+     "#include <linux/cpufreq_bouncing.h>\n"
+     "#include <linux/static_key.h>\n"
+     "#include <trace/hooks/sched.h>\n"
+     "\n"
+     "/* op13 fork: chaos-gate: cpufreq_bouncing header (opt/vendor_fix.py) */\n"
+     "extern struct static_key_false __scx_switched_all;\n"
+     "static __always_inline bool chaos_scx_owns_all(void)\n"
+     "{\n"
+     "\treturn static_branch_unlikely(&__scx_switched_all);\n"
+     "}\n",
+     "chaos-gate: cpufreq_bouncing header"),
+    ("**/cpufreq_bouncing/cpufreq_bouncing.c",
+     "\tif (unlikely(!cb))\n"
+     "\t\treturn;\n"
+     "\n"
+     "\t/* check isolated status */\n",
+     "\tif (unlikely(!cb))\n"
+     "\t\treturn;\n"
+     "\n"
+     "\t/* op13 fork: chaos-gate: cpufreq_bouncing cb_update (opt/vendor_fix.py) */\n"
+     "\tif (chaos_scx_owns_all()) {\n"
+     "\t\tcb->acc = 0;\n"
+     "\t\tcb->cur_level = cb->max_level;\n"
+     "\t\tcb->last_ts = time;\n"
+     "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)\n"
+     "\t\tif (freq_qos_check &&\n"
+     "\t\t    cb->qos_req.pnode.prio != FREQ_QOS_MAX_DEFAULT_VALUE &&\n"
+     "\t\t    likely(cb_qos_wq))\n"
+     "\t\t\tqueue_work(cb_qos_wq, &cb->qos_work);\n"
+     "#endif\n"
+     "\t\treturn;\n"
+     "\t}\n"
+     "\n"
+     "\t/* check isolated status */\n",
+     "chaos-gate: cpufreq_bouncing cb_update"),
+    ("**/cpufreq_bouncing/cpufreq_bouncing.c",
+     "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_CEILING_FREE)\n"
+     "\tif (atomic_read(&is_cb_ceiling_free))\n"
+     "\t\ttarget = FREQ_QOS_MAX_DEFAULT_VALUE;\n"
+     "#endif\n"
+     "\n"
+     "\tif (freq_qos_update_request(&cb->qos_req, target) < 0)\n",
+     "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_CEILING_FREE)\n"
+     "\tif (atomic_read(&is_cb_ceiling_free))\n"
+     "\t\ttarget = FREQ_QOS_MAX_DEFAULT_VALUE;\n"
+     "#endif\n"
+     "\t/* op13 fork: chaos-gate: cpufreq_bouncing qos_work (opt/vendor_fix.py) */\n"
+     "\tif (chaos_scx_owns_all())\n"
+     "\t\ttarget = FREQ_QOS_MAX_DEFAULT_VALUE;\n"
+     "\n"
+     "\tif (freq_qos_update_request(&cb->qos_req, target) < 0)\n",
+     "chaos-gate: cpufreq_bouncing qos_work"),
+    ("**/cpufreq_bouncing/cpufreq_bouncing.c",
+     "static int __init cb_init(void)\n"
+     "{\n"
+     "\tint ret = 0;\n"
+     "\n"
+     "\tinit_complete = false;\n"
+     "\tret = cpufreq_register_notifier(&cpufreq_bouncing_register_notifier,\n"
+     "\t\t\t\t\tCPUFREQ_POLICY_NOTIFIER);\n"
+     "\tif (ret) {\n"
+     "\t\tpr_info(\"cpufreq_bouncing register failed!\\n\");\n"
+     "\t\treturn -EINVAL;\n"
+     "\t}\n"
+     "\tpr_info(\"cpufreq bouncing init\\n\");\n"
+     "\n"
+     "\treturn 0;\n"
+     "}\n"
+     "\n"
+     "static void __exit cb_exit(void)\n"
+     "{\n"
+     "\tinit_complete = false;\n"
+     "\tcpufreq_unregister_notifier(&cpufreq_bouncing_register_notifier,\n"
+     "\t\t\t\t\tCPUFREQ_POLICY_NOTIFIER);\n"
+     "\tpr_info(\"cpufreq bouncing exit\\n\");\n"
+     "}\n",
+     "/* op13 fork: chaos-gate: cpufreq_bouncing scx hook (opt/vendor_fix.py) */\n"
+     "static void cb_scx_enabled_cb(void *unused, int enabled)\n"
+     "{\n"
+     "\tint i;\n"
+     "\n"
+     "\tif (!enabled || !init_complete)\n"
+     "\t\treturn;\n"
+     "\n"
+     "\tfor (i = 0; i < min(NR_CLUS_MAX, cb_pol_idx); ++i) {\n"
+     "\t\tstruct cpufreq_bouncing *cb = &cb_stuff[i];\n"
+     "\n"
+     "\t\tif (!cb->ctl_inited)\n"
+     "\t\t\tcontinue;\n"
+     "\t\tcb->acc = 0;\n"
+     "\t\tcb->cur_level = cb->max_level;\n"
+     "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)\n"
+     "\t\tif (cb->qos_req.pnode.prio != FREQ_QOS_MAX_DEFAULT_VALUE &&\n"
+     "\t\t    likely(cb_qos_wq))\n"
+     "\t\t\tqueue_work(cb_qos_wq, &cb->qos_work);\n"
+     "#endif\n"
+     "\t}\n"
+     "}\n"
+     "\n"
+     "static int __init cb_init(void)\n"
+     "{\n"
+     "\tint ret = 0;\n"
+     "\n"
+     "\tinit_complete = false;\n"
+     "\tret = cpufreq_register_notifier(&cpufreq_bouncing_register_notifier,\n"
+     "\t\t\t\t\tCPUFREQ_POLICY_NOTIFIER);\n"
+     "\tif (ret) {\n"
+     "\t\tpr_info(\"cpufreq_bouncing register failed!\\n\");\n"
+     "\t\treturn -EINVAL;\n"
+     "\t}\n"
+     "\tregister_trace_android_vh_scx_enabled(cb_scx_enabled_cb, NULL);\n"
+     "\tpr_info(\"cpufreq bouncing init\\n\");\n"
+     "\n"
+     "\treturn 0;\n"
+     "}\n"
+     "\n"
+     "static void __exit cb_exit(void)\n"
+     "{\n"
+     "\tinit_complete = false;\n"
+     "\tunregister_trace_android_vh_scx_enabled(cb_scx_enabled_cb, NULL);\n"
+     "\tcpufreq_unregister_notifier(&cpufreq_bouncing_register_notifier,\n"
+     "\t\t\t\t\tCPUFREQ_POLICY_NOTIFIER);\n"
+     "\tpr_info(\"cpufreq bouncing exit\\n\");\n"
+     "}\n",
+     "chaos-gate: cpufreq_bouncing scx hook"),
+    # 2) frame_boost/frame_group.c: 保留 policy_util / preferred_cluster 语义更新，跳过所有调频执行器
+    ("**/frame_boost/frame_group.c",
+     "\tint sf_freq_gpu = 0, sf_freq_nongpu = 0, sf_migr_gpu = 0, sf_migr_nongpu = 0;\n"
+     "\n"
+     "\tif (!__frame_boost_enabled())\n"
+     "\t\treturn false;\n"
+     "\n"
+     "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_CFBT)\n",
+     "\tint sf_freq_gpu = 0, sf_freq_nongpu = 0, sf_migr_gpu = 0, sf_migr_nongpu = 0;\n"
+     "\n"
+     "\tif (!__frame_boost_enabled())\n"
+     "\t\treturn false;\n"
+     "\t/* op13 fork: chaos-gate: frame_group policy_util (opt/vendor_fix.py) */\n"
+     "\tif (scx_switched_all())\n"
+     "\t\treturn false;\n"
+     "\n"
+     "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_CFBT)\n",
+     "chaos-gate: frame_group policy_util"),
+    ("**/frame_boost/frame_group.c",
+     "\trcu_read_lock();\n"
+     "\tif (need_update_prev_freq) {\n"
+     "\t\trq = cpu_rq(prev_cpu);\n"
+     "\t\tif (fbg_hook.update_freq)\n"
+     "\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
+     "\t\telse\n"
+     "\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
+     "\t}\n"
+     "\n"
+     "\tif (need_update_next_freq) {\n"
+     "\t\trq = cpu_rq(next_cpu);\n"
+     "\t\tif (fbg_hook.update_freq)\n"
+     "\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
+     "\t\telse\n"
+     "\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
+     "\t}\n"
+     "\trcu_read_unlock();\n",
+     "\t/* op13 fork: chaos-gate: frame_group def_update (opt/vendor_fix.py) */\n"
+     "\tif (!scx_switched_all()) {\n"
+     "\t\trcu_read_lock();\n"
+     "\t\tif (need_update_prev_freq) {\n"
+     "\t\t\trq = cpu_rq(prev_cpu);\n"
+     "\t\t\tif (fbg_hook.update_freq)\n"
+     "\t\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
+     "\t\t\telse\n"
+     "\t\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
+     "\t\t}\n"
+     "\n"
+     "\t\tif (need_update_next_freq) {\n"
+     "\t\t\trq = cpu_rq(next_cpu);\n"
+     "\t\t\tif (fbg_hook.update_freq)\n"
+     "\t\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
+     "\t\t\telse\n"
+     "\t\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
+     "\t\t}\n"
+     "\t\trcu_read_unlock();\n"
+     "\t}\n",
+     "chaos-gate: frame_group def_update"),
+    ("**/frame_boost/frame_group.c",
+     "\tif (need_update) {\n"
+     "\t\trq = task_rq(tsk);\n"
+     "\t\tif (fbg_hook.update_freq)\n"
+     "\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_SF_FRAMEBOOST);\n"
+     "\t\telse\n"
+     "\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_SF_FRAMEBOOST);\n"
+     "\t}\n",
+     "\t/* op13 fork: chaos-gate: frame_group sf_update (opt/vendor_fix.py) */\n"
+     "\tif (need_update && !scx_switched_all()) {\n"
+     "\t\trq = task_rq(tsk);\n"
+     "\t\tif (fbg_hook.update_freq)\n"
+     "\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_SF_FRAMEBOOST);\n"
+     "\t\telse\n"
+     "\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_SF_FRAMEBOOST);\n"
+     "\t}\n",
+     "chaos-gate: frame_group sf_update"),
+    ("**/frame_boost/frame_group.c",
+     "\traw_spin_unlock_irqrestore(&grp->lock, flags);\n"
+     "\n"
+     "\trq = task_rq(tsk);\n"
+     "\tif (fbg_hook.update_freq)\n"
+     "\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_IMS_FRAMEBOOST);\n"
+     "\telse\n"
+     "\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_IMS_FRAMEBOOST);\n",
+     "\traw_spin_unlock_irqrestore(&grp->lock, flags);\n"
+     "\n"
+     "\t/* op13 fork: chaos-gate: frame_group input_update (opt/vendor_fix.py) */\n"
+     "\tif (scx_switched_all())\n"
+     "\t\treturn;\n"
+     "\n"
+     "\trq = task_rq(tsk);\n"
+     "\tif (fbg_hook.update_freq)\n"
+     "\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_IMS_FRAMEBOOST);\n"
+     "\telse\n"
+     "\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_IMS_FRAMEBOOST);\n",
+     "chaos-gate: frame_group input_update"),
+    ("**/frame_boost/frame_group.c",
+     "\tif (unlikely(fbg_hook.update_freq == NULL))\n"
+     "\t\treturn;\n"
+     "\n"
+     "\tif (fbg_is_ed_task(next, fbg_wall_clock)) {\n",
+     "\tif (unlikely(fbg_hook.update_freq == NULL))\n"
+     "\t\treturn;\n"
+     "\t/* op13 fork: chaos-gate: frame_group ed_hook (opt/vendor_fix.py) */\n"
+     "\tif (scx_switched_all())\n"
+     "\t\treturn;\n"
+     "\n"
+     "\tif (fbg_is_ed_task(next, fbg_wall_clock)) {\n",
+     "chaos-gate: frame_group ed_hook"),
+    # 3) frame_boost/cfbt_boost.c: 静默 CFBT 调频通知与选核
+    ("**/frame_boost/cfbt_boost.c",
+     "inline void notify_update_freq(void)\n"
+     "{\n"
+     "\tstruct oplus_sched_cluster *cluster;\n"
+     "\tint cpu;\n"
+     "\tstruct rq *rq = NULL;\n"
+     "\n"
+     "\trcu_read_lock();\n",
+     "inline void notify_update_freq(void)\n"
+     "{\n"
+     "\tstruct oplus_sched_cluster *cluster;\n"
+     "\tint cpu;\n"
+     "\tstruct rq *rq = NULL;\n"
+     "\n"
+     "\t/* op13 fork: chaos-gate: cfbt notify_update_freq (opt/vendor_fix.py) */\n"
+     "\tif (scx_switched_all())\n"
+     "\t\treturn;\n"
+     "\n"
+     "\trcu_read_lock();\n",
+     "chaos-gate: cfbt notify_update_freq"),
+    ("**/frame_boost/cfbt_boost.c",
+     "bool cfbt_select_task_rq(struct task_struct *p, int *target_cpu)\n"
+     "{\n"
+     "\tstruct oplus_task_struct *ots;\n"
+     "\tint orig_cls_id = -1;\n"
+     "\tint cpu;\n"
+     "\tstruct oplus_sched_cluster *cluster;\n"
+     "\tstruct rq *rq;\n"
+     "\n"
+     "\tif (!is_cfbt_enabled())\n",
+     "bool cfbt_select_task_rq(struct task_struct *p, int *target_cpu)\n"
+     "{\n"
+     "\tstruct oplus_task_struct *ots;\n"
+     "\tint orig_cls_id = -1;\n"
+     "\tint cpu;\n"
+     "\tstruct oplus_sched_cluster *cluster;\n"
+     "\tstruct rq *rq;\n"
+     "\n"
+     "\t/* op13 fork: chaos-gate: cfbt select_task_rq (opt/vendor_fix.py) */\n"
+     "\tif (scx_switched_all())\n"
+     "\t\treturn false;\n"
+     "\n"
+     "\tif (!is_cfbt_enabled())\n",
+     "chaos-gate: cfbt select_task_rq"),
+    # 4) sched_assist/sa_balance.c: chaos 全权接管时跳过 Oplus tick/newidle 均衡
+    ("**/sched_assist/sa_balance.c",
+     "bool __oplus_tick_balance(void *data, struct rq *rq)\n"
+     "{\n"
+     "\tif (unlikely(!lb_enable))\n"
+     "\t\treturn false;\n",
+     "bool __oplus_tick_balance(void *data, struct rq *rq)\n"
+     "{\n"
+     "\tif (unlikely(!lb_enable))\n"
+     "\t\treturn false;\n"
+     "\t/* op13 fork: chaos-gate: sa_balance tick (opt/vendor_fix.py) */\n"
+     "\tif (scx_switched_all())\n"
+     "\t\treturn true;\n",
+     "chaos-gate: sa_balance tick"),
+    ("**/sched_assist/sa_balance.c",
+     "\tif (unlikely(!lb_enable))\n"
+     "\t\treturn false;\n"
+     "\t/*\n"
+     "\t * Do not pull tasks towards unavailable cpus.\n",
+     "\tif (unlikely(!lb_enable))\n"
+     "\t\treturn false;\n"
+     "\t/* op13 fork: chaos-gate: sa_balance newidle (opt/vendor_fix.py) */\n"
+     "\tif (scx_switched_all())\n"
+     "\t\treturn true;\n"
+     "\t/*\n"
+     "\t * Do not pull tasks towards unavailable cpus.\n",
+     "chaos-gate: sa_balance newidle"),
+    # 5) sched_assist/sa_fair.c: chaos 全权接管时跳过 UX 选核插队 / 抢占干预 / 迁移否决
+    ("**/sched_assist/sa_fair.c",
+     "\tif (unlikely(!global_sched_assist_enabled))\n"
+     "\t\treturn;\n"
+     "\n"
+     "\tspin_lock_irqsave(orq->ux_list_lock, irqflag);\n",
+     "\tif (unlikely(!global_sched_assist_enabled))\n"
+     "\t\treturn;\n"
+     "\t/* op13 fork: chaos-gate: sa_fair replace_next (opt/vendor_fix.py) */\n"
+     "\tif (scx_switched_all())\n"
+     "\t\treturn;\n"
+     "\n"
+     "\tspin_lock_irqsave(orq->ux_list_lock, irqflag);\n",
+     "chaos-gate: sa_fair replace_next"),
+    ("**/sched_assist/sa_fair.c",
+     "\t/* this cpu is running in this function, no rcu primitives needed*/\n"
+     "\tcurr = rq->curr;\n",
+     "\t/* op13 fork: chaos-gate: sa_fair check_preempt (opt/vendor_fix.py) */\n"
+     "\tif (scx_switched_all())\n"
+     "\t\treturn;\n"
+     "\n"
+     "\t/* this cpu is running in this function, no rcu primitives needed*/\n"
+     "\tcurr = rq->curr;\n",
+     "chaos-gate: sa_fair check_preempt"),
+    ("**/sched_assist/sa_fair.c",
+     "void android_rvh_can_migrate_task_handler(void *unused, struct task_struct *p, int dst_cpu, int *can_migrate)\n"
+     "{\n"
+     "\tif (should_ux_task_skip_cpu(p, dst_cpu))\n",
+     "void android_rvh_can_migrate_task_handler(void *unused, struct task_struct *p, int dst_cpu, int *can_migrate)\n"
+     "{\n"
+     "\t/* op13 fork: chaos-gate: sa_fair can_migrate (opt/vendor_fix.py) */\n"
+     "\tif (scx_switched_all())\n"
+     "\t\treturn;\n"
+     "\n"
+     "\tif (should_ux_task_skip_cpu(p, dst_cpu))\n",
+     "chaos-gate: sa_fair can_migrate"),
 ]
 
 # ---- 按调用点限频：把一条日志调用语句包成 { if (每分钟最多 3 次) 原语句; }。只用 printk.h 自带的

@@ -434,6 +434,90 @@ FIXES = [
      "\n"
      "\tif (should_ux_task_skip_cpu(p, dst_cpu))\n",
      "chaos-gate: sa_fair can_migrate"),
+    # ---- op13 fork: chaos 语义传感器桥接（配合 opt/patches/0026-sched-ext-chaos-sensor-bridge.patch）----
+    # 6) sched_assist.c: 注册无锁 task 语义只读回调（UX / im_flag / fbg_state / fbg_depth）
+    ("**/sched_assist/sched_assist.c",
+     "#include \"sa_common.h\"\n",
+     "#include \"sa_common.h\"\n"
+     "\n"
+     "/* op13 fork: chaos-sensor: sched_assist task hint (opt/vendor_fix.py) */\n"
+     "extern u64 (*chaos_vendor_task_hint_fn)(const struct task_struct *p);\n"
+     "static u64 chaos_sa_task_hint(const struct task_struct *p)\n"
+     "{\n"
+     "\tstruct oplus_task_struct *ots;\n"
+     "\tu32 ux, im;\n"
+     "\tu8 fbg_st, fbg_dp;\n"
+     "\n"
+     "\tif (unlikely(!p))\n"
+     "\t\treturn 0;\n"
+     "\tots = get_oplus_task_struct((struct task_struct *)p);\n"
+     "\tif (IS_ERR_OR_NULL(ots))\n"
+     "\t\treturn 0;\n"
+     "\tux = (u32)get_ots_ux_state(ots);\n"
+     "\tim = (u32)(READ_ONCE(ots->im_flag) & 0xffffUL);\n"
+     "\tfbg_st = (u8)(READ_ONCE(ots->fbg_state) & 0xff);\n"
+     "\tfbg_dp = (u8)(READ_ONCE(ots->fbg_depth) & 0xff);\n"
+     "\treturn (u64)ux | ((u64)im << 32) | ((u64)fbg_st << 48) | ((u64)fbg_dp << 56);\n"
+     "}\n",
+     "chaos-sensor: sched_assist task hint"),
+    ("**/sched_assist/sched_assist.c",
+     "\tux_debug(\"sched assist init succeed!\\n\");\n"
+     "\treturn 0;\n",
+     "\t/* op13 fork: chaos-sensor: sched_assist register (opt/vendor_fix.py) */\n"
+     "\tWRITE_ONCE(chaos_vendor_task_hint_fn, chaos_sa_task_hint);\n"
+     "\tux_debug(\"sched assist init succeed!\\n\");\n"
+     "\treturn 0;\n",
+     "chaos-sensor: sched_assist register"),
+    # 7) frame_group.c: 注册无锁 frame/cluster 语义只读回调（policy_util / active / preferred / zone）
+    ("**/frame_boost/frame_group.c",
+     "int frame_group_init(void)\n",
+     "/* op13 fork: chaos-sensor: frame_group hint (opt/vendor_fix.py) */\n"
+     "extern u64 (*chaos_vendor_frame_hint_fn)(u32 cluster_id);\n"
+     "static u64 chaos_fbg_frame_hint(u32 cluster_id)\n"
+     "{\n"
+     "\tu64 max_putil = 0;\n"
+     "\tu32 active_mask = 0, pref_mask = 0, zone = 0;\n"
+     "\tint i;\n"
+     "\n"
+     "\tfor (i = DEFAULT_FRAME_GROUP_ID; i < MAX_NUM_FBG_ID; i++) {\n"
+     "\t\tstruct frame_group *grp = READ_ONCE(frame_boost_groups[i]);\n"
+     "\t\tstruct oplus_sched_cluster *pc;\n"
+     "\t\tu64 putil;\n"
+     "\n"
+     "\t\tif (!grp || list_empty_careful(&grp->tasks))\n"
+     "\t\t\tcontinue;\n"
+     "\t\tactive_mask |= (1U << i);\n"
+     "\t\tzone |= (READ_ONCE(grp->frame_zone) & 0xffU);\n"
+     "\t\tpc = READ_ONCE(grp->preferred_cluster);\n"
+     "\t\tif (cluster_id == U32_MAX || (pc && (u32)READ_ONCE(pc->id) == cluster_id)) {\n"
+     "\t\t\tpref_mask |= (1U << i);\n"
+     "\t\t\tputil = (u64)atomic64_read(&grp->policy_util);\n"
+     "\t\t\tif (putil > max_putil)\n"
+     "\t\t\t\tmax_putil = putil;\n"
+     "\t\t}\n"
+     "\t}\n"
+     "\tif (max_putil > 0xffffULL)\n"
+     "\t\tmax_putil = 0xffffULL;\n"
+     "\treturn max_putil | ((u64)(active_mask & 0xffffU) << 16) |\n"
+     "\t       ((u64)(pref_mask & 0xffffU) << 32) | ((u64)(zone & 0xffffU) << 48);\n"
+     "}\n"
+     "\n"
+     "int frame_group_init(void)\n",
+     "chaos-sensor: frame_group hint"),
+    ("**/frame_boost/frame_group.c",
+     "\tif (!build_clusters()) {\n"
+     "\t\tret = -1;\n"
+     "\t\tofb_err(\"failed to build sched cluster\\n\");\n"
+     "\t\tgoto out;\n"
+     "\t}\n",
+     "\tif (!build_clusters()) {\n"
+     "\t\tret = -1;\n"
+     "\t\tofb_err(\"failed to build sched cluster\\n\");\n"
+     "\t\tgoto out;\n"
+     "\t}\n"
+     "\t/* op13 fork: chaos-sensor: frame_group register (opt/vendor_fix.py) */\n"
+     "\tWRITE_ONCE(chaos_vendor_frame_hint_fn, chaos_fbg_frame_hint);\n",
+     "chaos-sensor: frame_group register"),
 ]
 
 # ---- 按调用点限频：把一条日志调用语句包成 { if (每分钟最多 3 次) 原语句; }。只用 printk.h 自带的

@@ -113,6 +113,33 @@ WALT_FIXES = [
         "\t\treturn;\n",
         "chaos-gate: walt do_sched_yield",
     ),
+    (
+        "core_ctl.c",
+        "void sbt_ctl_check(u32 wakeup_ctr_sum)\n"
+        "{\n"
+        "\tstatic int prev_is_sbt_windows;\n"
+        "\tnow_is_sbt = core_ctl_is_sbt(prev_is_sbt_windows, wakeup_ctr_sum);\n"
+        "\tcpumask_t local_cpus;\n",
+        "void sbt_ctl_check(u32 wakeup_ctr_sum)\n"
+        "{\n"
+        "\tstatic int prev_is_sbt_windows;\n"
+        "\tcpumask_t local_cpus;\n"
+        "\n"
+        "\t/* op13 fork: chaos-gate: core_ctl sbt_pause (opt/walt_chaos_gate.py) */\n"
+        "\tif (scx_switched_all()) {\n"
+        "\t\tif (prev_is_sbt && cpumask_weight(&cpus_for_sbt_pause) != 0) {\n"
+        "\t\t\tcpumask_copy(&local_cpus, &cpus_for_sbt_pause);\n"
+        "\t\t\twalt_resume_cpus(&local_cpus, PAUSE_SBT);\n"
+        "\t\t}\n"
+        "\t\tprev_is_sbt = false;\n"
+        "\t\tnow_is_sbt = false;\n"
+        "\t\tprev_is_sbt_windows = sysctl_sched_sbt_delay_windows;\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\n"
+        "\tnow_is_sbt = core_ctl_is_sbt(prev_is_sbt_windows, wakeup_ctr_sum);\n",
+        "chaos-gate: core_ctl sbt_pause",
+    ),
 ]
 
 PENALTY_FIXES = [

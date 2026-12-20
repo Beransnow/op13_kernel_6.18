@@ -363,6 +363,10 @@ vendor/oplus/kernel/cpu/sched/sched_assist/sa_balance.c|chaos-gate: sa_balance n
 vendor/oplus/kernel/cpu/sched/sched_assist/sa_fair.c|chaos-gate: sa_fair replace_next
 vendor/oplus/kernel/cpu/sched/sched_assist/sa_fair.c|chaos-gate: sa_fair check_preempt
 vendor/oplus/kernel/cpu/sched/sched_assist/sa_fair.c|chaos-gate: sa_fair can_migrate
+vendor/oplus/kernel/cpu/sched/sched_assist/sched_assist.c|chaos-sensor: sched_assist task hint
+vendor/oplus/kernel/cpu/sched/sched_assist/sched_assist.c|chaos-sensor: sched_assist register
+vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c|chaos-sensor: frame_group hint
+vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c|chaos-sensor: frame_group register
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"

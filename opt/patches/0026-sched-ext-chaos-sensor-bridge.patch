@@ -1,0 +1,65 @@
+diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
+index 7a95a9b..9c58ec1 100644
+--- a/kernel/sched/ext.c
++++ b/kernel/sched/ext.c
+@@ -42,6 +42,16 @@ static bool scx_switching_all;
+ DEFINE_STATIC_KEY_FALSE(__scx_switched_all);
+ EXPORT_SYMBOL_GPL(__scx_switched_all);
+ 
++/*
++ * op13 fork: lockless read-only vendor semantic sensor bridge for chaos.
++ * Zero overhead when unset or under WALT; vendor modules register handlers
++ * returning packed task/frame metadata without exposing vendor BTF/ABI.
++ */
++u64 (*chaos_vendor_task_hint_fn)(const struct task_struct *p);
++EXPORT_SYMBOL_GPL(chaos_vendor_task_hint_fn);
++u64 (*chaos_vendor_frame_hint_fn)(u32 cluster_id);
++EXPORT_SYMBOL_GPL(chaos_vendor_frame_hint_fn);
++
+ /*
+  * Tracks whether scx_enable() called scx_bypass(true). Used to balance bypass
+  * depth on enable failure. Will be removed when bypass depth is moved into the
+@@ -6894,6 +6904,34 @@ __bpf_kfunc s32 scx_bpf_task_cpu(const struct task_struct *p)
+ 	return task_cpu(p);
+ }
+ 
++/**
++ * scx_bpf_chaos_task_hint - Read packed vendor task semantic hint (0 if none)
++ * @p: task of interest
++ *
++ * Bits [31:0] = UX state, [47:32] = im_flag low 16, [55:48] = fbg_state low 8,
++ * [63:56] = fbg_depth low 8.
++ */
++__bpf_kfunc u64 scx_bpf_chaos_task_hint(const struct task_struct *p)
++{
++	u64 (*fn)(const struct task_struct *p) = READ_ONCE(chaos_vendor_task_hint_fn);
++
++	return fn ? fn(p) : 0;
++}
++
++/**
++ * scx_bpf_chaos_frame_hint - Read packed vendor frame/cluster hint (0 if none)
++ * @cluster_id: target cluster id, or U32_MAX for max across all active groups
++ *
++ * Bits [15:0] = max policy_util, [31:16] = active grp mask,
++ * [47:32] = preferred cluster match mask, [63:48] = frame_zone OR mask.
++ */
++__bpf_kfunc u64 scx_bpf_chaos_frame_hint(u32 cluster_id)
++{
++	u64 (*fn)(u32 cluster_id) = READ_ONCE(chaos_vendor_frame_hint_fn);
++
++	return fn ? fn(cluster_id) : 0;
++}
++
+ /**
+  * scx_bpf_cpu_rq - Fetch the rq of a CPU
+  * @cpu: CPU of the rq
+@@ -7135,6 +7173,8 @@ BTF_ID_FLAGS(func, scx_bpf_get_online_cpumask, KF_ACQUIRE)
+ BTF_ID_FLAGS(func, scx_bpf_put_cpumask, KF_RELEASE)
+ BTF_ID_FLAGS(func, scx_bpf_task_running, KF_RCU)
+ BTF_ID_FLAGS(func, scx_bpf_task_cpu, KF_RCU)
++BTF_ID_FLAGS(func, scx_bpf_chaos_task_hint, KF_RCU)
++BTF_ID_FLAGS(func, scx_bpf_chaos_frame_hint)
+ BTF_ID_FLAGS(func, scx_bpf_cpu_rq)
+ BTF_ID_FLAGS(func, scx_bpf_locked_rq, KF_RET_NULL)
+ BTF_ID_FLAGS(func, scx_bpf_cpu_curr, KF_RET_NULL | KF_RCU_PROTECTED)

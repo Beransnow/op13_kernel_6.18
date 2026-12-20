@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# One-tap KSU Manager action: cycles balanced -> performance -> powersave -> disabled.
+# One-tap KSU Manager action: cycles auto -> performance -> powersave -> disabled.
 MODDIR=${0%/*}
 BIN="$MODDIR/bin/chaos"
 STATE_DIR="/data/adb/chaos"
@@ -16,13 +16,13 @@ if [ -r "$PROF_FILE" ]; then
 fi
 
 if [ "$CUR_STATE" != "enabled" ]; then
-  NEXT="balanced"
+  NEXT="auto"
 else
   case "$CUR_PROF" in
-  balanced)    NEXT="performance" ;;
+  auto)        NEXT="performance" ;;
   performance) NEXT="powersave" ;;
   powersave)   NEXT="disabled" ;;
-  *)           NEXT="balanced" ;;
+  *)           NEXT="auto" ;;
   esac
 fi
 
@@ -34,8 +34,8 @@ elif [ "$CUR_STATE" = "enabled" ]; then
   echo "Switching chaos profile live -> $NEXT..."
   "$BIN" profile "$NEXT"
 else
-  echo "Starting chaos guard --daemon $NEXT..."
-  "$BIN" guard --daemon "$NEXT"
+  echo "Starting chaos ($NEXT, native-gated)..."
+  "$BIN" start "$NEXT"
 fi
 sleep 1
 "$BIN" status | head -n 4

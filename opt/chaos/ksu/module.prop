@@ -1,6 +1,6 @@
 id=chaos_sched
 name=Chaos sched_ext
-version=v3.0
-versionCode=300
+version=v4.3
+versionCode=430
 author=whats_up
-description=Autonomous SM8750 sched_ext scheduler with built-in chaos cpufreq governor pairing, native C drift-guard for ColorOS 17 conflicts, and bootloop-safe auto-rollback to walt.
+description=Native-gated SM8750 sched_ext scheduler (v4.3) with ColorOS sensor bridge, built-in 1:1 chaos cpufreq governor, zero-daemon auto profile, and bootloop-safe rollback to walt.

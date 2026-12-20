@@ -1,5 +1,6 @@
 #!/system/bin/sh
-# Boot-time launcher for Chaos sched_ext (v3.0) with bootloop protection.
+# Boot-time one-shot launcher for Chaos sched_ext (v4.3, zero-daemon native-gated)
+# with 2-fail bootloop protection back to stock walt.
 MODDIR=${0%/*}
 BIN="$MODDIR/bin/chaos"
 STATE_DIR="/data/adb/chaos"
@@ -15,13 +16,13 @@ log() {
 [ -x "$BIN" ] || { log "ERROR: $BIN missing"; exit 1; }
 [ -r /sys/kernel/sched_ext/state ] || { log "ERROR: sched_ext unavailable"; exit 1; }
 
-# Wait for Android boot completion and early init/Scene settle.
+# Wait for Android boot completion and early init settle.
 i=0
 while [ "$(getprop sys.boot_completed)" != "1" ] && [ "$i" -lt 120 ]; do
   sleep 1
   i=$((i + 1))
 done
-sleep 15
+sleep 10
 
 # Bootloop protection: refuse auto-attach after 2 consecutive failed boots.
 FAILS=0
@@ -37,11 +38,11 @@ fi
 echo $((FAILS + 1)) > "$FAIL_FILE"
 sync
 
-PROFILE="balanced"
+PROFILE="auto"
 if [ -r "$PROF_FILE" ]; then
   P=$(cat "$PROF_FILE" 2>/dev/null | tr -d ' \r\n')
   case "$P" in
-  balanced|performance|powersave) PROFILE="$P" ;;
+  auto|balanced|performance|powersave) PROFILE="$P" ;;
   disabled|off)
     rm -f "$FAIL_FILE"
     log "DISABLED by profile=$P; staying on stock walt"
@@ -50,13 +51,13 @@ if [ -r "$PROF_FILE" ]; then
   esac
 fi
 
-log "Starting chaos guard --daemon $PROFILE (attempt $((FAILS + 1)))"
-"$BIN" guard --daemon "$PROFILE" >> "$LOG_FILE" 2>&1 || {
-  log "ERROR: chaos guard failed to launch"
+log "Starting chaos one-shot ($PROFILE, attempt $((FAILS + 1)))"
+"$BIN" start "$PROFILE" >> "$LOG_FILE" 2>&1 || {
+  log "ERROR: chaos start failed"
   exit 1
 }
 
-# Verify health after 30 s before clearing bootloop counter.
+# Verify health after 30 s before clearing bootloop counter, then exit (zero resident daemon).
 sleep 30
 SCX_STATE=$(cat /sys/kernel/sched_ext/state 2>/dev/null)
 SCX_REJ=$(cat /sys/kernel/sched_ext/nr_rejected 2>/dev/null)

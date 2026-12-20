@@ -135,15 +135,27 @@ static const struct conflict_knob conflict_knobs[] = {
 		NULL, "walt", false, true,
 	},
 	/*
-	 * Zero cpufreq_chaos down_rate_limit_us ONLY (keep up_rate_limit_us at
-	 * stock 500 us for cluster-level upward coalescing across all 6 C0 cores).
-	 * With down_delay_ns=0, idle drops are NEVER blocked (zero NOHZ Fmax latch),
-	 * while chaos.bpf.c acts as the sole busy downward rate limiter.
+	 * Zero both up_rate_limit_us and down_rate_limit_us on cpufreq_chaos so
+	 * chaos.bpf.c is the single authoritative DVFS rate limiter:
+	 *  - down_delay_ns=0 guarantees instant idle drops (zero NOHZ Fmax latch);
+	 *  - up_delay_ns=0 prevents a 500 us recovery lockout right after a brief
+	 *    micro-idle drop, while chaos.bpf.c still rate-limits small upward
+	 *    nudges (500 us) and busy downward steps (4 ms cluster-wide).
 	 */
+	{
+		"chaos_up0",
+		"/sys/devices/system/cpu/cpufreq/policy0/chaos/up_rate_limit_us",
+		"0", "500", false, true,
+	},
 	{
 		"chaos_dn0",
 		"/sys/devices/system/cpu/cpufreq/policy0/chaos/down_rate_limit_us",
 		"0", "4000", false, true,
+	},
+	{
+		"chaos_up6",
+		"/sys/devices/system/cpu/cpufreq/policy6/chaos/up_rate_limit_us",
+		"0", "500", false, true,
 	},
 	{
 		"chaos_dn6",
@@ -202,8 +214,8 @@ static const struct chaos_cfg preset_auto = {
 	.headroom_pct      = 106,	/* Whisper-cool idle; surges to 116% on active frame */
 	.c0_t0_floor       = 0,		/* No idle floor; surges to 235 (~960 MHz) on frame */
 	.c1_min_perf       = 0,		/* hw min 1017 MHz at idle */
-	.c1_promote_util   = 760,
-	.c1_demote_util    = 520,
+	.c1_promote_util   = 700,
+	.c1_demote_util    = 480,
 	.c1_promote_uclamp = 560,
 	.c1_stay_ms        = 28,
 	.t0_uclamp_min     = 128,

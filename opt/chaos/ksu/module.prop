@@ -1,6 +1,6 @@
 id=chaos_sched
 name=Chaos sched_ext
-version=v5.4
-versionCode=540
+version=v5.5
+versionCode=550
 author=whats_up
-description=Native-gated SM8750 sched_ext scheduler (v5.4): zero-subprog JIT, timer-free deadlock-proof DVFS, grace-guarded Dekker O(1) DSQ bypass, starvation-free WAKE_SYNC, GAME frame synergy, top-app launch boost, and bootloop-safe rollback to walt.
+description=Native-gated SM8750 sched_ext scheduler (v5.5): zero-subprog JIT, timer-free symmetric 0us DVFS + C1 down-gate, C0 EM knee 700/480, active-frame fputil floor, zero-kfunc idle fast-return, and bootloop-safe rollback to walt.

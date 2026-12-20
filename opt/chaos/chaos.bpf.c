@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * chaos.bpf.c - General-purpose, multi-scenario sched_ext BPF scheduler (v5.4)
+ * chaos.bpf.c - General-purpose, multi-scenario sched_ext BPF scheduler (v5.5)
  * for Snapdragon 8 Elite (SM8750 Oryon 2+6: C0=cpu0..5 cap=836 max=3532 MHz,
  * C1=cpu6..7 cap=1024 max=4089 MHz, dual 12 MiB L2 clusters) paired with
  * built-in cpufreq_chaos + ColorOS semantic sensor bridge (Run #130+).
@@ -78,8 +78,8 @@ static const struct chaos_cfg default_cfg = {
 	.headroom_pct      = 106,
 	.c0_t0_floor       = 0,		/* Whisper-cool idle; surges dynamically on active frame */
 	.c1_min_perf       = 0,
-	.c1_promote_util   = 760,
-	.c1_demote_util    = 520,
+	.c1_promote_util   = 700,
+	.c1_demote_util    = 480,
 	.c1_promote_uclamp = 560,
 	.c1_stay_ms        = 28,
 	.t0_uclamp_min     = 128,
@@ -116,6 +116,7 @@ static u32 dsq_hint_mask __attribute__((aligned(64)));		/* Dekker-safe non-empty
 static u64 dsq_enq_ts[8] __attribute__((aligned(64)));		/* Last enqueue ts per DSQ (direct_dispatch grace) */
 static u64 game_active_until_ts __attribute__((aligned(64)));	/* Active FRAME_GROUP_GAME window */
 static u64 c0_last_down_ts __attribute__((aligned(64)));	/* C0 cluster-wide busy drop gate */
+static u64 c1_last_down_ts __attribute__((aligned(64)));	/* C1 cluster-wide busy drop gate */
 
 struct task_ctx {
 	u64 vtime;			/* Per-task virtual time */
@@ -597,15 +598,16 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 					headroom = 116;
 				if (tier == TIER_INTERACTIVE && frame_elig && fputil >= 160) {
 					/*
-					 * Proportional SM8750 EM sweet-spot floor from fputil:
-					 * 1152 MHz (perf~330) up to 1555 MHz (perf~430).
+					 * Proportional SM8750 EM golden sweet-spot floor from fputil:
+					 * 1152 MHz (perf~330) for light scroll up to 1996 MHz (perf~565,
+					 * still cheaper than C1 Fmin 1017 MHz) for heavy 120Hz feeds.
 					 */
-					u32 f_floor = 260U + (fputil >> 2);
+					u32 f_floor = 260U + (fputil >> 1);
 
 					if (f_floor < 330U)
 						f_floor = 330U;
-					else if (f_floor > 430U)
-						f_floor = 430U;
+					else if (f_floor > 565U)
+						f_floor = 565U;
 					if (c0_floor < f_floor)
 						c0_floor = f_floor;
 				}
@@ -661,15 +663,16 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 		}
 	}
 
-	/* Cluster-wide 4 ms gate on busy C0 downward steps (never blocks idle drops!). */
-	if (c0 && target < prev && target > 0) {
-		u64 cdl = CHAOS_READ_ONCE(c0_last_down_ts);
+	/* Cluster-wide 4 ms gate on busy downward steps (never blocks idle drops!). */
+	if (target < prev && target > 0) {
+		u64 *cdl_ptr = c0 ? &c0_last_down_ts : &c1_last_down_ts;
+		u64 cdl = CHAOS_READ_ONCE(*cdl_ptr);
 
 		if (cdl && now > cdl && (now - cdl) < DVFS_DOWN_INTERVAL_NS) {
 			stat_inc(st, STAT_DVFS_RATELIMIT);
 			return;
 		}
-		CHAOS_WRITE_ONCE(c0_last_down_ts, now);
+		CHAOS_WRITE_ONCE(*cdl_ptr, now);
 	}
 
 	cctx->last_perf = target;
@@ -1387,13 +1390,19 @@ void BPF_STRUCT_OPS(chaos_dispatch, s32 cpu, struct task_struct *prev)
 	/* Reset bounded SCX_WAKE_SYNC budget whenever CPU enters dispatch(). */
 	cctx->sync_streak = 0;
 
-	u64 now = bpf_ktime_get_ns();
-
 	/* Ultra-fast empty path (~89% of daily UI dispatches): zero rhashtable lookups! */
 	if (likely(!dhint)) {
-		drop_cpuperf_idle(cpu, cctx, st, now);
+		u32 bit = 1U << (cpu & 7);
+
+		if (likely(cctx->last_perf == 0 && cctx->cur_tier == 0 &&
+			   cctx->is_busy == 0 && cctx->last_idle_ts != 0 &&
+			   !(CHAOS_READ_ONCE(cpu_flush_mask) & bit)))
+			return;
+		drop_cpuperf_idle(cpu, cctx, st, bpf_ktime_get_ns());
 		return;
 	}
+
+	u64 now = bpf_ktime_get_ns();
 
 	u32 seq = cctx->disp_seq++;
 

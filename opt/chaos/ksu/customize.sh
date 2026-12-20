@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# KernelSU installer for Chaos sched_ext (v5.4)
+# KernelSU installer for Chaos sched_ext (v5.5)
 SKIPUNZIP=0
 
 if [ ! -r /sys/kernel/sched_ext/state ]; then
@@ -18,7 +18,7 @@ set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/action.sh" 0 0 0755
 set_perm "$MODPATH/uninstall.sh" 0 0 0755
 
-ui_print "- Installed Chaos sched_ext v5.4 (native-gated, zero-daemon)"
+ui_print "- Installed Chaos sched_ext v5.5 (native-gated, zero-daemon)"
 ui_print "- Profile config: /data/adb/chaos/profile (auto|performance|powersave|balanced|disabled)"
 ui_print "- Action button cycles: auto -> performance -> powersave -> disabled"
 ui_print "- Bootloop guard: auto-falls back to walt after 2 failed boots"

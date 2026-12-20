@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * chaos.h - Shared definitions for the chaos sched_ext scheduler (v5.4)
+ * chaos.h - Shared definitions for the chaos sched_ext scheduler (v5.5)
  * targeting Snapdragon 8 Elite (SM8750 Oryon 2+6, dual 12 MiB L2 clusters)
  * paired with the built-in cpufreq_chaos governor on Android 17 / Linux 6.18.
  */

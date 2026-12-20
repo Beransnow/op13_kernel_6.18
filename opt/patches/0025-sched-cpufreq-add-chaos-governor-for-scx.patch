@@ -1,0 +1,765 @@
+diff --git a/kernel/sched/build_utility.c b/kernel/sched/build_utility.c
+index e2cf3b08d..b211cf9ad 100644
+--- a/kernel/sched/build_utility.c
++++ b/kernel/sched/build_utility.c
+@@ -68,6 +68,10 @@
+ # include "cpufreq_schedutil.c"
+ #endif
+ 
++#if defined(CONFIG_CPU_FREQ_GOV_SCHEDUTIL) && defined(CONFIG_SCHED_CLASS_EXT)
++# include "cpufreq_chaos.c"
++#endif
++
+ #include "debug.c"
+ 
+ #ifdef CONFIG_SCHEDSTATS
+diff --git a/kernel/sched/cpufreq_chaos.c b/kernel/sched/cpufreq_chaos.c
+new file mode 100644
+index 000000000..859073b92
+--- /dev/null
++++ b/kernel/sched/cpufreq_chaos.c
+@@ -0,0 +1,744 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * cpufreq_chaos.c - cpufreq governor driven directly by sched_ext.
++ *
++ * The governor follows the sched_ext per-CPU performance target and uses a
++ * single-layer utilization -> frequency mapping.  When sched_ext is switched
++ * all, the mapping is exact (no schedutil headroom); otherwise it tracks the
++ * schedutil-style utilization path as a safe fallback while SCX is not
++ * controlling the whole machine.
++ *
++ * Optional Energy Model lookup skips inefficient OPPs.  Frequency updates are
++ * asymmetric: upward moves are rate limited and downward moves use a separate
++ * (typically longer) rate limit, while DL requests can force an upward move.
++ */
++
++#include <linux/energy_model.h>
++#include <linux/sched/cpufreq.h>
++
++#define CHAOS_UP_RATE_LIMIT_US_DEFAULT		500
++#define CHAOS_DOWN_RATE_LIMIT_US_DEFAULT	4000
++#define CHAOS_RATE_LIMIT_US_MAX			1000000
++
++/*
++ * Local non-ABI flag: this kernel folded DL utilization into
++ * effective_cpu_util() and dropped SCHED_CPUFREQ_DL.
++ */
++#define CHAOS_CPUFREQ_DL			(1U << 1)
++
++struct chaos_tunables {
++	struct gov_attr_set	attr_set;
++	unsigned int		up_rate_limit_us;
++	unsigned int		down_rate_limit_us;
++	unsigned int		skip_ineff_opp;
++};
++
++struct chaos_policy {
++	struct cpufreq_policy	*policy;
++
++	struct chaos_tunables	*tunables;
++	struct list_head	tunables_hook;
++
++	raw_spinlock_t		update_lock;
++	u64			last_freq_update_time;
++	s64			up_delay_ns;
++	s64			down_delay_ns;
++	unsigned int		next_freq;
++	unsigned int		cached_raw_freq;
++
++	/* The following fields are only needed if fast switch is unavailable. */
++	struct irq_work		irq_work;
++	struct kthread_work	work;
++	struct mutex		work_lock;
++	struct kthread_worker	worker;
++	struct task_struct	*thread;
++	bool			work_in_progress;
++
++	bool			limits_changed;
++	bool			need_freq_update;
++};
++
++struct chaos_cpu {
++	struct update_util_data	update_util;
++	struct chaos_policy	*cg_policy;
++	unsigned int		cpu;
++	unsigned long		util;
++	unsigned long		bw_min;
++	u64			last_update;
++};
++
++static DEFINE_PER_CPU(struct chaos_cpu, chaos_cpu);
++
++static void chaos_update_delays(struct chaos_policy *cg_policy)
++{
++	struct chaos_tunables *tunables = cg_policy->tunables;
++
++	/* Cast before multiplication to force 64-bit arithmetic. */
++	WRITE_ONCE(cg_policy->up_delay_ns,
++		   (s64)READ_ONCE(tunables->up_rate_limit_us) * NSEC_PER_USEC);
++	WRITE_ONCE(cg_policy->down_delay_ns,
++		   (s64)READ_ONCE(tunables->down_rate_limit_us) * NSEC_PER_USEC);
++}
++
++static void chaos_update_delays_sync(struct chaos_policy *cg_policy)
++{
++	mutex_lock(&cg_policy->tunables->attr_set.update_lock);
++	chaos_update_delays(cg_policy);
++	mutex_unlock(&cg_policy->tunables->attr_set.update_lock);
++}
++
++static void chaos_get_util(struct chaos_cpu *cg_cpu, unsigned long max_cap)
++{
++	unsigned long scx_perf = scx_cpuperf_target(cg_cpu->cpu);
++	unsigned long util = (scx_perf * max_cap) >> SCHED_CAPACITY_SHIFT;
++	unsigned long min = 0, max = max_cap;
++
++	if (scx_switched_all()) {
++		util = effective_cpu_util(cg_cpu->cpu, util, &min, &max);
++		cg_cpu->bw_min = min;
++		/* Exact 1:1 SCX mapping, without a second map_util_perf() boost. */
++		cg_cpu->util = clamp(util, min, max);
++	} else {
++		util += cpu_util_cfs_boost(cg_cpu->cpu);
++		util = effective_cpu_util(cg_cpu->cpu, util, &min, &max);
++		cg_cpu->bw_min = min;
++		cg_cpu->util = sugov_effective_cpu_perf(cg_cpu->cpu, util, min, max);
++	}
++}
++
++static unsigned int chaos_commit_flags(struct chaos_cpu *cg_cpu,
++					      unsigned int flags)
++{
++	/*
++	 * Kernel 6.18 has no SCHED_CPUFREQ_DL flag anymore (DL utilization is
++	 * folded into effective_cpu_util()).  Recreate the old DL rate-limit
++	 * bypass using the same bandwidth comparison as schedutil's
++	 * ignore_dl_rate_limit().
++	 */
++	if (cpu_bw_dl(cpu_rq(cg_cpu->cpu)) > cg_cpu->bw_min)
++		flags |= CHAOS_CPUFREQ_DL;
++
++	return flags;
++}
++
++static unsigned int chaos_get_next_freq(struct chaos_policy *cg_policy,
++					unsigned long util, unsigned long max_cap)
++{
++	struct cpufreq_policy *policy = cg_policy->policy;
++	unsigned int freq = 0;
++
++	if (READ_ONCE(cg_policy->tunables->skip_ineff_opp)) {
++		struct em_perf_domain *pd = em_cpu_get(policy->cpu);
++
++		if (pd) {
++			struct em_perf_table *em_table;
++
++			rcu_read_lock();
++			em_table = rcu_dereference(pd->em_table);
++			if (em_table) {
++				int idx = em_pd_get_efficient_state(em_table->state, pd,
++								    min(util, max_cap));
++
++				freq = em_table->state[idx].frequency;
++			}
++			rcu_read_unlock();
++		}
++	}
++
++	if (!freq)
++		freq = map_util_freq(util, get_capacity_ref_freq(policy), max_cap);
++
++	if (freq == cg_policy->cached_raw_freq && !cg_policy->need_freq_update)
++		return cg_policy->next_freq;
++
++	cg_policy->cached_raw_freq = freq;
++	return cpufreq_driver_resolve_freq(policy, freq);
++}
++
++static void chaos_note_limits_change(struct chaos_policy *cg_policy)
++{
++	if (unlikely(READ_ONCE(cg_policy->limits_changed))) {
++		WRITE_ONCE(cg_policy->limits_changed, false);
++		cg_policy->need_freq_update = true;
++
++		/*
++		 * The limits_changed update must occur before limits are read
++		 * in cpufreq_driver_resolve_freq(); pair with chaos_limits().
++		 */
++		smp_mb();
++	}
++}
++
++static bool chaos_should_commit(struct chaos_policy *cg_policy, u64 time,
++				unsigned int next_f, unsigned int flags)
++{
++	s64 delta_ns;
++
++	if (!cpufreq_this_cpu_can_update(cg_policy->policy))
++		return false;
++
++	if (unlikely(READ_ONCE(cg_policy->limits_changed))) {
++		/*
++		 * Limits changed after chaos_get_next_freq() already selected
++		 * next_f.  Do not commit that stale value: leave need_freq_update
++		 * set so the next callback recomputes it with the new limits.
++		 */
++		chaos_note_limits_change(cg_policy);
++		return false;
++	}
++
++	if (cg_policy->need_freq_update) {
++		cg_policy->need_freq_update = false;
++
++		if (cg_policy->next_freq == next_f &&
++		    !cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS))
++			return false;
++
++		/* A limits change (or DL override) bypasses rate limiting. */
++		goto commit;
++	}
++
++	if (cg_policy->next_freq == next_f)
++		return false;
++
++	delta_ns = time - cg_policy->last_freq_update_time;
++
++	if (next_f > cg_policy->next_freq) {
++		if (!(flags & CHAOS_CPUFREQ_DL) &&
++		    delta_ns < READ_ONCE(cg_policy->up_delay_ns))
++			return false;
++	} else if (next_f < cg_policy->next_freq) {
++		if (delta_ns < READ_ONCE(cg_policy->down_delay_ns))
++			return false;
++	}
++
++commit:
++	cg_policy->next_freq = next_f;
++	cg_policy->last_freq_update_time = time;
++	return true;
++}
++
++static void chaos_deferred_update(struct chaos_policy *cg_policy)
++{
++	if (!cg_policy->work_in_progress) {
++		cg_policy->work_in_progress = true;
++		irq_work_queue(&cg_policy->irq_work);
++	}
++}
++
++static void chaos_update_single(struct update_util_data *hook, u64 time,
++				unsigned int flags)
++{
++	struct chaos_cpu *cg_cpu = container_of(hook, struct chaos_cpu, update_util);
++	struct chaos_policy *cg_policy = cg_cpu->cg_policy;
++	unsigned long max_cap;
++	unsigned int next_f;
++
++	if (!cpufreq_this_cpu_can_update(cg_policy->policy))
++		return;
++
++	chaos_note_limits_change(cg_policy);
++
++	max_cap = arch_scale_cpu_capacity(cg_cpu->cpu);
++	cg_cpu->last_update = time;
++
++	chaos_get_util(cg_cpu, max_cap);
++	flags = chaos_commit_flags(cg_cpu, flags);
++	next_f = chaos_get_next_freq(cg_policy, cg_cpu->util, max_cap);
++
++	if (!chaos_should_commit(cg_policy, time, next_f, flags))
++		return;
++
++	if (cg_policy->policy->fast_switch_enabled) {
++		cpufreq_driver_fast_switch(cg_policy->policy, next_f);
++	} else {
++		raw_spin_lock(&cg_policy->update_lock);
++		chaos_deferred_update(cg_policy);
++		raw_spin_unlock(&cg_policy->update_lock);
++	}
++}
++
++static void chaos_update_shared(struct update_util_data *hook, u64 time,
++				unsigned int flags)
++{
++	struct chaos_cpu *cg_cpu = container_of(hook, struct chaos_cpu, update_util);
++	struct chaos_policy *cg_policy = cg_cpu->cg_policy;
++	struct cpufreq_policy *policy = cg_policy->policy;
++	unsigned long util = 0, max_cap;
++	unsigned int next_f, j;
++
++	max_cap = arch_scale_cpu_capacity(cg_cpu->cpu);
++
++	raw_spin_lock(&cg_policy->update_lock);
++
++	if (!cpufreq_this_cpu_can_update(policy)) {
++		raw_spin_unlock(&cg_policy->update_lock);
++		return;
++	}
++
++	chaos_note_limits_change(cg_policy);
++
++	cg_cpu->last_update = time;
++
++	for_each_cpu(j, policy->cpus) {
++		struct chaos_cpu *j_cg_cpu = &per_cpu(chaos_cpu, j);
++
++		chaos_get_util(j_cg_cpu, max_cap);
++		util = max(j_cg_cpu->util, util);
++	}
++
++	flags = chaos_commit_flags(cg_cpu, flags);
++	next_f = chaos_get_next_freq(cg_policy, util, max_cap);
++
++	if (chaos_should_commit(cg_policy, time, next_f, flags)) {
++		if (policy->fast_switch_enabled)
++			cpufreq_driver_fast_switch(policy, next_f);
++		else
++			chaos_deferred_update(cg_policy);
++	}
++
++	raw_spin_unlock(&cg_policy->update_lock);
++}
++
++static void chaos_work(struct kthread_work *work)
++{
++	struct chaos_policy *cg_policy = container_of(work, struct chaos_policy, work);
++	unsigned int freq;
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&cg_policy->update_lock, flags);
++	freq = cg_policy->next_freq;
++	cg_policy->work_in_progress = false;
++	raw_spin_unlock_irqrestore(&cg_policy->update_lock, flags);
++
++	mutex_lock(&cg_policy->work_lock);
++	__cpufreq_driver_target(cg_policy->policy, freq, CPUFREQ_RELATION_L);
++	mutex_unlock(&cg_policy->work_lock);
++}
++
++static void chaos_irq_work(struct irq_work *irq_work)
++{
++	struct chaos_policy *cg_policy;
++
++	cg_policy = container_of(irq_work, struct chaos_policy, irq_work);
++
++	kthread_queue_work(&cg_policy->worker, &cg_policy->work);
++}
++
++/************************** sysfs interface ************************/
++
++static struct chaos_tunables *chaos_global_tunables;
++static DEFINE_MUTEX(chaos_global_tunables_lock);
++
++static inline struct chaos_tunables *to_chaos_tunables(struct gov_attr_set *attr_set)
++{
++	return container_of(attr_set, struct chaos_tunables, attr_set);
++}
++
++static ssize_t chaos_up_rate_limit_us_show(struct gov_attr_set *attr_set,
++					   char *buf)
++{
++	struct chaos_tunables *tunables = to_chaos_tunables(attr_set);
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(tunables->up_rate_limit_us));
++}
++
++static ssize_t chaos_up_rate_limit_us_store(struct gov_attr_set *attr_set,
++					    const char *buf, size_t count)
++{
++	struct chaos_tunables *tunables = to_chaos_tunables(attr_set);
++	struct chaos_policy *cg_policy;
++	unsigned int val;
++
++	if (kstrtouint(buf, 10, &val) || val > CHAOS_RATE_LIMIT_US_MAX)
++		return -EINVAL;
++
++	mutex_lock(&attr_set->update_lock);
++	WRITE_ONCE(tunables->up_rate_limit_us, val);
++	list_for_each_entry(cg_policy, &attr_set->policy_list, tunables_hook)
++		chaos_update_delays(cg_policy);
++	mutex_unlock(&attr_set->update_lock);
++
++	return count;
++}
++
++static ssize_t chaos_down_rate_limit_us_show(struct gov_attr_set *attr_set,
++					     char *buf)
++{
++	struct chaos_tunables *tunables = to_chaos_tunables(attr_set);
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(tunables->down_rate_limit_us));
++}
++
++static ssize_t chaos_down_rate_limit_us_store(struct gov_attr_set *attr_set,
++					      const char *buf, size_t count)
++{
++	struct chaos_tunables *tunables = to_chaos_tunables(attr_set);
++	struct chaos_policy *cg_policy;
++	unsigned int val;
++
++	if (kstrtouint(buf, 10, &val) || val > CHAOS_RATE_LIMIT_US_MAX)
++		return -EINVAL;
++
++	mutex_lock(&attr_set->update_lock);
++	WRITE_ONCE(tunables->down_rate_limit_us, val);
++	list_for_each_entry(cg_policy, &attr_set->policy_list, tunables_hook)
++		chaos_update_delays(cg_policy);
++	mutex_unlock(&attr_set->update_lock);
++
++	return count;
++}
++
++static ssize_t chaos_skip_ineff_opp_show(struct gov_attr_set *attr_set,
++					char *buf)
++{
++	struct chaos_tunables *tunables = to_chaos_tunables(attr_set);
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(tunables->skip_ineff_opp));
++}
++
++static ssize_t chaos_skip_ineff_opp_store(struct gov_attr_set *attr_set,
++					  const char *buf, size_t count)
++{
++	struct chaos_tunables *tunables = to_chaos_tunables(attr_set);
++	unsigned int val;
++
++	if (kstrtouint(buf, 10, &val) || val > 1)
++		return -EINVAL;
++
++	WRITE_ONCE(tunables->skip_ineff_opp, val);
++	return count;
++}
++
++static struct governor_attr chaos_up_rate_limit_us =
++	__ATTR(up_rate_limit_us, 0644, chaos_up_rate_limit_us_show,
++	       chaos_up_rate_limit_us_store);
++static struct governor_attr chaos_down_rate_limit_us =
++	__ATTR(down_rate_limit_us, 0644, chaos_down_rate_limit_us_show,
++	       chaos_down_rate_limit_us_store);
++static struct governor_attr chaos_skip_ineff_opp =
++	__ATTR(skip_ineff_opp, 0644, chaos_skip_ineff_opp_show,
++	       chaos_skip_ineff_opp_store);
++
++static struct attribute *chaos_attrs[] = {
++	&chaos_up_rate_limit_us.attr,
++	&chaos_down_rate_limit_us.attr,
++	&chaos_skip_ineff_opp.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(chaos);
++
++static void chaos_tunables_free(struct kobject *kobj)
++{
++	struct gov_attr_set *attr_set = to_gov_attr_set(kobj);
++
++	kfree(to_chaos_tunables(attr_set));
++}
++
++static const struct kobj_type chaos_tunables_ktype = {
++	.default_groups	= chaos_groups,
++	.sysfs_ops	= &governor_sysfs_ops,
++	.release	= &chaos_tunables_free,
++};
++
++/********************** cpufreq governor interface *********************/
++
++static struct cpufreq_governor chaos_gov;
++
++static struct chaos_policy *chaos_policy_alloc(struct cpufreq_policy *policy)
++{
++	struct chaos_policy *cg_policy;
++
++	cg_policy = kzalloc(sizeof(*cg_policy), GFP_KERNEL);
++	if (!cg_policy)
++		return NULL;
++
++	cg_policy->policy = policy;
++	raw_spin_lock_init(&cg_policy->update_lock);
++	return cg_policy;
++}
++
++static void chaos_policy_free(struct chaos_policy *cg_policy)
++{
++	kfree(cg_policy);
++}
++
++static int chaos_kthread_create(struct chaos_policy *cg_policy)
++{
++	struct task_struct *thread;
++	struct sched_attr attr = {
++		.size		= sizeof(struct sched_attr),
++		.sched_policy	= SCHED_DEADLINE,
++		.sched_flags	= SCHED_FLAG_SUGOV,
++		.sched_nice	= 0,
++		.sched_priority	= 0,
++		.sched_runtime	= NSEC_PER_MSEC,
++		.sched_deadline = 10 * NSEC_PER_MSEC,
++		.sched_period	= 10 * NSEC_PER_MSEC,
++	};
++	struct cpufreq_policy *policy = cg_policy->policy;
++	int ret;
++
++	/* kthread only required for slow path */
++	if (policy->fast_switch_enabled)
++		return 0;
++
++	kthread_init_work(&cg_policy->work, chaos_work);
++	kthread_init_worker(&cg_policy->worker);
++	thread = kthread_create(kthread_worker_fn, &cg_policy->worker,
++				"chaosgov:%d",
++				cpumask_first(policy->related_cpus));
++	if (IS_ERR(thread)) {
++		pr_err("failed to create chaosgov thread: %ld\n", PTR_ERR(thread));
++		return PTR_ERR(thread);
++	}
++
++	ret = sched_setattr_nocheck(thread, &attr);
++	if (ret) {
++		kthread_stop(thread);
++		pr_warn("%s: failed to set SCHED_DEADLINE\n", __func__);
++		return ret;
++	}
++
++	cg_policy->thread = thread;
++	if (policy->dvfs_possible_from_any_cpu)
++		set_cpus_allowed_ptr(thread, policy->related_cpus);
++	else
++		kthread_bind_mask(thread, policy->related_cpus);
++
++	init_irq_work(&cg_policy->irq_work, chaos_irq_work);
++	mutex_init(&cg_policy->work_lock);
++
++	wake_up_process(thread);
++
++	return 0;
++}
++
++static void chaos_kthread_stop(struct chaos_policy *cg_policy)
++{
++	/* kthread only required for slow path */
++	if (cg_policy->policy->fast_switch_enabled)
++		return;
++
++	kthread_flush_worker(&cg_policy->worker);
++	kthread_stop(cg_policy->thread);
++	mutex_destroy(&cg_policy->work_lock);
++}
++
++static struct chaos_tunables *chaos_tunables_alloc(struct chaos_policy *cg_policy)
++{
++	struct chaos_tunables *tunables;
++
++	tunables = kzalloc(sizeof(*tunables), GFP_KERNEL);
++	if (tunables) {
++		gov_attr_set_init(&tunables->attr_set, &cg_policy->tunables_hook);
++		if (!have_governor_per_policy())
++			chaos_global_tunables = tunables;
++	}
++	return tunables;
++}
++
++static void chaos_clear_global_tunables(void)
++{
++	if (!have_governor_per_policy())
++		chaos_global_tunables = NULL;
++}
++
++static int chaos_init(struct cpufreq_policy *policy)
++{
++	struct chaos_policy *cg_policy;
++	struct chaos_tunables *tunables;
++	int ret = 0;
++
++	/* State should be equivalent to EXIT */
++	if (policy->governor_data)
++		return -EBUSY;
++
++	cpufreq_enable_fast_switch(policy);
++
++	cg_policy = chaos_policy_alloc(policy);
++	if (!cg_policy) {
++		ret = -ENOMEM;
++		goto disable_fast_switch;
++	}
++
++	ret = chaos_kthread_create(cg_policy);
++	if (ret)
++		goto free_cg_policy;
++
++	mutex_lock(&chaos_global_tunables_lock);
++
++	if (chaos_global_tunables) {
++		if (WARN_ON(have_governor_per_policy())) {
++			ret = -EINVAL;
++			goto stop_kthread;
++		}
++		policy->governor_data = cg_policy;
++		cg_policy->tunables = chaos_global_tunables;
++
++		gov_attr_set_get(&chaos_global_tunables->attr_set,
++				 &cg_policy->tunables_hook);
++		goto out;
++	}
++
++	tunables = chaos_tunables_alloc(cg_policy);
++	if (!tunables) {
++		ret = -ENOMEM;
++		goto stop_kthread;
++	}
++
++	tunables->up_rate_limit_us = CHAOS_UP_RATE_LIMIT_US_DEFAULT;
++	tunables->down_rate_limit_us = CHAOS_DOWN_RATE_LIMIT_US_DEFAULT;
++	tunables->skip_ineff_opp = 1;
++
++	policy->governor_data = cg_policy;
++	cg_policy->tunables = tunables;
++
++	ret = kobject_init_and_add(&tunables->attr_set.kobj, &chaos_tunables_ktype,
++				   get_governor_parent_kobj(policy), "%s",
++				   chaos_gov.name);
++	if (ret)
++		goto fail;
++
++out:
++	/*
++	 * Changing the cpufreq governor changes the EAS view of capacity, so
++	 * rebuild sched domains just like schedutil does.
++	 */
++	em_rebuild_sched_domains();
++	mutex_unlock(&chaos_global_tunables_lock);
++	return 0;
++
++fail:
++	kobject_put(&tunables->attr_set.kobj);
++	policy->governor_data = NULL;
++	chaos_clear_global_tunables();
++
++stop_kthread:
++	chaos_kthread_stop(cg_policy);
++	mutex_unlock(&chaos_global_tunables_lock);
++
++free_cg_policy:
++	chaos_policy_free(cg_policy);
++
++disable_fast_switch:
++	cpufreq_disable_fast_switch(policy);
++
++	pr_err("chaos: initialization failed (error %d)\n", ret);
++	return ret;
++}
++
++static void chaos_exit(struct cpufreq_policy *policy)
++{
++	struct chaos_policy *cg_policy = policy->governor_data;
++	struct chaos_tunables *tunables = cg_policy->tunables;
++	unsigned int count;
++
++	mutex_lock(&chaos_global_tunables_lock);
++
++	count = gov_attr_set_put(&tunables->attr_set, &cg_policy->tunables_hook);
++	policy->governor_data = NULL;
++	if (!count)
++		chaos_clear_global_tunables();
++
++	mutex_unlock(&chaos_global_tunables_lock);
++
++	chaos_kthread_stop(cg_policy);
++	chaos_policy_free(cg_policy);
++	cpufreq_disable_fast_switch(policy);
++
++	em_rebuild_sched_domains();
++}
++
++static int chaos_start(struct cpufreq_policy *policy)
++{
++	struct chaos_policy *cg_policy = policy->governor_data;
++	void (*uu)(struct update_util_data *data, u64 time, unsigned int flags);
++	unsigned int cpu;
++
++	chaos_update_delays_sync(cg_policy);
++	cg_policy->last_freq_update_time	= 0;
++	cg_policy->next_freq			= 0;
++	cg_policy->work_in_progress		= false;
++	cg_policy->limits_changed		= false;
++	cg_policy->cached_raw_freq		= 0;
++
++	cg_policy->need_freq_update = cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS);
++
++	if (policy_is_shared(policy))
++		uu = chaos_update_shared;
++	else
++		uu = chaos_update_single;
++
++	for_each_cpu(cpu, policy->cpus) {
++		struct chaos_cpu *cg_cpu = &per_cpu(chaos_cpu, cpu);
++
++		memset(cg_cpu, 0, sizeof(*cg_cpu));
++		cg_cpu->cpu = cpu;
++		cg_cpu->cg_policy = cg_policy;
++	}
++
++	/*
++	 * Publish the hooks only after all per-CPU data is initialized, so a
++	 * shared policy's chaos_update_shared() never reads an uninitialized
++	 * sibling chaos_cpu.
++	 */
++	for_each_cpu(cpu, policy->cpus) {
++		struct chaos_cpu *cg_cpu = &per_cpu(chaos_cpu, cpu);
++
++		cpufreq_add_update_util_hook(cpu, &cg_cpu->update_util, uu);
++	}
++
++	return 0;
++}
++
++static void chaos_stop(struct cpufreq_policy *policy)
++{
++	struct chaos_policy *cg_policy = policy->governor_data;
++	unsigned int cpu;
++
++	for_each_cpu(cpu, policy->cpus)
++		cpufreq_remove_update_util_hook(cpu);
++
++	synchronize_rcu();
++
++	if (!policy->fast_switch_enabled) {
++		irq_work_sync(&cg_policy->irq_work);
++		kthread_cancel_work_sync(&cg_policy->work);
++	}
++}
++
++static void chaos_limits(struct cpufreq_policy *policy)
++{
++	struct chaos_policy *cg_policy = policy->governor_data;
++
++	if (!policy->fast_switch_enabled) {
++		mutex_lock(&cg_policy->work_lock);
++		cpufreq_policy_apply_limits(policy);
++		mutex_unlock(&cg_policy->work_lock);
++	}
++
++	/*
++	 * The limits_changed update below must take place before the updates
++	 * of policy limits in cpufreq_set_policy() or a policy limits update
++	 * might be missed, so use a memory barrier to ensure it.
++	 *
++	 * This pairs with the memory barrier in chaos_should_commit().
++	 */
++	smp_wmb();
++
++	WRITE_ONCE(cg_policy->limits_changed, true);
++}
++
++static struct cpufreq_governor chaos_gov = {
++	.name			= "chaos",
++	.owner			= THIS_MODULE,
++	.flags			= CPUFREQ_GOV_DYNAMIC_SWITCHING,
++	.init			= chaos_init,
++	.exit			= chaos_exit,
++	.start			= chaos_start,
++	.stop			= chaos_stop,
++	.limits			= chaos_limits,
++};
++
++cpufreq_governor_init(chaos_gov);

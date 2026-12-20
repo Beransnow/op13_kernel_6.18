@@ -42,6 +42,8 @@ char _license[] SEC("license") = "GPL";
 #define SLICE_T1_NS		(3500000ULL)	/* 3.5 ms slice for Tier 1 short bursts */
 #define SLICE_T3_NS		(2500000ULL)	/* 2.5 ms slice for Tier 3 background */
 #define DVFS_MIN_INTERVAL_NS	(250000ULL)	/* 250 us rate-limit gate on kfunc */
+#define VENDOR_THINT_TTL_NS	(4000000ULL)	/* 4 ms per-task vendor hint cache */
+#define VENDOR_FHINT_TTL_NS	(1000000ULL)	/* 1 ms per-CPU vendor frame hint cache */
 
 /* Weak vendor semantic sensor kfuncs (exported by Run #129+ 0026 patch). */
 extern u64 scx_bpf_chaos_task_hint(const struct task_struct *p) __ksym __weak;
@@ -120,6 +122,8 @@ struct task_ctx {
 	u64 c1_enter_ts;		/* Anti-ping-pong timestamp for Prime stay */
 	u64 inherit_until_ts;		/* Deadline of 1-hop inherited Tier 0 boost */
 	u64 enq_ts;			/* Wakeup/enqueue timestamp for latency histogram */
+	u64 vendor_thint;		/* Cached scx_bpf_chaos_task_hint(p) */
+	u64 vendor_thint_ts;		/* Timestamp of last vendor task hint read */
 	u32 util_ewma;			/* System-normalized task util (0..1024) */
 	u32 cpumask_gen;		/* Matches hotplug_gen when cached flags valid */
 	u16 uclamp_min;			/* Cached effective uclamp_min (0..1024) */
@@ -139,6 +143,10 @@ struct cpu_ctx {
 	u64 busy_ns;			/* Accumulated busy ns in current window */
 	u64 last_idle_ts;		/* Timestamp CPU entered idle */
 	u64 last_perf_ts;		/* Last scx_bpf_cpuperf_set() timestamp */
+	u64 fhint_any;			/* Cached scx_bpf_chaos_frame_hint(U32_MAX) */
+	u64 fhint_any_ts;		/* Timestamp of last fhint_any read */
+	u64 fhint_c1;			/* Cached scx_bpf_chaos_frame_hint(1) */
+	u64 fhint_c1_ts;		/* Timestamp of last fhint_c1 read */
 	u32 util_ewma;			/* Per-CPU aggregated util (0..1024, sys scale) */
 	u32 last_perf;			/* Last scx_bpf_cpuperf_set() target */
 	u32 disp_seq;			/* Anti-starvation fair-drain dispatch counter */
@@ -226,18 +234,55 @@ static __always_inline struct cpu_ctx *get_cctx(void)
 	return bpf_map_lookup_elem(&cpu_stor, &zero);
 }
 
-static __always_inline u64 read_vendor_task_hint(struct task_struct *p)
+static __always_inline u64 read_vendor_task_hint(struct task_struct *p,
+						 struct task_ctx *tctx, u64 now)
 {
-	if (bpf_ksym_exists(scx_bpf_chaos_task_hint))
-		return scx_bpf_chaos_task_hint(p);
-	return 0;
+	if (!bpf_ksym_exists(scx_bpf_chaos_task_hint))
+		return 0;
+
+	if (tctx && tctx->vendor_thint_ts && now >= tctx->vendor_thint_ts &&
+	    (now - tctx->vendor_thint_ts) < VENDOR_THINT_TTL_NS)
+		return tctx->vendor_thint;
+
+	u64 val = scx_bpf_chaos_task_hint(p);
+
+	if (tctx) {
+		tctx->vendor_thint = val;
+		tctx->vendor_thint_ts = now;
+	}
+	return val;
 }
 
-static __always_inline u64 read_vendor_frame_hint(u32 cluster_id)
+static __always_inline u64 read_vendor_frame_hint(struct cpu_ctx *cctx,
+						  u32 cluster_id, u64 now)
 {
-	if (bpf_ksym_exists(scx_bpf_chaos_frame_hint))
-		return scx_bpf_chaos_frame_hint(cluster_id);
-	return 0;
+	if (!bpf_ksym_exists(scx_bpf_chaos_frame_hint))
+		return 0;
+
+	if (!cctx)
+		cctx = get_cctx();
+
+	if (cctx) {
+		if (cluster_id == 1) {
+			if (cctx->fhint_c1_ts && now >= cctx->fhint_c1_ts &&
+			    (now - cctx->fhint_c1_ts) < VENDOR_FHINT_TTL_NS)
+				return cctx->fhint_c1;
+			u64 val = scx_bpf_chaos_frame_hint(1);
+
+			cctx->fhint_c1 = val;
+			cctx->fhint_c1_ts = now;
+			return val;
+		}
+		if (cctx->fhint_any_ts && now >= cctx->fhint_any_ts &&
+		    (now - cctx->fhint_any_ts) < VENDOR_FHINT_TTL_NS)
+			return cctx->fhint_any;
+		u64 val = scx_bpf_chaos_frame_hint(cluster_id);
+
+		cctx->fhint_any = val;
+		cctx->fhint_any_ts = now;
+		return val;
+	}
+	return scx_bpf_chaos_frame_hint(cluster_id);
 }
 
 static __always_inline void record_t0_latency(u64 lat_ns)
@@ -523,7 +568,7 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 	 * ColorOS reports active SF/GAME/IME frame pressure.
 	 */
 	if (c->profile_id == PROFILE_AUTO && c->use_vendor_hints) {
-		u64 fhint = read_vendor_frame_hint(0xffffffffU);
+		u64 fhint = read_vendor_frame_hint(cctx, 0xffffffffU, now);
 		u32 factive = (u32)((fhint >> 16) & 0xffffU);
 		u32 fputil = (u32)(fhint & 0xffffU);
 
@@ -631,7 +676,7 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 	*out_umax = umax;
 
 	if (c->use_vendor_hints && !is_kthread) {
-		u64 thint = read_vendor_task_hint(p);
+		u64 thint = read_vendor_task_hint(p, tctx, now);
 		u32 ux = (u32)(thint & 0xffffffffULL);
 		u32 im = (u32)((thint >> 32) & 0xffffULL);
 		u32 fbg_st = (u32)((thint >> 48) & 0xffULL);
@@ -707,10 +752,12 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 		u32 promo_util = c->c1_promote_util;
 
 		if (vendor_heavy && c->use_vendor_hints) {
-			u64 fhint1 = read_vendor_frame_hint(1);
+			u64 fhint1 = read_vendor_frame_hint(NULL, 1, now);
+			u32 fputil1 = (u32)(fhint1 & 0xffffU);
 			u32 fpref1 = (u32)((fhint1 >> 32) & 0xffffU);
 
-			if (fpref1 & (CHAOS_FBG_GRP_SF | CHAOS_FBG_GRP_GAME)) {
+			if ((fpref1 & (CHAOS_FBG_GRP_SF | CHAOS_FBG_GRP_GAME)) &&
+			    fputil1 >= 120) {
 				promo_util = promo_util > 120 ? promo_util - 120 : 0;
 				stat_inc(STAT_FRAME_BOOST_HIT);
 			}
@@ -1053,6 +1100,26 @@ void BPF_STRUCT_OPS(chaos_enqueue, struct task_struct *p, u64 enq_flags)
 	}
 }
 
+static __always_inline bool c0_has_idle_cpu(void)
+{
+	const struct cpumask *idle_mask = scx_bpf_get_idle_cpumask();
+	u32 rt_busy = __sync_fetch_and_add(&rt_busy_mask, 0);
+	bool found = false;
+
+	if (!idle_mask)
+		return false;
+
+	#pragma unroll
+	for (s32 c = CHAOS_C0_START; c <= CHAOS_C0_END; c++) {
+		if (!(rt_busy & (1U << c)) && bpf_cpumask_test_cpu(c, idle_mask)) {
+			found = true;
+			break;
+		}
+	}
+	scx_bpf_put_cpumask(idle_mask);
+	return found;
+}
+
 void BPF_STRUCT_OPS(chaos_dispatch, s32 cpu, struct task_struct *prev)
 {
 	struct cpu_ctx *cctx = get_cctx();
@@ -1077,36 +1144,50 @@ void BPF_STRUCT_OPS(chaos_dispatch, s32 cpu, struct task_struct *prev)
 			return;
 		if (scx_bpf_dsq_move_to_local(DSQ_FALLBACK))
 			return;
-		/* Help drain Cluster 0 Tier 0 tasks if all Perf cores are backed up. */
-		if (scx_bpf_dsq_nr_queued(DSQ_C0_CRIT) > 0 &&
-		    scx_bpf_dsq_move_to_local(DSQ_C0_CRIT)) {
-			stat_inc(STAT_C1_STEAL);
-			return;
-		}
 		/*
-		 * Work-steal C0 normal tasks when C0 is saturated so heavy
-		 * multi-core workloads scale across all 8 cores without waking
-		 * C1 on single-task idle blips in AUTO/powersave modes.
+		 * Only work-steal from Cluster 0 when all 6 C0 Perf cores are
+		 * actually busy (no idle non-RT-preempted C0 core available).
+		 * Prevents idle/light-load C1 wakeups that waste energy and
+		 * cold-miss C0's 12 MiB L2 cache.
 		 */
 		{
-			const struct chaos_cfg *c = get_cfg();
-			s32 steal_min = 1;
+			s32 c0_crit_nr = scx_bpf_dsq_nr_queued(DSQ_C0_CRIT);
+			s32 c0_norm_nr = scx_bpf_dsq_nr_queued(DSQ_C0_NORM);
 
-			if (c->profile_id == PROFILE_AUTO) {
-				if (c->use_vendor_hints) {
-					u64 fhint1 = read_vendor_frame_hint(1);
-					u32 fpref1 = (u32)((fhint1 >> 32) & 0xffffU);
+			if ((c0_crit_nr > 0 || c0_norm_nr > 0) && !c0_has_idle_cpu()) {
+				const struct chaos_cfg *c = get_cfg();
 
-					if (fpref1 & CHAOS_FBG_GRP_CRIT_MASK)
-						steal_min = 0;
+				/* Help drain C0 Tier 0 tasks when all Perf cores are saturated. */
+				if (c->c1_overflow_t0 && c0_crit_nr > 0 &&
+				    scx_bpf_dsq_move_to_local(DSQ_C0_CRIT)) {
+					stat_inc(STAT_C1_STEAL);
+					return;
 				}
-			} else if (c->c1_overflow_t0) {
-				steal_min = 0;
-			}
-			if (scx_bpf_dsq_nr_queued(DSQ_C0_NORM) > steal_min &&
-			    scx_bpf_dsq_move_to_local(DSQ_C0_NORM)) {
-				stat_inc(STAT_C1_STEAL);
-				return;
+				/*
+				 * Work-steal C0 normal tasks when C0 is saturated so heavy
+				 * multi-core workloads scale across all 8 cores without waking
+				 * C1 on single-task idle blips in AUTO/powersave modes.
+				 */
+				s32 steal_min = 1;
+
+				if (c->profile_id == PROFILE_AUTO) {
+					if (c->use_vendor_hints) {
+						u64 fhint1 = read_vendor_frame_hint(cctx, 1, now);
+						u32 fputil1 = (u32)(fhint1 & 0xffffU);
+						u32 fpref1 = (u32)((fhint1 >> 32) & 0xffffU);
+
+						if ((fpref1 & CHAOS_FBG_GRP_CRIT_MASK) &&
+						    fputil1 >= 120)
+							steal_min = 0;
+					}
+				} else if (c->c1_overflow_t0) {
+					steal_min = 0;
+				}
+				if (c0_norm_nr > steal_min &&
+				    scx_bpf_dsq_move_to_local(DSQ_C0_NORM)) {
+					stat_inc(STAT_C1_STEAL);
+					return;
+				}
 			}
 		}
 		/* Watchdog safety: drain narrow BG tasks only if explicitly pinned to C1. */

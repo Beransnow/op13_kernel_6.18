@@ -1,14 +1,15 @@
-# 交接说明（2026-12-20）
+# 交接说明（2026-12-20 22:04）
 
 fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环境迁移、约定和没做完的事。
 
 ## 现状
 
-- `main` 是唯一的工作分支（`origin/main` 最新内核提交 **`352972a`**）；手机当前持久运行 **Run #130**（构建提交 `352972a`，构建时间 `#1 SMP PREEMPT Sun Dec 20 08:11:54 UTC 2026`，活动槽 `_b`；当前手机正运行 **`chaos` v4.8 `auto`（`native-gated` + `sensor_bridge=yes`，零 `guard`；保留 KSU 模块 `chaos_sched` v4.8 作开机 one-shot 自启与迭代载体）**，可随时 `/data/local/tmp/chaos stop` 还原 100% 原厂 `walt`）。
+- `main` 是唯一的工作分支（`origin/main` 当前提交 **`97ae329`**，最新内核提交 **`352972a`**）；手机持久运行 **Run #130**（构建提交 `352972a`，构建时间 `#1 SMP PREEMPT Sun Dec 20 08:11:54 UTC 2026`，活动槽 `_b`；当前通过 KSU 模块 `chaos_sched` **v4.8** 开机 one-shot 拉起 **`chaos` v4.8 `auto`（`native-gated` + `sensor_bridge=yes`，零 `guard`）**，可随时 `/data/adb/modules/chaos_sched/bin/chaos stop` 或 `/data/local/tmp/chaos stop` 还原 100% 原厂 `walt`）。
+  - **交接前手机已拔线**（`22:04` `adb` 未连接）；最后一次真机验证为 `21:03` 重启后（`21:03:11` KSU `chaos_sched` v4.8 拉起 `knobs=6`，`21:03:41` 满 30s `OK: healthy` 并清除 `boot_fail_cnt`，`dmesg` 零 Oops/BUG/lockup，开机风暴回落后 C0 `960 MHz` / C1 `1017.6 MHz`、`up=0 dn=0`、`orig/` 原值快照完整）。
   - Linux **6.18.68**，Full LTO（补齐 `load-pre`/`constraint-elimination`）+ B1 VP + CS-PGO + 2MB `TEXT_HOT` + `CONFIG_CFI=n` + `SHADOW_CALL_STACK=n`（释放 `x18`，硬件 PAC 在位）+ `HARDENED_USERCOPY=n` + `memcomp` 64B 展开 + `binder_debug` 宏短路 + 68s `fast_relink` + `HDR_SCHEME=3`。
   - **Tier 1（Run #119 起）**：`SLAB_FREELIST_HARDENED=n`、`SLAB_FREELIST_RANDOM=n`、`KASAN=n`、`KFENCE=n`、`SCHED_CLASS_EXT=y`。两个 6.18 永久黑名单：`INIT_STACK_ALL_ZERO=y` 不可关；`SCHEDSTATS=y` 不可关；另永久禁用 `IOMMU_DEFAULT_DMA_LAZY`。
   - **工程 #1 SLUB Sheaves Everywhere（Run #120 已闭环，`13a5a27`）**、**工程 #2 原生 Rust Binder + Oplus Hans 桥接（Run #123 已闭环，`ad565f9`）**。
-  - **工程 #3 自研通用多场景 `sched_ext` 调度器 `chaos`（Run #130 内核原生门控 + 语义桥接 + v4.2 真机闭环）**：
+  - **工程 #3 自研通用多场景 `sched_ext` 调度器 `chaos`（Run #130 内核原生门控 + 语义桥接 + v4.8 `auto` 真机与 KSU 重启闭环）**：
     - **内核地基补丁**：
       - `opt/patches/0024-sched-fair-skip-vendor-newidle-balance-when-scx-enabled.patch`（`ecf3834`，防 WALT newidle 活锁）。
       - `opt/patches/0025-sched-cpufreq-add-chaos-governor-for-scx.patch`（`5c9acee`，内置 1:1 `cpufreq_chaos` + EM 跳低效频点 + sysfs 防死锁）。
@@ -16,7 +17,8 @@ fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环�
       - `opt/vendor_fix.py`（20 条锚点，`op13` 树 `scx_switched_all()` 门控 + `android_vh_scx_enabled` 异步解锁 + 传感器注册）+ `opt/walt_chaos_gate.py`（`sched-walt` 含 `core_ctl` `PAUSE_SBT` 门控 + `sched-penalty` 门控）+ `opt/apply_inject.py`（20 条 `OP13FIX` 硬核对）。
     - **`chaos` v4.8（`opt/chaos/`，清理合并 v4.3–v4.7d 全部改动）**：
       - **根治 `v4.6b–v4.7d` 双层限流锁死满频回退**：`chaos.c` 在切到 `gov=chaos` 后自动保存并清零 `policy{0,6}/chaos/{up,down}_rate_limit_us`（退出时先还原 `500/4000` 再切回 `walt`），将非对称限流唯一收归 `chaos.bpf.c`（`250µs` 升 / `4ms` 非零降，`target=0` 静置回落零阻塞）；移除脆弱的 `cpu_t2_mask` / `attach_ts` / `c1_idle_flush_ts` / `c1_busy_mask`，保留 `thint`(4ms)/`fhint`(1ms)/`tg`(250µs)/`eval`(50µs) 缓存、T3 抢占 + 原子去重、`c0_has_idle_cpu()` 窃取门控、二阶 `heavy_sat` 与一次性 8 核 `init_flush`（仅在 `drop_cpuperf_idle()` 清位，热插拔上线核补清）。
-      - 自动检测 `/proc/kallsyms` 中 `chaos_vendor_task_hint_fn`，进入 **`mode=native-gated` + `sensor_bridge=yes`**：仅触碰 `gov{0,6}`、`policy{0,6}/chaos/{up,down}_rate_limit_us`（共 6 项）与 `panic_on_walt_bug=0`；10 项 ColorOS 冲突节点完全原厂不动，无 `guard`；KSU 模块 `chaos_sched`（`opt/chaos/ksu/`、`chaos-ksu.zip`、手机 `/data/adb/modules/chaos_sched/`）已同步至 **v4.8**（`versionCode=480`，`SHA256 da7e32ff...`）。
+      - 自动检测 `/proc/kallsyms` 中 `chaos_vendor_task_hint_fn`，进入 **`mode=native-gated` + `sensor_bridge=yes`**：仅触碰 `gov{0,6}`、`policy{0,6}/chaos/{up,down}_rate_limit_us`（共 6 项）与 `panic_on_walt_bug=0`；10 项 ColorOS 冲突节点完全原厂不动，无 `guard`。
+      - **KSU 模块 `chaos_sched`（用户明确保留以便迭代）**：`opt/chaos/ksu/`（`97ae329`）、`chaos-ksu.zip`（1.8M，SHA256 `83b876e68fc2d8a36afccea57951443c5b4b831b8fb629f859d697d4b13e2b71`）与手机 `/data/adb/modules/chaos_sched/`（`version=v4.8`、`versionCode=480`，`bin/chaos` `4,410,616` B、SHA256 `da7e32ff5cc64fe8da2390a1b5a6734afbccfd14b131dd6a7d82fce06492ddf7`）已全部同步，且已在 `21:03` 真机重启中验证闭环。
     - **Run #130 真机验收与同口径 A/B 实测（`chaos` v4.8 `auto` vs 原厂 `walt_r130`）**：
       - `device_check.sh`：**`fails: 0`**（`boot_completed_s: 18.04s`、`modules_loaded: 619`、`kernel_warnings: 0`、`memcomp lz4 3.30x`、`adios`、`bbr`、`Enforcing`）。
       - **15s 静置**：C0 **`avg=586MHz`（`556MHz` 占 `94.9%`、`ineff_748=0.0%`、`sweet=99.8%`、`high_2400+=0.0%`）**，反超 `walt_r130`（`611MHz`、`ineff_748=4.8%`）；C1 **`1017MHz` 占 `100.0%`（1578/1578 ticks）**。
@@ -90,7 +92,12 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 
 - KernelSU 跟随 main 提升 uapi 后首次开机需在管理器更新 ksud 并重启。
 - 开机 3 个 init 服务 SIGABRT（ROM SELinux 策略缺失，与内核无关）；`dmesg` 偶发 `qdss already unprepared` / `clk_core_disable` WARN（高通 `s2idle` 非致命警告）；`memcomp` 压缩池计入 `dumpsys meminfo` 的 Lost RAM；`oplus_btuart_ux.ko` 已通过 `opt/pgo/mods-drop.txt` 剔除。
-- 本地未跟踪临时目录 `.workbuddy-ai/`、`_forensics/` 勿误提交。
+- **交接避坑**：
+  - 勿在 `cpufreq_chaos` 与 `chaos.bpf.c` 两层同时开 `down_rate_limit_us`（会拦掉 `cpuperf_set(cpu, 0)`，NOHZ 休眠核不重试导致双簇锁死高频）。
+  - 每次修改 `opt/chaos/` 后，务必同时重打 `BUILD_OUT=/home/lily/k618/chaos_build bash opt/chaos/ksu/build_ksu_zip.sh` 并同步手机 `/data/adb/modules/chaos_sched/`（保持 `0755`/`0644` 与 `u:object_r:system_file:s0`）及 D 盘 `_wsl_chaos_backup/chaos_build/`，避免重启回退旧版。
+  - `bench_suite` 首轮冷启动易受冷缓存干扰（如 `settings=566ms`），对比冷启动请同温复测；`simpleperf` 仅在同负载（8s 8T `dd|sha256sum`）下横向比较。
+  - 暂勿删 `opt/chaos/ksu/`（用户明确选择保留 KSU 模块）。
+- 本地长期保留的脏文件/未追踪目录：`M opt/scx_oryon/*`、`?? _wsl_chaos_backup/`、`?? Microsoft/`（均勿误提交）。
 
 ## 环境（原生 WSL2）
 

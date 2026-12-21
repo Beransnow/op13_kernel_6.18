@@ -24,12 +24,14 @@
  */
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -207,6 +209,7 @@ static const char *const stat_names[STAT_NR] = {
 	[STAT_WAKE_SYNC_HIT]   = "wake_sync_hit",
 	[STAT_C1_ANTI_PILEUP]  = "c1_anti_pileup",
 	[STAT_GAME_BOOST_HIT]  = "game_boost_hit",
+	[STAT_THERM_C1_AVOID]  = "therm_c1_avoid",
 };
 
 static const struct chaos_cfg preset_auto = {
@@ -739,6 +742,254 @@ static void print_cfg(const struct chaos_cfg *c)
 	}
 }
 
+struct chaos_topo {
+	__u32 c0_mask;
+	__u32 c1_mask;
+	__u32 pack_mask;
+	__u32 c0_cap;
+	__u32 c1_cap;
+	__u32 c0_scale;
+	__u32 c0_fmin_perf;
+	__u32 c1_fmin_perf;
+	__u32 c0_rep_cpu;
+	__u32 c1_rep_cpu;
+};
+
+static bool read_u64_sysfs(const char *path, uint64_t *out)
+{
+	char buf[64];
+
+	if (read_sysfs(path, buf, sizeof(buf)) != 0 || !buf[0])
+		return false;
+	char *endp = NULL;
+	errno = 0;
+	unsigned long long v = strtoull(buf, &endp, 10);
+	if (errno || endp == buf)
+		return false;
+	*out = (uint64_t)v;
+	return true;
+}
+
+static bool cpulist_contains(const char *list, int cpu)
+{
+	const char *p = list;
+
+	while (*p) {
+		while (*p == ' ' || *p == '\t' || *p == ',')
+			p++;
+		if (!isdigit((unsigned char)*p))
+			break;
+		char *end = NULL;
+		long lo = strtol(p, &end, 10);
+		long hi = lo;
+
+		p = end;
+		if (*p == '-') {
+			p++;
+			hi = strtol(p, &end, 10);
+			p = end;
+		}
+		if (cpu >= lo && cpu <= hi)
+			return true;
+	}
+	return false;
+}
+
+static bool find_policy_dir_for_cpu(int cpu, char *out_dir, size_t out_sz)
+{
+	char path[128], buf[128];
+
+	for (int p = 0; p < CHAOS_NR_CPUS; p++) {
+		snprintf(path, sizeof(path),
+			 "/sys/devices/system/cpu/cpufreq/policy%d/related_cpus", p);
+		if (read_sysfs(path, buf, sizeof(buf)) == 0 &&
+		    cpulist_contains(buf, cpu)) {
+			snprintf(out_dir, out_sz,
+				 "/sys/devices/system/cpu/cpufreq/policy%d", p);
+			return true;
+		}
+	}
+	snprintf(path, sizeof(path),
+		 "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+	if (access(path, R_OK) == 0) {
+		snprintf(out_dir, out_sz, "/sys/devices/system/cpu/cpu%d/cpufreq", cpu);
+		return true;
+	}
+	return false;
+}
+
+static __u32 detect_cluster_fmin_perf(int rep_cpu, __u32 fallback_perf)
+{
+	char pdir[128], path[192], freqs_buf[512];
+	uint64_t fmin_khz = 0, fmax_khz = 0, eff_fmin_khz = 0;
+
+	if (!find_policy_dir_for_cpu(rep_cpu, pdir, sizeof(pdir)))
+		return fallback_perf;
+
+	snprintf(path, sizeof(path), "%s/cpuinfo_min_freq", pdir);
+	if (!read_u64_sysfs(path, &fmin_khz) || !fmin_khz)
+		return fallback_perf;
+	snprintf(path, sizeof(path), "%s/cpuinfo_max_freq", pdir);
+	if (!read_u64_sysfs(path, &fmax_khz) || !fmax_khz)
+		return fallback_perf;
+
+	eff_fmin_khz = fmin_khz;
+
+	/* Prefer debugfs Energy Model to skip inefficient low-freq OPPs automatically. */
+	snprintf(path, sizeof(path), "/sys/kernel/debug/energy_model/cpu%d", rep_cpu);
+	DIR *d = opendir(path);
+	if (d) {
+		struct em_opp {
+			uint64_t freq;
+			uint64_t cost;
+		} opps[64];
+		int n = 0;
+		struct dirent *de;
+
+		while ((de = readdir(d)) != NULL && n < 64) {
+			if (strncmp(de->d_name, "ps:", 3) != 0)
+				continue;
+			char fp[256], cp[256];
+			uint64_t fq = 0, co = 0;
+
+			snprintf(fp, sizeof(fp), "%s/%s/frequency", path, de->d_name);
+			snprintf(cp, sizeof(cp), "%s/%s/cost", path, de->d_name);
+			if (read_u64_sysfs(fp, &fq) && read_u64_sysfs(cp, &co) && fq) {
+				opps[n].freq = fq;
+				opps[n].cost = co;
+				n++;
+			}
+		}
+		closedir(d);
+
+		for (int i = 0; i < n; i++) {
+			for (int j = i + 1; j < n; j++) {
+				if (opps[j].freq < opps[i].freq) {
+					struct em_opp tmp = opps[i];
+
+					opps[i] = opps[j];
+					opps[j] = tmp;
+				}
+			}
+		}
+		for (int i = 0; i < n; i++) {
+			bool ineff = false;
+
+			for (int j = i + 1; j < n; j++) {
+				if (opps[j].cost <= opps[i].cost) {
+					ineff = true;
+					break;
+				}
+			}
+			if (!ineff) {
+				eff_fmin_khz = opps[i].freq;
+				break;
+			}
+		}
+	} else if (fmin_khz == 384000ULL && fmax_khz == 3532800ULL) {
+		/* SM8750 C0 fallback when debugfs EM is unmounted: 384 MHz is inefficient vs 556.8 MHz. */
+		snprintf(path, sizeof(path), "%s/scaling_available_frequencies", pdir);
+		if (read_sysfs(path, freqs_buf, sizeof(freqs_buf)) == 0 &&
+		    strstr(freqs_buf, "556800") != NULL)
+			eff_fmin_khz = 556800ULL;
+	}
+
+	uint64_t perf = (eff_fmin_khz * 1024ULL) / fmax_khz;
+	if (perf < 1ULL)
+		perf = 1ULL;
+	else if (perf > 512ULL)
+		perf = 512ULL;
+	return (__u32)perf;
+}
+
+static void detect_soc_topology(struct chaos_topo *t)
+{
+	__u32 caps[CHAOS_NR_CPUS];
+	__u32 present = 0;
+	__u32 min_cap = UINT_MAX, max_cap = 0;
+
+	memset(t, 0, sizeof(*t));
+	memset(caps, 0, sizeof(caps));
+
+	for (int cpu = 0; cpu < CHAOS_NR_CPUS; cpu++) {
+		char path[128];
+		uint64_t cap = 0;
+
+		snprintf(path, sizeof(path),
+			 "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+		if (!read_u64_sysfs(path, &cap) || cap == 0 || cap > 1024ULL)
+			continue;
+		caps[cpu] = (__u32)cap;
+		present |= (1U << cpu);
+		if (caps[cpu] < min_cap)
+			min_cap = caps[cpu];
+		if (caps[cpu] > max_cap)
+			max_cap = caps[cpu];
+	}
+
+	if (!present) {
+		t->c0_mask = CHAOS_C0_MASK;
+		t->c1_mask = CHAOS_C1_MASK;
+		t->pack_mask = CHAOS_PACK_MASK;
+		t->c0_cap = CHAOS_C0_CAP;
+		t->c1_cap = CHAOS_C1_CAP;
+		t->c0_scale = 1255U;
+		t->c0_fmin_perf = 160U;
+		t->c1_fmin_perf = 241U;
+		t->c0_rep_cpu = CHAOS_C0_START;
+		t->c1_rep_cpu = CHAOS_C1_START;
+		return;
+	}
+
+	if (min_cap < max_cap) {
+		for (int cpu = 0; cpu < CHAOS_NR_CPUS; cpu++) {
+			if (!(present & (1U << cpu)))
+				continue;
+			if (caps[cpu] == max_cap)
+				t->c1_mask |= (1U << cpu);
+			else
+				t->c0_mask |= (1U << cpu);
+		}
+		t->c0_cap = min_cap;
+		t->c1_cap = max_cap;
+	} else {
+		t->c0_mask = present;
+		t->c1_mask = 0;
+		t->c0_cap = max_cap;
+		t->c1_cap = max_cap;
+	}
+
+	int pack_cnt = 0;
+	for (int cpu = 0; cpu < CHAOS_NR_CPUS; cpu++) {
+		if (!(t->c0_mask & (1U << cpu)))
+			continue;
+		if (pack_cnt == 0)
+			t->c0_rep_cpu = (__u32)cpu;
+		if (pack_cnt < 2) {
+			t->pack_mask |= (1U << cpu);
+			pack_cnt++;
+		}
+	}
+	if (!t->pack_mask)
+		t->pack_mask = CHAOS_PACK_MASK;
+
+	t->c1_rep_cpu = t->c0_rep_cpu;
+	if (t->c1_mask) {
+		for (int cpu = 0; cpu < CHAOS_NR_CPUS; cpu++) {
+			if (t->c1_mask & (1U << cpu)) {
+				t->c1_rep_cpu = (__u32)cpu;
+				break;
+			}
+		}
+	}
+
+	t->c0_scale = t->c0_cap ? ((1024U * 1024U + t->c0_cap - 1U) / t->c0_cap) : 1024U;
+	t->c0_fmin_perf = detect_cluster_fmin_perf((int)t->c0_rep_cpu, 160U);
+	t->c1_fmin_perf = t->c1_mask
+			  ? detect_cluster_fmin_perf((int)t->c1_rep_cpu, 241U)
+			  : t->c0_fmin_perf;
+}
+
 static int cmd_start(const char *prof_arg, bool force_legacy)
 {
 	struct chaos_bpf *skel = NULL;
@@ -789,6 +1040,20 @@ static int cmd_start(const char *prof_arg, bool force_legacy)
 		rmdir(CHAOS_PIN_DIR);
 		return 1;
 	}
+
+	struct chaos_topo topo;
+
+	detect_soc_topology(&topo);
+	skel->rodata->topo_c0_mask      = topo.c0_mask;
+	skel->rodata->topo_c1_mask      = topo.c1_mask;
+	skel->rodata->topo_pack_mask    = topo.pack_mask;
+	skel->rodata->topo_c0_cap       = topo.c0_cap;
+	skel->rodata->topo_c1_cap       = topo.c1_cap;
+	skel->rodata->topo_c0_scale     = topo.c0_scale;
+	skel->rodata->topo_c0_fmin_perf = topo.c0_fmin_perf;
+	skel->rodata->topo_c1_fmin_perf = topo.c1_fmin_perf;
+	skel->rodata->topo_c0_rep_cpu   = topo.c0_rep_cpu;
+	skel->rodata->topo_c1_rep_cpu   = topo.c1_rep_cpu;
 
 	UEI_SET_SIZE(skel, chaos_ops, uei);
 	if (chaos_bpf__load(skel)) {
@@ -848,9 +1113,11 @@ static int cmd_start(const char *prof_arg, bool force_legacy)
 
 	char state[32] = "unknown";
 	read_sysfs("/sys/kernel/sched_ext/state", state, sizeof(state));
-	printf("chaos: started (state=%s, mode=%s, profile=%s, pinned=%s, gov=%s, knobs=%zu, lb_enable=untouched, panic_on_walt_bug=0)\n",
+	printf("chaos: started (state=%s, mode=%s, profile=%s, pinned=%s, gov=%s, knobs=%zu, topo=c0:0x%x(%u,fmin=%u) c1:0x%x(%u,fmin=%u), lb_enable=untouched, panic_on_walt_bug=0)\n",
 	       state, native_gate ? "native-gated" : "legacy-isolated",
-	       profile_name(init_cfg.profile_id), CHAOS_PIN_LINK, gov, touched_knobs);
+	       profile_name(init_cfg.profile_id), CHAOS_PIN_LINK, gov, touched_knobs,
+	       topo.c0_mask, topo.c0_cap, topo.c0_fmin_perf,
+	       topo.c1_mask, topo.c1_cap, topo.c1_fmin_perf);
 	return strcmp(state, "enabled") == 0 ? 0 : 1;
 }
 

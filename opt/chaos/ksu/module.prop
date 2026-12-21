@@ -1,6 +1,6 @@
 id=chaos_sched
 name=Chaos sched_ext
-version=v5.7
-versionCode=570
+version=v5.8
+versionCode=580
 author=whats_up
-description=Native-gated SM8750 sched_ext scheduler (v5.7): 1000/3000us C0 + 1500/0us C1 SCMI-coalesced DVFS, early WF_SYNC co-location, anti-cliff saturation & C1 gating, zero-subprog JIT, and bootloop-safe rollback to walt.
+description=Native-gated SM8750 sched_ext scheduler (v5.8): thermal-aware dynamic capacity, auto SoC topology/EM discovery, cpu0 idle consolidation, 1000/3000us C0 + 1500/0us C1 SCMI-coalesced DVFS, zero-subprog JIT, and bootloop-safe rollback to walt.

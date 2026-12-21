@@ -135,26 +135,27 @@ static const struct conflict_knob conflict_knobs[] = {
 		NULL, "walt", false, true,
 	},
 	/*
-	 * Set up_rate_limit_us=200 and down_rate_limit_us=0 on cpufreq_chaos:
-	 *  - down_delay_ns=0 guarantees instant idle drops (zero NOHZ Fmax latch);
-	 *  - up_delay_ns=200 (0.2 ms) coalesces multi-core SCMI burst storms
-	 *    (-45% DVFS transitions, -10% EM CPU power) without perceptible
-	 *    launch/frame latency, while chaos.bpf.c enforces busy downward gating.
+	 * Asymmetric SCMI rate-limiting on cpufreq_chaos:
+	 *  - policy0 (C0): up=1000us, down=3000us eliminates 2,040 Hz micro-idle
+	 *    SCMI sawtooth during 120Hz scrolling while ~350/s idle wakeups prevent
+	 *    any high-freq latch;
+	 *  - policy6 (C1): up=1500us, down=0us guarantees instant idle drops to
+	 *    1017 MHz across 100-250 ms Prime idle gaps (zero NOHZ Fmax latch).
 	 */
 	{
 		"chaos_up0",
 		"/sys/devices/system/cpu/cpufreq/policy0/chaos/up_rate_limit_us",
-		"200", "500", false, true,
+		"1000", "500", false, true,
 	},
 	{
 		"chaos_dn0",
 		"/sys/devices/system/cpu/cpufreq/policy0/chaos/down_rate_limit_us",
-		"0", "4000", false, true,
+		"3000", "4000", false, true,
 	},
 	{
 		"chaos_up6",
 		"/sys/devices/system/cpu/cpufreq/policy6/chaos/up_rate_limit_us",
-		"200", "500", false, true,
+		"1500", "500", false, true,
 	},
 	{
 		"chaos_dn6",
@@ -210,13 +211,13 @@ static const char *const stat_names[STAT_NR] = {
 
 static const struct chaos_cfg preset_auto = {
 	.profile_id        = PROFILE_AUTO,
-	.headroom_pct      = 106,	/* Whisper-cool idle; surges to 116% on active frame */
+	.headroom_pct      = 106,	/* Whisper-cool idle; surges to 110% on active frame */
 	.c0_t0_floor       = 0,		/* No idle floor; surges to 235 (~960 MHz) on frame */
 	.c1_min_perf       = 0,		/* hw min 1017 MHz at idle */
-	.c1_promote_util   = 700,
-	.c1_demote_util    = 480,
-	.c1_promote_uclamp = 560,
-	.c1_stay_ms        = 28,
+	.c1_promote_util   = 760,
+	.c1_demote_util    = 540,
+	.c1_promote_uclamp = 640,
+	.c1_stay_ms        = 20,
 	.t0_uclamp_min     = 128,
 	.t1_burst_us       = 1500,
 	.t3_uclamp_max     = 512,
@@ -228,7 +229,7 @@ static const struct chaos_cfg preset_auto = {
 	.pack_util_thresh  = 240,
 	.pack_enable       = 1,
 	.c1_overflow_t0    = 1,
-	.dvfs_deadband     = 36,
+	.dvfs_deadband     = 52,
 	.t3_cpuset_bg      = 1,
 	.use_vendor_hints  = 1,
 };

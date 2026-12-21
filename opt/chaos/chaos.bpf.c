@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * chaos.bpf.c - General-purpose, multi-scenario sched_ext BPF scheduler (v5.6)
+ * chaos.bpf.c - General-purpose, multi-scenario sched_ext BPF scheduler (v5.7)
  * for Snapdragon 8 Elite (SM8750 Oryon 2+6: C0=cpu0..5 cap=836 max=3532 MHz,
  * C1=cpu6..7 cap=1024 max=4089 MHz, dual 12 MiB L2 clusters) paired with
  * built-in cpufreq_chaos + ColorOS semantic sensor bridge (Run #130+).
@@ -29,7 +29,7 @@ char _license[] SEC("license") = "GPL";
 #define VTIME_T1_CREDIT_NS	(1000000ULL)	/* 1.0 ms priority lead for Tier 1 bursts */
 #define SLICE_T1_NS		(3500000ULL)	/* 3.5 ms slice for Tier 1 short bursts */
 #define SLICE_T3_NS		(2500000ULL)	/* 2.5 ms slice for Tier 3 background */
-#define DVFS_MIN_INTERVAL_NS	(500000ULL)	/* 500 us upward gate (matches cpufreq_chaos) */
+#define DVFS_MIN_INTERVAL_NS	(1000000ULL)	/* 1 ms upward gate (matches cpufreq_chaos) */
 #define DVFS_DOWN_INTERVAL_NS	(4000000ULL)	/* 4 ms downward gate while busy (sole limiter) */
 #define GAME_ACTIVE_TTL_NS	(50000000ULL)	/* 50 ms active-game sensor latch window */
 #define WAKE_SYNC_STREAK_MAX	3U		/* Max consecutive sync bypasses when dhint!=0 */
@@ -78,10 +78,10 @@ static const struct chaos_cfg default_cfg = {
 	.headroom_pct      = 106,
 	.c0_t0_floor       = 0,		/* Whisper-cool idle; surges dynamically on active frame */
 	.c1_min_perf       = 0,
-	.c1_promote_util   = 700,
-	.c1_demote_util    = 480,
-	.c1_promote_uclamp = 560,
-	.c1_stay_ms        = 28,
+	.c1_promote_util   = 760,
+	.c1_demote_util    = 540,
+	.c1_promote_uclamp = 640,
+	.c1_stay_ms        = 20,
 	.t0_uclamp_min     = 128,
 	.t1_burst_us       = 1500,
 	.t3_uclamp_max     = 512,
@@ -93,7 +93,7 @@ static const struct chaos_cfg default_cfg = {
 	.pack_util_thresh  = 240,
 	.pack_enable       = 1,
 	.c1_overflow_t0    = 1,
-	.dvfs_deadband     = 36,
+	.dvfs_deadband     = 52,
 	.t3_cpuset_bg      = 1,
 	.use_vendor_hints  = 1,
 };
@@ -513,8 +513,8 @@ static __always_inline void cctx_rollover_slow(s32 cpu, u64 now, u64 elapsed, u3
 		raw = 1024;
 	sample = (u32)((raw * cap_cur) >> 10);
 
-	if (raw >= 780 || force_sat) {
-		u32 sat = cap_cur + (cap_cur >> 2) + 80;
+	if (raw >= 850 || force_sat) {
+		u32 sat = cap_cur + (cap_cur >> 3) + 48;
 
 		if (sat > cluster_cap)
 			sat = cluster_cap;
@@ -576,7 +576,7 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 	u32 target;
 
 	if (c->profile_id == PROFILE_AUTO && c->use_vendor_hints &&
-	    tier != TIER_BACKGROUND && (frame_elig || demand >= 90)) {
+	    tier != TIER_BACKGROUND && (frame_elig || demand >= 180)) {
 		u64 fhint = read_vendor_frame_hint(cpu, cctx, 0xffffffffU, now);
 		u32 factive = (u32)((fhint >> 16) & 0xffffU);
 		u32 fputil = (u32)(fhint & 0xffffU);
@@ -594,20 +594,20 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 					c0_floor = 330U;
 				stat_inc(st, STAT_GAME_BOOST_HIT);
 			} else {
-				if (headroom < 116)
-					headroom = 116;
-				if (tier == TIER_INTERACTIVE && frame_elig && fputil >= 160) {
+				if (headroom < 110)
+					headroom = 110;
+				if (tier == TIER_INTERACTIVE && frame_elig && fputil >= 180) {
 					/*
 					 * Proportional SM8750 EM golden sweet-spot floor from fputil:
-					 * 1152 MHz (perf~330) for light scroll up to 1996 MHz (perf~565,
-					 * still cheaper than C1 Fmin 1017 MHz) for heavy 120Hz feeds.
+					 * 960 MHz (perf~280) for light scroll up to 1555 MHz (perf~450)
+					 * for heavy 120Hz feeds; higher demand scales naturally via 110%.
 					 */
-					u32 f_floor = 260U + (fputil >> 1);
+					u32 f_floor = 220U + (fputil >> 2);
 
-					if (f_floor < 330U)
-						f_floor = 330U;
-					else if (f_floor > 565U)
-						f_floor = 565U;
+					if (f_floor < 280U)
+						f_floor = 280U;
+					else if (f_floor > 450U)
+						f_floor = 450U;
 					if (c0_floor < f_floor)
 						c0_floor = f_floor;
 				}
@@ -657,7 +657,7 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 	bool small_bg_bounce = (prev == 0 && target < 340 &&
 				tier != TIER_INTERACTIVE && !frame_elig && umin == 0);
 
-	if (target != SCX_CPUPERF_ONE && (target <= prev + 128 || small_bg_bounce) &&
+	if (umin < 800 && (target <= prev + 128 || small_bg_bounce) &&
 	    lts && now > lts) {
 		u64 min_iv = target < prev ? DVFS_DOWN_INTERVAL_NS
 					   : DVFS_MIN_INTERVAL_NS;
@@ -758,7 +758,7 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 	 */
 	if (tctx && tctx->last_run_ts == 0 && tctx->util_ewma == 0 &&
 	    lat_sens && !is_kthread)
-		tctx->util_ewma = 384;
+		tctx->util_ewma = 260;
 
 	if (c->use_vendor_hints && !is_kthread) {
 		u64 thint = read_vendor_task_hint(p, tctx, now);
@@ -842,8 +842,8 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 			u32 fputil1 = (u32)(fhint1 & 0xffffU);
 			u32 fpref1 = (u32)((fhint1 >> 32) & 0xffffU);
 
-			if ((fpref1 & (CHAOS_FBG_GRP_SF | CHAOS_FBG_GRP_GAME)) &&
-			    fputil1 >= 120) {
+			if (((fpref1 & CHAOS_FBG_GRP_GAME) && fputil1 >= 120) ||
+			    ((fpref1 & CHAOS_FBG_GRP_SF) && fputil1 >= 420)) {
 				promo_util = promo_util > 120 ? promo_util - 120 : 0;
 				stat_inc(st, STAT_FRAME_BOOST_HIT);
 			}
@@ -1018,7 +1018,33 @@ s32 BPF_STRUCT_OPS(chaos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wa
 		bool do_pack = false;
 		u32 dhint = CHAOS_READ_ONCE(dsq_hint_mask);
 
-		if (c->pack_enable) {
+		/* Early SCX_WAKE_SYNC co-location on waker's hot-L1d C0 core to keep siblings in deep PC idle. */
+		if ((wake_flags & SCX_WAKE_SYNC) && !(dhint & (1U << DSQ_C0_CRIT))) {
+			s32 wcpu = (s32)bpf_get_smp_processor_id();
+
+			if (is_c0_cpu(wcpu) && ((allowed & ~rt_busy) & (1U << wcpu))) {
+				struct cpu_ctx *wcctx = get_cctx_cpu(wcpu);
+
+				if (wcctx->sync_streak < WAKE_SYNC_STREAK_MAX &&
+				    (tier == TIER_BACKGROUND || tier == TIER_BURST ||
+				     (tctx && tctx->util_ewma < 280))) {
+					struct task_struct *waker = bpf_get_current_task_btf();
+					struct task_ctx *wctx = waker ? get_tctx(waker) : NULL;
+
+					if (waker && waker != p &&
+					    (!wctx || wctx->util_ewma < 450) &&
+					    scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | wcpu) == 0) {
+						wcctx->sync_streak++;
+						cpu = wcpu;
+						stat_inc(st, STAT_WAKE_SYNC_HIT);
+						if (is_c0_cpu(prev_cpu))
+							stat_inc(st, STAT_L2_HIT);
+					}
+				}
+			}
+		}
+
+		if (cpu < 0 && c->pack_enable) {
 			if (tier == TIER_BACKGROUND) {
 				do_pack = true;
 			} else if (tier != TIER_INTERACTIVE && tctx &&
@@ -1099,12 +1125,12 @@ s32 BPF_STRUCT_OPS(chaos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wa
 						  tctx->t0_direct && t3_c0 != 0);
 
 			if (!prefer_c0_preempt &&
-			    (tier == TIER_INTERACTIVE ||
-			     (tctx && tctx->util_ewma >= 250) ||
-			     ((dhint & (1U << DSQ_C0_CRIT)) &&
-			      scx_bpf_dsq_nr_queued(DSQ_C0_CRIT) > 0) ||
+			    (((dhint & (1U << DSQ_C0_CRIT)) &&
+			      scx_bpf_dsq_nr_queued(DSQ_C0_CRIT) >= (tier == TIER_INTERACTIVE ? 1 : 2)) ||
 			     ((dhint & (1U << DSQ_C0_NORM)) &&
-			      scx_bpf_dsq_nr_queued(DSQ_C0_NORM) >= 2))) {
+			      scx_bpf_dsq_nr_queued(DSQ_C0_NORM) >= 2) ||
+			     (tier == TIER_INTERACTIVE && is_game_active(now) &&
+			      tctx && tctx->util_ewma >= 350))) {
 				cpu = claim_idle_mask(idle_avail & CHAOS_C1_MASK);
 				if (cpu >= 0)
 					stat_inc(st, STAT_C1_PROMOTE);
@@ -1438,14 +1464,16 @@ void BPF_STRUCT_OPS(chaos_dispatch, s32 cpu, struct task_struct *prev)
 		    !c0_has_idle_cpu()) {
 			const struct chaos_cfg *c = get_cfg();
 
-			if (c->c1_overflow_t0 && dsq_try_consume(DSQ_C0_CRIT, now)) {
+			if (c->c1_overflow_t0 &&
+			    (is_game_active(now) || scx_bpf_dsq_nr_queued(DSQ_C0_CRIT) >= 2) &&
+			    dsq_try_consume(DSQ_C0_CRIT, now)) {
 				stat_inc(st, STAT_C1_STEAL);
 				return;
 			}
 
 			if (dhint & (1U << DSQ_C0_NORM)) {
 				s32 c0_norm_nr = scx_bpf_dsq_nr_queued(DSQ_C0_NORM);
-				s32 steal_min = 1;
+				s32 steal_min = 2;
 
 				if (c0_norm_nr > 0) {
 					if (is_game_active(now)) {
@@ -1459,8 +1487,8 @@ void BPF_STRUCT_OPS(chaos_dispatch, s32 cpu, struct task_struct *prev)
 							u32 fpref1 = (u32)((fhint1 >> 32) & 0xffffU);
 
 							if ((fpref1 & CHAOS_FBG_GRP_CRIT_MASK) &&
-							    fputil1 >= 120)
-								steal_min = 0;
+							    fputil1 >= 420)
+								steal_min = 1;
 						}
 					} else if (c->c1_overflow_t0) {
 						steal_min = 0;
@@ -1658,8 +1686,8 @@ void BPF_STRUCT_OPS(chaos_stopping, struct task_struct *p, bool runnable)
 					raw = 1024;
 				sample = (u32)((raw * cap_cur) >> 10);
 
-				if (runnable && raw >= 780) {
-					u32 sat = cap_cur + (cap_cur >> 2) + 80;
+				if (runnable && raw >= 850) {
+					u32 sat = cap_cur + (cap_cur >> 3) + 48;
 
 					if (sat > cluster_cap)
 						sat = cluster_cap;
@@ -1708,9 +1736,9 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 				       : (tctx && tctx->uclamp_max ? tctx->uclamp_max : 1024);
 	u32 cap_cur = cpu_cap_cur(cpu);
 	u32 cluster_cap = is_c1_cpu(cpu) ? CHAOS_C1_CAP : CHAOS_C0_CAP;
-	bool heavy_sat = (cctx->util_ewma >= 400) || (tctx && tctx->util_ewma >= 400);
-	u32 sat = heavy_sat ? (cap_cur + (cap_cur >> 1) + 128)
-			    : (cap_cur + (cap_cur >> 2) + 80);
+	bool heavy_sat = (cctx->util_ewma >= 580) || (tctx && tctx->util_ewma >= 580);
+	u32 sat = heavy_sat ? (cap_cur + (cap_cur >> 2) + 80)
+			    : (cap_cur + (cap_cur >> 3) + 48);
 
 	if (umin > 1024)
 		umin = 1024;
@@ -1737,8 +1765,8 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 			d = MAX_DUR_CLAMP_NS;
 		c_busy_est += d;
 	}
-	cpu_hot = c_elapsed >= 4000000ULL && (c_busy_est * 100ULL >= c_elapsed * 75ULL);
-	sustained = run_ns >= 2500000ULL || cpu_hot;
+	cpu_hot = c_elapsed >= 6000000ULL && (c_busy_est * 100ULL >= c_elapsed * 85ULL);
+	sustained = run_ns >= 3500000ULL || cpu_hot;
 	barrier_var(cpu_hot);
 	barrier_var(sustained);
 
@@ -1746,8 +1774,8 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 
 	if (cpu_hot && sat > cctx->util_ewma) {
 		cctx->util_ewma = heavy_sat
-			? ((cctx->util_ewma + sat * 3) >> 2)
-			: ((cctx->util_ewma + sat) >> 1);
+			? ((cctx->util_ewma + sat) >> 1)
+			: ((cctx->util_ewma * 3 + sat) >> 2);
 	}
 
 	if (tctx) {
@@ -1757,8 +1785,8 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 			p->scx.slice = 0;
 		if (sustained && sat > tctx->util_ewma) {
 			tctx->util_ewma = heavy_sat
-				? ((tctx->util_ewma + sat * 3) >> 2)
-				: ((tctx->util_ewma + sat) >> 1);
+				? ((tctx->util_ewma + sat) >> 1)
+				: ((tctx->util_ewma * 3 + sat) >> 2);
 		}
 		{
 			bool frame_elig = (tctx->vendor_hot != 0) || (umin > 0) ||

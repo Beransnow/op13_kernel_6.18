@@ -38,7 +38,8 @@ tune_cg "restricted-background" 35 256
 tune_cg "dex2oat"               60 512
 tune_cg "log"                   30 256
 
-# Stop idle Perfetto daemons if disabled.
+# Stop idle Perfetto daemons & ColorOS SF display trace (re-applied post-boot after vendor rc).
+setprop debug.sf.oplus_display_trace.enable 0 2>/dev/null || true
 if [ "$(getprop persist.traced.enable)" = "0" ]; then
   stop traced_probes 2>/dev/null || true
   stop traced 2>/dev/null || true

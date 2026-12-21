@@ -998,6 +998,22 @@ static void detect_soc_topology(struct chaos_topo *t)
 			  : t->c0_fmin_perf;
 }
 
+static void disable_gpu_tp_autoattach(struct chaos_bpf *skel)
+{
+	struct bpf_program *progs[6] = {
+		skel->progs.tp_kgsl_gpubusy_prog,
+		skel->progs.tp_kgsl_pwrlevel_prog,
+		skel->progs.tp_kgsl_issueibcmds_prog,
+		skel->progs.tp_kgsl_waittimestamp_entry_prog,
+		skel->progs.tp_kgsl_waittimestamp_exit_prog,
+		skel->progs.tp_kgsl_thermal_constraint_prog,
+	};
+
+	for (int i = 0; i < 6; i++)
+		if (progs[i])
+			bpf_program__set_autoattach(progs[i], false);
+}
+
 static int attach_gpu_tracepoints(struct chaos_bpf *skel,
 				  struct bpf_link *links[6], bool pin)
 {
@@ -1090,6 +1106,7 @@ static int cmd_start(const char *prof_arg, bool force_legacy)
 
 	struct chaos_topo topo;
 
+	disable_gpu_tp_autoattach(skel);
 	detect_soc_topology(&topo);
 	skel->rodata->topo_c0_mask      = topo.c0_mask;
 	skel->rodata->topo_c1_mask      = topo.c1_mask;
@@ -1189,6 +1206,7 @@ static int cmd_verify(void)
 		fprintf(stderr, "chaos verify: open failed: %s\n", strerror(errno));
 		return 1;
 	}
+	disable_gpu_tp_autoattach(skel);
 	detect_soc_topology(&topo);
 	skel->rodata->topo_c0_mask      = topo.c0_mask;
 	skel->rodata->topo_c1_mask      = topo.c1_mask;

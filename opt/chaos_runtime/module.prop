@@ -1,6 +1,6 @@
 id=chaos_runtime
 name=Chaos Runtime Tuner
-version=v1.0
-versionCode=100
+version=v1.1
+versionCode=110
 author=whats_up
-description=Zero-daemon SM8750 runtime optimization companion for chaos: unlocks ART ARMv8.1/8.2 ISA (lse,crc,fp16,dotprod), tightens safe log/l-background/dex2oat cpuctl groups, extends dexopt downgrade window (60d), and disables idle Perfetto traced tax.
+description=Zero-daemon SM8750 runtime optimization companion for chaos (v1.1): ART Oryon ISA (lse,crc,fp16,dotprod), USAP pre-fork pool, 16GB ART heap watermarks, disable ColorOS SF display trace & idle traced, and safe log/l-background/dex2oat cpuctl tightening.

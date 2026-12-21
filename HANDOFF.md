@@ -1,4 +1,4 @@
-# 交接说明（2026-12-21 12:16）
+# 交接说明（2026-12-21 12:31）
 
 fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环境迁移、约定和没做完的事。
 
@@ -22,8 +22,9 @@ fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环�
         4. **`chaos_select_cpu()` 单核绑定快路径**：对 `p->nr_cpus_allowed == 1`（`kworker/N`、`ksoftirqd/N`、`erofs_worker/N`）直接跳过 `scx_bpf_get_idle_cpumask()` + `put_cpumask()` 探测。
         5. **升级 [bench_realworld.sh](opt/chaos/bench_realworld.sh) 硬件功耗口径**：内置从实机 `debugfs/energy_model/cpu{0,6}` 提取的 16+16 档精确 EM 功耗表 + `cpuidle state0 (WFI) / state1 (PC)` 逐核深睡与唤醒率统计，有线 USB 充电下 100% 免疫充电电流干扰。
       - **继承 v5.4/v5.5 全部核心基石**：0 个 `.text` 子程序（`TEXT_SIZE=00000000`，根治 ARM64 `Oops - FPAC`）、零 `bpf_timer`（根治 ABBA 死锁）、`dsq_enq_ts[8]` 500 µs 宽限窗、`c1_last_down_ts` 4ms 双簇降频门控、C0 EM 拐点 `700/480`、活动帧 `fputil` C0 地板（`1152–1996 MHz`）、零 kfunc 既闲核快返。
-      - **运行态伴生零常驻 KSU 模块 `chaos_runtime` v1.0（`opt/chaos_runtime/`，SHA256 `e7078578778e172a78dec0a7c3ed050aff5eafc83ebe5ad452be8a562c44c506`，已装入 `/data/adb/modules/chaos_runtime/`）**：
-        - **ART SM8750 Oryon 硬件 ISA 解锁（`system.prop`）**：原厂虽设 `variant=oryon`，但 `oatdump` 实证全机 `boot.oat`/`services.odex`/`SystemUI` 均为 `-a53,-crc,-lse,-fp16,-dotprod,-sve`（退化回 ARMv8.0 `ldaxr/stlxr` 锁循环）；模块已配置 `dalvik.vm.isa.arm64.features=lse,crc,fp16,dotprod`（`dex2oat64` 实机干跑已验证输出 `-a53,crc,lse,fp16,dotprod,-sve`，严禁写 `default,lse,...` 或 `sve`）+ `pm.dexopt.downgrade_after_inactive_days=60`；待重启一次后运行 `/data/adb/modules/chaos_runtime/reopt_apps.sh` 完成 `odrefresh` 与主力 App 机器码升级。
+      - **运行态伴生零常驻 KSU 模块 `chaos_runtime` v1.1（`opt/chaos_runtime/`，SHA256 `c369ac981ae19bbb5e3828a47753d8acd7f7e9a9c3643e40a3bed17067a57138`，已装入 `/data/adb/modules/chaos_runtime/`）**：
+        - **ART SM8750 Oryon 硬件 ISA 解锁（`system.prop`，12/12 实机验毕）**：`dalvik.vm.isa.arm64.features=lse,crc,fp16,dotprod` + `pm.dexopt.downgrade_after_inactive_days=60`；已用 `reopt_apps.sh` 将 `boot.oat`/`SystemUI`/`Launcher`/`Settings` 与 8 款主力日用 App 全部翻成 `-a53,crc,lse,fp16,dotprod,-sve`（实测降频 `2.74/2.43 GHz` 下 12 次热切破纪录 **`789ms/65ms`**、设置 **`337ms`**、QQ **`578ms`**、冷启 EM 功耗 **`11,570.8`** 较 `walt` 省 `-10.8%` 能量、B 站 P50 `17→10ms`）。
+        - **USAP 预孵化进程池 + 16GB 旗舰 ART 堆水线 + SF 显示追踪降噪（v1.1 新增）**：开启 `dalvik.vm.usap_pool_enabled=true` / `sys.usap.enable=true`（`min=1, max=3`）；放宽 `heapstartsize=24m` / `heapminfree=8m` / `heapmaxfree=48m`（含 `vendor.oplus.*` 镜像）；关闭 `debug.sf.oplus_display_trace.enable=0`；重启一次后与新版 `boot.oat` 同步生效。
         - **安全组 `cpuctl` 与观测税降噪（`service.sh`，已实时生效）**：收紧 `l-background`/`restricted-background`（`35%/256`）、`log`（含 `logd`，`30%/256`）、`dex2oat`（`60%/512`）并关闭常驻 `persist.traced.enable=0`。
       - **KSU 模块 `chaos_sched`（用户明确保留以便迭代）**：`opt/chaos/ksu/`、`chaos-ksu.zip`（`1,296,339` B，SHA256 `add08697cb8b2609c5b3f766e73c0a33fdbbf2904e0dd57c31c0c44661fbc331`）与手机 `/data/adb/modules/chaos_sched/`（`version=v5.6`、`versionCode=560`，`bin/chaos` `3,022,864` B、SHA256 `9c5d603d8a874b3bfd9c8931d60fb9d9b2e1470294a33f463e1f94ccfdac3271`）已全部同步并开启 `profile=auto`。
     - **Run #130 有线 USB 同口径硬件 EM + `cpuidle` + PMU 背靠背实测（`chaos` v5.6 `auto` vs 原厂 `walt`，全部亮屏满血）**：
@@ -74,7 +75,7 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 ## 2026-12-18 / 12-21 实验结论（已证伪 / 暂不推）
 
 - **12-18**：全局 `64kB=always` mTHP（68% fallback；现机 `16kB=always` 已 99.0% 命中）、F2FS `IS_VERITY` Large Folios（覆盖率 0%）、`MADV_COLLAPSE`（order-9=0 ENOMEM）、`memcomp` 0016–0018 唤醒（60s 仅省 64 KiB）、`oplus_locking_strategy` 位掩码裁剪（无净收益，保持 `32879`）、HMBird II（不接入）。
-- **12-21（运行态实机 A/B 证伪）**：(1) **勿收紧 `/dev/cpuctl/background`**：ColorOS 17 将 `system_server` 工作线程与刚启动/热切过渡中 App 置于 `background`，限顶 `45%` 会直接触发 `chaos` Tier 3 优先级反转导致冷启暴慢 `+82%`；(2) **勿把 UFS 4.0 `read_ahead_kb` 从 `512` 降到 `128`**：16 GB RAM + EROFS + 大型 `.odex` 顺序缺页下，`128 KB` 背靠背实测冷启反慢 `+738ms`、C0 唤醒多 `+16%`、4 款应用滑动均更差；(3) 勿在已有 `memcomp`（3.26× LZ4+dedup）上硬开 ZRAM 或乱改 F2FS GC。
+- **12-21（运行态实机 A/B 证伪）**：(1) **勿收紧 `/dev/cpuctl/background`**：ColorOS 17 将 `system_server` 工作线程与刚启动/热切过渡中 App 置于 `background`，限顶 `45%` 会直接触发 `chaos` Tier 3 优先级反转导致冷启暴慢 `+82%`；(2) **勿把 UFS 4.0 `read_ahead_kb` 从 `512` 降到 `128`**：16 GB RAM + EROFS + 大型 `.odex` 顺序缺页下，`128 KB` 背靠背实测冷启反慢 `+738ms`、C0 唤醒多 `+16%`、4 款应用滑动均更差；(3) 勿在已有 `memcomp`（3.26× LZ4+dedup）上硬开 ZRAM 或乱改 F2FS GC；(4) **勿用上游 `zlib-ng` 强换 `/system/lib64/libz.so`**：反汇编实证 Android 17 原厂 `libz.so` 已含 Chromium ARMv8 `crc32x`（51 条）+ `pmull`（23 条）且导出 8 个 AOSP 私有 `_z` 符号（`uncompress_z`/`compress_z` 等），强换必断 ABI；(5) **用户态 2MB 代码大页**：`libhwui.so`（6MB）与 `libart.so`（2MB）已由 `linker64` 自动映射 `FilePmdMapped`，而 `boot.oat`/`services.jar` 因 ELF 偏移非 2MB 对齐（`(vma - pgoff) % 2MB != 0`）且 `buddyinfo order-9=0` 无法被 `MADV_COLLAPSE` 合并。
 
 ## 约定
 

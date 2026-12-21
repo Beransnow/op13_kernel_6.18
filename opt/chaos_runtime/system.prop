@@ -39,6 +39,14 @@ persist.sys.input.tracker.enable=0
 persist.device_config.activity_manager.bg_current_drain_auto_restrict_abusive_apps_enabled=true
 persist.sys.lmk.reportkills=false
 persist.sys.fflag.override.settings_enable_monitor_phantom_procs=false
+persist.sys.ostats_tpd.enable=0
+persist.sys.ostats_tpd.start=0
+persist.sys.oplus.bt.cache_hcilog_mode=0
+persist.sys.oplus.bt.cache_hcilog_allow_all_devices=0
+persist.sys.oplus.bt.switch_log.enable=false
+persist.bluetooth.btsnooplogmode=disabled
+persist.sys.oplus.textureview.monitor.enabled=false
+persist.sys.oplus.need_log=0
 
 # logd (W)
 log.tag.SDM=W

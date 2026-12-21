@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build flashable KernelSU zip for Chaos Runtime Tuner v2.0.
+# Build flashable KernelSU zip for Chaos Runtime Tuner v2.1.
 set -euo pipefail
 
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -9,13 +9,14 @@ STAGE="$BUILD_OUT/rt_ksu_stage"
 
 rm -rf "$STAGE" "$ZIP_OUT"
 mkdir -p "$STAGE/system_ext/etc/permissions"
-cp "$DIR/module.prop" "$DIR/system.prop" "$DIR/customize.sh" "$DIR/service.sh" \
-   "$DIR/action.sh" "$DIR/reopt_apps.sh" "$DIR/uninstall.sh" "$STAGE/"
+cp "$DIR/module.prop" "$DIR/system.prop" "$DIR/customize.sh" "$DIR/post-fs-data.sh" \
+   "$DIR/service.sh" "$DIR/action.sh" "$DIR/reopt_apps.sh" "$DIR/uninstall.sh" "$STAGE/"
 cp "$DIR/system_ext/etc/permissions/oplus-feature-hans.xml" \
    "$STAGE/system_ext/etc/permissions/oplus-feature-hans.xml"
-chmod 755 "$STAGE/customize.sh" "$STAGE/service.sh" "$STAGE/action.sh" \
-          "$STAGE/reopt_apps.sh" "$STAGE/uninstall.sh"
-chmod 644 "$STAGE/system_ext/etc/permissions/oplus-feature-hans.xml"
+cp -r "$DIR/overlays" "$STAGE/overlays"
+chmod 755 "$STAGE/customize.sh" "$STAGE/post-fs-data.sh" "$STAGE/service.sh" \
+          "$STAGE/action.sh" "$STAGE/reopt_apps.sh" "$STAGE/uninstall.sh"
+find "$STAGE/system_ext" "$STAGE/overlays" -type f -exec chmod 644 {} +
 
 (cd "$STAGE" && python3 -c '
 import os, zipfile, sys

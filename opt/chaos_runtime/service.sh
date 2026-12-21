@@ -1,6 +1,7 @@
 #!/system/bin/sh
-# Unified zero-daemon SM8750 runtime tuner (chaos_runtime v2.0).
+# Unified zero-daemon SM8750 runtime tuner (chaos_runtime v2.1).
 
+MODDIR=${0%/*}
 STATE_DIR="/data/adb/chaos_runtime"
 LOG="$STATE_DIR/boot.log"
 THP="/sys/kernel/mm/transparent_hugepage"
@@ -48,6 +49,14 @@ w() {
   return 1
 }
 
+apply_overlays() {
+  local nm="/data/adb/modules/nomount/bin/nm"
+  [ -x "$nm" ] && [ -f "$MODDIR/post-fs-data.sh" ] || return 0
+  if ! "$nm" rule list 2>/dev/null | grep -q "android_dexopt_config.xml"; then
+    sh "$MODDIR/post-fs-data.sh"
+  fi
+}
+
 apply_thp() {
   w "$THP/enabled" madvise
   w "$THP/defrag" defer
@@ -73,10 +82,22 @@ apply_mm() {
   w /sys/module/memcomp/parameters/max_stored_pct 50
 }
 
+apply_gpu() {
+  w /sys/class/kgsl/kgsl-3d0/min_pwrlevel 13
+  w /sys/class/kgsl/kgsl-3d0/default_pwrlevel 13
+  w /sys/class/devfreq/kgsl-busmon/min_freq 160000000
+  w /sys/class/kgsl/kgsl-3d0/idle_timer 64
+}
+
 apply_sched() {
   w /proc/sys/kernel/sched_schedstats 0
+  w /proc/oplus_lpm/oplus_irq_hook_on 0
+  w /proc/oplus_lpm/oplus_alarmtimer_hook_on 0
   for dev in /sys/block/sd[a-f]/queue/rq_affinity; do
     [ -e "$dev" ] && w "$dev" 2
+  done
+  for dev in /sys/block/sd[a-f]/queue/iostats; do
+    [ -e "$dev" ] && w "$dev" 0
   done
 }
 
@@ -153,6 +174,14 @@ apply_runtime() {
   setprop persist.sys.input.tracker.enable 0 2>/dev/null || true
   setprop persist.sys.lmk.reportkills false 2>/dev/null || true
   setprop persist.sys.fflag.override.settings_enable_monitor_phantom_procs false 2>/dev/null || true
+  setprop persist.sys.ostats_tpd.enable 0 2>/dev/null || true
+  setprop persist.sys.ostats_tpd.start 0 2>/dev/null || true
+  setprop persist.sys.oplus.bt.cache_hcilog_mode 0 2>/dev/null || true
+  setprop persist.sys.oplus.bt.cache_hcilog_allow_all_devices 0 2>/dev/null || true
+  setprop persist.sys.oplus.bt.switch_log.enable false 2>/dev/null || true
+  setprop persist.bluetooth.btsnooplogmode disabled 2>/dev/null || true
+  setprop persist.sys.oplus.textureview.monitor.enabled false 2>/dev/null || true
+  setprop persist.sys.oplus.need_log 0 2>/dev/null || true
 
   for tag in SDM SensorFeature UsageStatsService IntervalStats WindowManager WindowManagerShell \
              InsetsSourceProvider WM-GreedyScheduler ActivityTaskManager DeviceStatisticsService \
@@ -165,18 +194,21 @@ apply_runtime() {
 
 snapshot() {
   {
-    echo "=== v2.0 $(date '+%F %T') mode=$MODE fails=$FAILS ==="
+    echo "=== v2.1 $(date '+%F %T') mode=$MODE fails=$FAILS ==="
     echo "  thp=$(cat $THP/enabled 2>/dev/null) 16k=$(cat $THP/hugepages-16kB/enabled 2>/dev/null) 64k=$(cat $THP/hugepages-64kB/enabled 2>/dev/null) 2m=$(cat $THP/hugepages-2048kB/enabled 2>/dev/null)"
     echo "  mglru=$(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null) minfree=$(cat /proc/sys/vm/min_free_kbytes 2>/dev/null) wm=$(cat /proc/sys/vm/watermark_scale_factor 2>/dev/null) dirty=$(cat /proc/sys/vm/dirty_ratio 2>/dev/null)/$(cat /proc/sys/vm/dirty_background_ratio 2>/dev/null) memcomp_dedup=$(cat /sys/kernel/mm/memcomp/dedup_enable 2>/dev/null)"
-    echo "  qdisc=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null) rps0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_cpus 2>/dev/null) rfc0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_flow_cnt 2>/dev/null) rq_aff=$(cat /sys/block/sd*/queue/rq_affinity 2>/dev/null | sort -u | tr '\n' ',')"
+    echo "  gpu min_mhz=$(cat /sys/class/kgsl/kgsl-3d0/min_clock_mhz 2>/dev/null) clk=$(cat /sys/class/kgsl/kgsl-3d0/clock_mhz 2>/dev/null) idle=$(cat /sys/class/kgsl/kgsl-3d0/idle_timer 2>/dev/null) busmon_min=$(cat /sys/class/devfreq/kgsl-busmon/min_freq 2>/dev/null)"
+    echo "  qdisc=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null) rps0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_cpus 2>/dev/null) rfc0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_flow_cnt 2>/dev/null) rq_aff=$(cat /sys/block/sd*/queue/rq_affinity 2>/dev/null | sort -u | tr '\n' ',') iostats=$(cat /sys/block/sd*/queue/iostats 2>/dev/null | sort -u | tr '\n' ',') lpm=$(cat /proc/oplus_lpm/oplus_irq_hook_on 2>/dev/null)/$(cat /proc/oplus_lpm/oplus_alarmtimer_hook_on 2>/dev/null)"
     echo "  uclamp top.ls=$(cat /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive 2>/dev/null) disp.ls=$(cat /dev/cpuctl/display/cpu.uclamp.latency_sensitive 2>/dev/null) touch.ls=$(cat /dev/cpuctl/touch/cpu.uclamp.latency_sensitive 2>/dev/null) cam.ls=$(cat /dev/cpuctl/camera-daemon/cpu.uclamp.latency_sensitive 2>/dev/null) lbg=$(cat /dev/cpuctl/l-background/cpu.uclamp.max 2>/dev/null) log=$(cat /dev/cpuctl/log/cpu.uclamp.max 2>/dev/null) dex=$(cat /dev/cpuctl/dex2oat/cpu.uclamp.max 2>/dev/null)"
-    echo "  rt isa=$(getprop dalvik.vm.isa.arm64.features) re=$(getprop debug.renderengine.backend) traced=$(getprop persist.traced.enable) gms=$(getprop persist.sys.oplus.gservicesRestricted)/$(getprop persist.sys.oplus.dns_proxyd)"
+    echo "  rt isa=$(getprop dalvik.vm.isa.arm64.features) re=$(getprop debug.renderengine.backend) traced=$(getprop persist.traced.enable) ostats=$(getprop init.svc.ostats_tpd) bt_hci=$(getprop persist.sys.oplus.bt.cache_hcilog_mode)/$(getprop persist.bluetooth.btsnooplogmode) gms=$(getprop persist.sys.oplus.gservicesRestricted)/$(getprop persist.sys.oplus.dns_proxyd)"
   } >> "$LOG" 2>&1
 }
 
 trim_log
+apply_overlays
 apply_thp
 apply_mm
+apply_gpu
 apply_sched
 apply_cpuctl
 apply_net
@@ -185,7 +217,7 @@ snapshot
 
 if [ "$MODE" = boot ]; then
   for d in 30 60 120 300; do
-    ( sleep "$d"; apply_thp; apply_mm; apply_sched; apply_cpuctl; apply_net; apply_runtime
+    ( sleep "$d"; apply_overlays; apply_thp; apply_mm; apply_gpu; apply_sched; apply_cpuctl; apply_net; apply_runtime
       echo "=== delayed +${d}s $(date '+%F %T') fails=$FAILS ===" ) >> "$LOG" 2>&1 &
   done
 fi

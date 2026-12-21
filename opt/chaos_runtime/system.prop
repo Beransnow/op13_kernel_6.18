@@ -1,0 +1,9 @@
+# Unlock SM8750 Oryon hardware ISA features in ART/dex2oat (verified via dex2oat64 + oatdump).
+# Note: Oryon has crc32, atomics (lse), fp16, dotprod, and NO sve.
+dalvik.vm.isa.arm64.features=lse,crc,fp16,dotprod
+
+# Prevent Android bg-dexopt from downgrading apps to verify/JIT after 7 idle days.
+pm.dexopt.downgrade_after_inactive_days=60
+
+# Disable always-on Perfetto tracing daemon by default (re-enable anytime with setprop persist.traced.enable 1).
+persist.traced.enable=0

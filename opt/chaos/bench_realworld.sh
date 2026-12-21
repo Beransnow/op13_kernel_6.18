@@ -333,10 +333,11 @@ for pkg in $APPS; do
 	out=$(am start -W "$comp" 2>&1 || true)
 	tt=$(echo "$out" | awk '/TotalTime:/ { print $2; exit }')
 	wt=$(echo "$out" | awk '/WaitTime:/ { print $2; exit }')
+	ls_st=$(echo "$out" | awk '/LaunchState:/ { print $2; exit }')
 	if [ -n "$tt" ]; then
 		COLD_CNT=$(( COLD_CNT + 1 ))
 		COLD_SUM=$(( COLD_SUM + tt ))
-		printf "  [%d] %-28s TotalTime=%4dms WaitTime=%4dms\n" "$COLD_CNT" "$pkg" "$tt" "${wt:-0}"
+		printf "  [%d] %-28s State=%-4s TotalTime=%4dms WaitTime=%4dms\n" "$COLD_CNT" "$pkg" "${ls_st:-?}" "$tt" "${wt:-0}"
 	else
 		echo "  [?] $pkg launch_failed"
 	fi

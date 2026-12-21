@@ -101,6 +101,7 @@ static const struct chaos_cfg default_cfg = {
 	.dvfs_deadband     = 52,
 	.t3_cpuset_bg      = 1,
 	.use_vendor_hints  = 1,
+	.gpu_synergy       = 1,
 };
 
 UEI_DEFINE(uei);
@@ -140,6 +141,7 @@ static u64 c1_last_down_ts __attribute__((aligned(64)));	/* C1 cluster-wide busy
 static u32 c0_eff_cap __attribute__((aligned(64))) = CHAOS_C0_CAP;
 static u32 c1_eff_cap = CHAOS_C1_CAP;
 static u64 therm_sample_ts;
+static struct chaos_gpu_state g_gpu __attribute__((aligned(64)));
 
 struct task_ctx {
 	u64 vtime;			/* Per-task virtual time */
@@ -169,6 +171,10 @@ struct task_ctx {
 	u8  lat_sens;			/* Cached: task_group latency_sensitive flag */
 	u8  last_want_c1;		/* Cached want_c1 from last eval_task() */
 	u8  vendor_heavy;		/* Cached: ColorOS heavy/animator/game thread */
+	u64 gpu_submit_ts;
+	u64 gpu_wait_start_ts;
+	u64 gpu_fence_wake_ts;
+	u32 gpu_wait_ewma_us;
 };
 
 struct cpu_ctx {
@@ -213,6 +219,183 @@ struct {
 	__uint(value_size, sizeof(struct chaos_stats));
 	__uint(max_entries, 1);
 } stats SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(key_size, sizeof(u32));
+	__uint(value_size, sizeof(struct chaos_gpu_state));
+	__uint(max_entries, 1);
+} gpu_state SEC(".maps");
+
+struct tp_kgsl_gpubusy {
+	u64 pad0;
+	u32 pad1;
+	u32 busy;
+	u32 elapsed;
+};
+
+struct tp_kgsl_pwrlevel {
+	u64 pad0;
+	u32 pad1;
+	u32 pwrlevel;
+	u32 freq;
+};
+
+struct tp_kgsl_issueibcmds {
+	u64 pad0;
+	u32 pad1;
+	u32 drawctxt_id;
+	u32 numibs;
+	u32 timestamp;
+	u32 flags;
+	s32 result;
+};
+
+struct tp_kgsl_waittimestamp_entry {
+	u64 pad0;
+	u32 pad1;
+	u32 context_id;
+	u32 curr_ts;
+	u32 wait_ts;
+};
+
+struct tp_kgsl_waittimestamp_exit {
+	u64 pad0;
+	u32 pad1;
+	u32 curr_ts;
+	s32 result;
+};
+
+struct tp_kgsl_thermal_constraint {
+	u64 pad0;
+	s32 max_freq;
+};
+
+static __always_inline void sync_gpu_map(void)
+{
+	u32 zero = 0;
+	struct chaos_gpu_state *m = bpf_map_lookup_elem(&gpu_state, &zero);
+
+	if (m)
+		*m = g_gpu;
+}
+
+static __always_inline bool task_is_gpu_bound(const struct task_ctx *tctx, u64 now)
+{
+	u64 lbt = CHAOS_READ_ONCE(g_gpu.last_busy_ts);
+	u32 gutil = CHAOS_READ_ONCE(g_gpu.util_ewma);
+	u32 freq = CHAOS_READ_ONCE(g_gpu.freq_mhz);
+	u32 tcap = CHAOS_READ_ONCE(g_gpu.therm_max_mhz);
+
+	if (!tctx || !lbt || now <= lbt || (now - lbt) >= 60000000ULL)
+		return false;
+	if (gutil < 780U || (freq < 525U && tcap == 0))
+		return false;
+	if (tctx->gpu_wait_ewma_us < 2500U)
+		return false;
+	if (!tctx->gpu_submit_ts || now <= tctx->gpu_submit_ts ||
+	    (now - tctx->gpu_submit_ts) >= 100000000ULL)
+		return false;
+	return true;
+}
+
+SEC("tp/kgsl/kgsl_gpubusy")
+int tp_kgsl_gpubusy_prog(struct tp_kgsl_gpubusy *ctx)
+{
+	u64 now = bpf_ktime_get_ns();
+	u32 busy = ctx->busy;
+	u32 elapsed = ctx->elapsed;
+	u32 pct = 0, util;
+
+	if (elapsed > 0) {
+		pct = (u32)(((u64)busy * 100ULL) / (u64)elapsed);
+		if (pct > 100U)
+			pct = 100U;
+	}
+	util = (pct * 1024U) / 100U;
+	g_gpu.busy_pct = pct;
+	g_gpu.util_ewma = (g_gpu.util_ewma * 3U + util) >> 2;
+	g_gpu.last_busy_ts = now;
+	g_gpu.busy_samples++;
+	sync_gpu_map();
+	return 0;
+}
+
+SEC("tp/kgsl/kgsl_pwrlevel")
+int tp_kgsl_pwrlevel_prog(struct tp_kgsl_pwrlevel *ctx)
+{
+	g_gpu.pwrlevel = ctx->pwrlevel;
+	g_gpu.freq_mhz = ctx->freq / 1000000U;
+	sync_gpu_map();
+	return 0;
+}
+
+SEC("tp/kgsl/kgsl_issueibcmds")
+int tp_kgsl_issueibcmds_prog(struct tp_kgsl_issueibcmds *ctx)
+{
+	if (ctx->result == 0 && ctx->numibs > 0) {
+		u64 now = bpf_ktime_get_ns();
+		struct task_struct *cur = bpf_get_current_task_btf();
+		struct task_ctx *tctx = cur ? bpf_task_storage_get(&task_stor, cur, NULL, 0) : NULL;
+
+		g_gpu.last_submit_ts = now;
+		g_gpu.submit_cnt++;
+		if (tctx) {
+			if (tctx->gpu_wait_ewma_us && tctx->gpu_fence_wake_ts &&
+			    now > tctx->gpu_fence_wake_ts &&
+			    (now - tctx->gpu_fence_wake_ts) > 50000000ULL)
+				tctx->gpu_wait_ewma_us >>= 3;
+			tctx->gpu_submit_ts = now;
+		}
+	}
+	return 0;
+}
+
+SEC("tp/kgsl/kgsl_waittimestamp_entry")
+int tp_kgsl_waittimestamp_entry_prog(struct tp_kgsl_waittimestamp_entry *ctx)
+{
+	u64 now = bpf_ktime_get_ns();
+	struct task_struct *cur = bpf_get_current_task_btf();
+	struct task_ctx *tctx = cur ? bpf_task_storage_get(&task_stor, cur, NULL, 0) : NULL;
+
+	if (tctx)
+		tctx->gpu_wait_start_ts = now;
+	__sync_fetch_and_add(&g_gpu.active_waiters, 1);
+	return 0;
+}
+
+SEC("tp/kgsl/kgsl_waittimestamp_exit")
+int tp_kgsl_waittimestamp_exit_prog(struct tp_kgsl_waittimestamp_exit *ctx)
+{
+	u64 now = bpf_ktime_get_ns();
+	struct task_struct *cur = bpf_get_current_task_btf();
+	struct task_ctx *tctx = cur ? bpf_task_storage_get(&task_stor, cur, NULL, 0) : NULL;
+	u32 waiters = CHAOS_READ_ONCE(g_gpu.active_waiters);
+
+	if (waiters > 0)
+		__sync_fetch_and_sub(&g_gpu.active_waiters, 1);
+	if (tctx && tctx->gpu_wait_start_ts && now > tctx->gpu_wait_start_ts) {
+		u64 wait_us = (now - tctx->gpu_wait_start_ts) / 1000ULL;
+
+		tctx->gpu_wait_start_ts = 0;
+		if (wait_us > 50000ULL)
+			wait_us = 50000ULL;
+		tctx->gpu_wait_ewma_us = (tctx->gpu_wait_ewma_us * 3U + (u32)wait_us) >> 2;
+		if (wait_us >= 1000ULL) {
+			tctx->gpu_fence_wake_ts = now;
+			g_gpu.wait_cnt++;
+		}
+	}
+	return 0;
+}
+
+SEC("tp/kgsl/kgsl_thermal_constraint")
+int tp_kgsl_thermal_constraint_prog(struct tp_kgsl_thermal_constraint *ctx)
+{
+	g_gpu.therm_max_mhz = ctx->max_freq > 0 ? ((u32)ctx->max_freq / 1000000U) : 0;
+	sync_gpu_map();
+	return 0;
+}
 
 static __always_inline struct chaos_stats *get_stats(void)
 {
@@ -659,7 +842,7 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 					   struct cpu_ctx *cctx,
 					   struct chaos_stats *st, u64 now,
 					   u32 task_util, u32 umin, u32 umax,
-					   u8 tier, bool frame_elig)
+					   u8 tier, bool frame_elig, bool gpu_bound)
 {
 	u32 cpu_util = cctx->util_ewma;
 	u32 demand = task_util > cpu_util ? task_util : cpu_util;
@@ -709,6 +892,9 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 		}
 	}
 
+	if (gpu_bound && c0 && umin < 720U && headroom > 104U)
+		headroom = 104U;
+
 	demand = (demand * headroom) / 100U;
 
 	if (umin > demand)
@@ -722,6 +908,10 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 			target = c0_floor;
 		if (tier == TIER_BACKGROUND && c->t3_perf_cap > 0 && target > c->t3_perf_cap)
 			target = c->t3_perf_cap;
+		if (gpu_bound && umin < 720U && target > 720U) {
+			target = 720U;
+			stat_inc(st, STAT_GPU_BOUND_SAVE);
+		}
 		if (target <= topo_c0_fmin_perf)
 			target = 0;
 	} else {
@@ -898,6 +1088,19 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 			tier = TIER_INTERACTIVE;
 			direct_t0 = true;
 			stat_inc(st, STAT_T0_VENDOR);
+		} else if (c->gpu_synergy && !is_kthread && tctx &&
+			   tctx->gpu_fence_wake_ts && now > tctx->gpu_fence_wake_ts &&
+			   (now - tctx->gpu_fence_wake_ts) < 8000000ULL) {
+			tier = TIER_INTERACTIVE;
+			direct_t0 = true;
+			stat_inc(st, STAT_GPU_FENCE_BOOST);
+		} else if (c->gpu_synergy && !is_kthread && tctx &&
+			   tctx->gpu_submit_ts && now > tctx->gpu_submit_ts &&
+			   (now - tctx->gpu_submit_ts) < 32000000ULL &&
+			   CHAOS_READ_ONCE(g_gpu.util_ewma) >= 200U) {
+			tier = TIER_INTERACTIVE;
+			direct_t0 = true;
+			stat_inc(st, STAT_GPU_SUBMIT_T0);
 		} else if (tctx && now < tctx->inherit_until_ts) {
 			tier = TIER_INTERACTIVE;
 			stat_inc(st, STAT_T0_INHERIT);
@@ -942,6 +1145,11 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 			/* C1 is thermally throttled to/below C0 effective capacity: stay on C0. */
 			if (umin >= c->c1_promote_uclamp || tctx->util_ewma >= promo_util)
 				stat_inc(st, STAT_THERM_C1_AVOID);
+			want_c1 = false;
+		} else if (c->gpu_synergy && umin < c->c1_promote_uclamp &&
+			   task_is_gpu_bound(tctx, now)) {
+			if (tctx->util_ewma >= promo_util)
+				stat_inc(st, STAT_GPU_BOUND_SAVE);
 			want_c1 = false;
 		} else {
 			if (vendor_heavy && c->use_vendor_hints) {
@@ -1752,12 +1960,13 @@ void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 		{
 			bool frame_elig = (tctx->vendor_hot != 0) || (umin > 0) ||
 					  (tctx->lat_sens != 0 && tctx->t0_direct != 0);
+			bool gpu_bound = c->gpu_synergy && task_is_gpu_bound(tctx, now);
 
 			update_cpuperf(cpu, c, cctx, st, now, tctx->util_ewma, umin, umax,
-				       tctx->tier, frame_elig);
+				       tctx->tier, frame_elig, gpu_bound);
 		}
 	} else {
-		update_cpuperf(cpu, c, cctx, st, now, 64, umin, umax, TIER_NORMAL, umin > 0);
+		update_cpuperf(cpu, c, cctx, st, now, 64, umin, umax, TIER_NORMAL, umin > 0, false);
 	}
 }
 
@@ -1904,9 +2113,10 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 		{
 			bool frame_elig = (tctx->vendor_hot != 0) || (umin > 0) ||
 					  (tctx->lat_sens != 0 && tctx->t0_direct != 0);
+			bool gpu_bound = c->gpu_synergy && task_is_gpu_bound(tctx, now);
 
 			update_cpuperf(cpu, c, cctx, st, now, tctx->util_ewma, umin, umax,
-				       tctx->tier, frame_elig);
+				       tctx->tier, frame_elig, gpu_bound);
 		}
 	}
 

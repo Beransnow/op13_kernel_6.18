@@ -22,6 +22,13 @@
 #define CHAOS_PIN_LINK		"/sys/fs/bpf/chaos/link"
 #define CHAOS_PIN_STATS		"/sys/fs/bpf/chaos/stats"
 #define CHAOS_PIN_CFG		"/sys/fs/bpf/chaos/cfg"
+#define CHAOS_PIN_GPU		"/sys/fs/bpf/chaos/gpu"
+#define CHAOS_PIN_TP_BUSY	"/sys/fs/bpf/chaos/tp_gpu_busy"
+#define CHAOS_PIN_TP_PWR	"/sys/fs/bpf/chaos/tp_gpu_pwr"
+#define CHAOS_PIN_TP_ISSUE	"/sys/fs/bpf/chaos/tp_gpu_issue"
+#define CHAOS_PIN_TP_WENT	"/sys/fs/bpf/chaos/tp_gpu_went"
+#define CHAOS_PIN_TP_WEXIT	"/sys/fs/bpf/chaos/tp_gpu_wexit"
+#define CHAOS_PIN_TP_THERM	"/sys/fs/bpf/chaos/tp_gpu_therm"
 
 /* 4-Tier autonomous task classification. */
 enum chaos_tier {
@@ -75,6 +82,7 @@ struct chaos_cfg {
 	__u32 dvfs_deadband;		/* Skip scx_bpf_cpuperf_set if |delta| < deadband */
 	__u32 t3_cpuset_bg;		/* 1 = treat non-kthread !ls C0-only cpuset tasks as T3 */
 	__u32 use_vendor_hints;		/* 1 = consume ColorOS task/frame sensor bridge kfuncs */
+	__u32 gpu_synergy;		/* 1 = CPU-GPU KGSL tracepoint co-scheduling */
 };
 
 /* Per-CPU telemetry counters (BPF_MAP_TYPE_PERCPU_ARRAY, pinned at /sys/fs/bpf/chaos/stats). */
@@ -120,7 +128,24 @@ enum chaos_stat_idx {
 	STAT_C1_ANTI_PILEUP,	/* 3rd+ heavy thread steered to C0 when C1_CRIT queued */
 	STAT_GAME_BOOST_HIT,	/* ColorOS FRAME_GROUP_GAME active adaptive synergy */
 	STAT_THERM_C1_AVOID,	/* C1 promotion suppressed due to thermal throttling */
+	STAT_GPU_SUBMIT_T0,
+	STAT_GPU_FENCE_BOOST,
+	STAT_GPU_BOUND_SAVE,
 	STAT_NR,
+};
+
+struct chaos_gpu_state {
+	__u64 last_busy_ts;
+	__u64 last_submit_ts;
+	__u32 busy_pct;
+	__u32 util_ewma;
+	__u32 freq_mhz;
+	__u32 pwrlevel;
+	__u32 therm_max_mhz;
+	__u32 active_waiters;
+	__u64 submit_cnt;
+	__u64 wait_cnt;
+	__u64 busy_samples;
 };
 
 /* Single-entry per-CPU stats block (1 lookup per callback, zero helper storm). */

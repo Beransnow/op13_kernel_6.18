@@ -46,6 +46,10 @@ fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环�
         4. **`chaos_select_cpu()` 单核绑定快路径**：对 `p->nr_cpus_allowed == 1`（`kworker/N`、`ksoftirqd/N`、`erofs_worker/N`）直接跳过 `scx_bpf_get_idle_cpumask()` + `put_cpumask()` 探测。
         5. **升级 [bench_realworld.sh](opt/chaos/bench_realworld.sh) 硬件功耗口径**：内置从实机 `debugfs/energy_model/cpu{0,6}` 提取的 16+16 档精确 EM 功耗表 + `cpuidle state0 (WFI) / state1 (PC)` 逐核深睡与唤醒率统计，有线 USB 充电下 100% 免疫充电电流干扰。
       - **继承 v5.4/v5.5 全部核心基石**：0 个 `.text` 子程序（`TEXT_SIZE=00000000`，根治 ARM64 `Oops - FPAC`）、零 `bpf_timer`（根治 ABBA 死锁）、`dsq_enq_ts[8]` 500 µs 宽限窗、`c1_last_down_ts` 4ms 双簇降频门控、C0 EM 拐点 `700/480`、活动帧 `fputil` C0 地板（`1152–1996 MHz`）、零 kfunc 既闲核快返。
+      - **最新 `chaos` v6.0（`chaos-GPU` 异构 CPU+GPU 联合调度，Mega-Project #5，已同步 `/data/adb/modules/chaos_sched/`、`TEXT_SIZE=00000000`）**：
+        - 新增 6 个 `SEC("tp/kgsl/*")` 零子程序跟踪点（`kgsl_gpubusy` / `kgsl_pwrlevel` / `kgsl_issueibcmds` / `kgsl_waittimestamp_{entry,exit}` / `kgsl_thermal_constraint`）+ `gpu_state` map + 热调开关 `gpu_synergy`（`0/1`）；GPU 围栏唤醒（8ms）与提交（32ms）升为 `TIER_INTERACTIVE`，GPU-bound 场景（`util_ewma>=780`、`freq>=525MHz`、`wait_ewma>=2.5ms`）抑制盲冲 C1 并将 C0 封顶 `720`/`headroom=104%` 省电。
+        - 新增安全只读 **`chaos verify`**（不卸载现网调度器直接跑真机 BPF 验证器 + 挂载 6 个 KGSL TP）；实机验证 **`chaos verify: OK (bpf_load=0 kgsl_tp=6/6 busy=37% samples=2)`**，`dmesg` 零报错。
+        - 产物：`chaos`（`3,088,400` B，SHA256 `70e522bc046214bea8a0ee5588a470e76c78b418cab40d9cdedd52df12d97756`）、`chaos-ksu.zip`（`1,319,835` B，SHA256 `9f80bf7159a1786c8dc9ebbd816ed2998118d64fcddb9fc1959e1c98e417aeae`）。
       - **运行态伴生零常驻 KSU 模块 `chaos_runtime` v2.1（`opt/chaos_runtime/`，SHA256 `67cbe7998f8715e7bb34d606e8a275bef20e5e2934071f5d2ad81a95a27d0b1d`，`9,124` B，已合入原 `qcom_opt` v2.4.2 并在手机卸载 `qcom_opt`，同步 `/data/adb/modules/chaos_runtime/` 与 D 盘备份）**：
         - **全分区 S+A 级实证收敛（v2.1）**：解锁 Adreno 830 `160 MHz` 轻载地板（`min_pwrlevel/default_pwrlevel=13`、`kgsl-busmon/min_freq=160000000`、`idle_timer=64ms`，实测静置实时驻留 `clk=160 MHz`，零 GPU 报错）；关闭 `oplus_irq_hook_on=0`、`oplus_alarmtimer_hook_on=0`、`sd[a-f]/queue/iostats=0`、`ostats_tpd`（`stopped`）、蓝牙 HCI/btsnoop 后台落盘（`cache_hcilog_mode=0`、`cache_hcilog_allow_all_devices=0`、`switch_log.enable=false`、`btsnooplogmode=disabled`）、`textureview.monitor.enabled=false`、`need_log=0`；通过 NoMount `post-fs-data.sh` 热重定向 `/my_product/etc/DexConfig/android_dexopt_config.xml`（`abort temp=42/loading=85`，补入微信/QQ/X/B站/Play/Google/SystemUI/Launcher 的 `vdex-layout`）与 `/odm/etc/ThermalServiceConfig/sys_thermal_config.xml`（保留全部硬件温控阈值，仅关 DCS/log/errlog 上传并将 `preheat_dex_oat_threshold` 调至 `420`）。
         - *已证伪/刻意剔除*：`aflags` 实证 `system_performance` 下滑动/GC 埋点 flag 全为 `read-only`；`vendor.diag-router`（打开 `/dev/ffs-diag` + 90+ socket）、`ipacm-diag`、`horae`/`hans`/`oiface`/`statsd` 均不强停；`sched_assist`/`core_ctl`/`frame_boost`/`input_boost` 保持由 `chaos` `native-gated` 接管。
@@ -115,7 +119,7 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 
 ## 未完成 / 下一步（按顺序）
 
-**四大工程路线**：✅ #1 SLUB Sheaves Everywhere（Run #120）→ ✅ #2 原生 Rust Binder + Hans 桥接（Run #123）→ ✅ **#3 自研多场景 `sched_ext` 调度器 `chaos` v5.8 + 运行态 `chaos_runtime` v2.1** → ✅ **#4 Per-VMA 无锁扩展（Run #131 `954c9ad` 已闭环刷入，含 AK3）** → 🏁 统一重采 B1 VP + CS-PGO。
+**四大工程路线 + 新一代巨型工程**：✅ #1 SLUB Sheaves（Run #120）→ ✅ #2 Rust Binder + Hans（Run #123）→ ✅ #3 `chaos` v5.8 + `chaos_runtime` v2.1 → ✅ #4 Per-VMA 无锁（Run #131）→ ✅ **#5 `chaos-GPU` v6.0（已完成实机 verifier + KGSL 6/6 TP 验证）** → 🔜 #6 PMU IPC/内存墙感知 → #7 `cs_etm` + Propeller/BOLT → #8 `memcomp` 16KB mTHP 批压 → #9 `PREEMPT_LAZY` + 内核税清零 + 终局 CS-PGO。
 
 1. **`chaos` 后续收尾（无需重编内核）**：
    - 多日日常长跑验证（信息流/视频/相机/游戏/`s2idle`），核查 `msm_performance`/`game_opt`/`oplus_omrg`/用户态 `scaling_governor` 有无旁路写入；后续迭代 `chaos` 后同步重打 `BUILD_OUT=/home/lily/k618/chaos_build bash opt/chaos/ksu/build_ksu_zip.sh` 并更新手机 `/data/adb/modules/chaos_sched/`，另可评估清理旧轮询 `guard` 代码。

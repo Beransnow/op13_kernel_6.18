@@ -1,6 +1,6 @@
 id=chaos_sched
 name=Chaos sched_ext
-version=v5.8
-versionCode=580
+version=v6.0
+versionCode=600
 author=whats_up
-description=Native-gated SM8750 sched_ext scheduler (v5.8): thermal-aware dynamic capacity, auto SoC topology/EM discovery, cpu0 idle consolidation, 1000/3000us C0 + 1500/0us C1 SCMI-coalesced DVFS, zero-subprog JIT, and bootloop-safe rollback to walt.
+description=Native-gated SM8750 heterogeneous sched_ext scheduler (v6.0 chaos-GPU): KGSL tracepoint CPU+GPU co-scheduling, thermal-aware dynamic capacity, auto SoC topology/EM discovery, cpu0 idle consolidation, SCMI-coalesced DVFS, zero-subprog JIT, and bootloop-safe rollback.

@@ -210,6 +210,9 @@ static const char *const stat_names[STAT_NR] = {
 	[STAT_C1_ANTI_PILEUP]  = "c1_anti_pileup",
 	[STAT_GAME_BOOST_HIT]  = "game_boost_hit",
 	[STAT_THERM_C1_AVOID]  = "therm_c1_avoid",
+	[STAT_GPU_SUBMIT_T0]   = "gpu_submit_t0",
+	[STAT_GPU_FENCE_BOOST] = "gpu_fence_boost",
+	[STAT_GPU_BOUND_SAVE]  = "gpu_bound_save",
 };
 
 static const struct chaos_cfg preset_auto = {
@@ -235,6 +238,7 @@ static const struct chaos_cfg preset_auto = {
 	.dvfs_deadband     = 52,
 	.t3_cpuset_bg      = 1,
 	.use_vendor_hints  = 1,
+	.gpu_synergy       = 1,
 };
 
 static const struct chaos_cfg preset_balanced = {
@@ -260,6 +264,7 @@ static const struct chaos_cfg preset_balanced = {
 	.dvfs_deadband     = 24,
 	.t3_cpuset_bg      = 1,
 	.use_vendor_hints  = 1,
+	.gpu_synergy       = 1,
 };
 
 static const struct chaos_cfg preset_performance = {
@@ -285,6 +290,7 @@ static const struct chaos_cfg preset_performance = {
 	.dvfs_deadband     = 18,
 	.t3_cpuset_bg      = 1,
 	.use_vendor_hints  = 1,
+	.gpu_synergy       = 1,
 };
 
 static const struct chaos_cfg preset_powersave = {
@@ -310,6 +316,7 @@ static const struct chaos_cfg preset_powersave = {
 	.dvfs_deadband     = 28,
 	.t3_cpuset_bg      = 1,
 	.use_vendor_hints  = 1,
+	.gpu_synergy       = 1,
 };
 
 struct tune_desc {
@@ -344,6 +351,7 @@ static const struct tune_desc tune_table[] = {
 	TUNE_FIELD(dvfs_deadband,       0, 128),
 	TUNE_FIELD(t3_cpuset_bg,        0, 1),
 	TUNE_FIELD(use_vendor_hints,    0, 1),
+	TUNE_FIELD(gpu_synergy,         0, 1),
 };
 
 static const char *profile_name(__u32 id)
@@ -990,6 +998,45 @@ static void detect_soc_topology(struct chaos_topo *t)
 			  : t->c0_fmin_perf;
 }
 
+static int attach_gpu_tracepoints(struct chaos_bpf *skel,
+				  struct bpf_link *links[6], bool pin)
+{
+	struct bpf_program *progs[6] = {
+		skel->progs.tp_kgsl_gpubusy_prog,
+		skel->progs.tp_kgsl_pwrlevel_prog,
+		skel->progs.tp_kgsl_issueibcmds_prog,
+		skel->progs.tp_kgsl_waittimestamp_entry_prog,
+		skel->progs.tp_kgsl_waittimestamp_exit_prog,
+		skel->progs.tp_kgsl_thermal_constraint_prog,
+	};
+	static const char *const pins[6] = {
+		CHAOS_PIN_TP_BUSY,
+		CHAOS_PIN_TP_PWR,
+		CHAOS_PIN_TP_ISSUE,
+		CHAOS_PIN_TP_WENT,
+		CHAOS_PIN_TP_WEXIT,
+		CHAOS_PIN_TP_THERM,
+	};
+	int attached = 0;
+
+	for (int i = 0; i < 6; i++) {
+		links[i] = NULL;
+		if (!progs[i])
+			continue;
+		links[i] = bpf_program__attach(progs[i]);
+		if (!links[i])
+			continue;
+		if (pin) {
+			unlink(pins[i]);
+			if (bpf_link__pin(links[i], pins[i]) != 0)
+				fprintf(stderr, "chaos: warn: pin %s failed: %s\n",
+					pins[i], strerror(errno));
+		}
+		attached++;
+	}
+	return attached;
+}
+
 static int cmd_start(const char *prof_arg, bool force_legacy)
 {
 	struct chaos_bpf *skel = NULL;
@@ -1105,6 +1152,12 @@ static int cmd_start(const char *prof_arg, bool force_legacy)
 	bpf_map__pin(skel->maps.stats, CHAOS_PIN_STATS);
 	unlink(CHAOS_PIN_CFG);
 	bpf_map__pin(skel->maps.cfg, CHAOS_PIN_CFG);
+	unlink(CHAOS_PIN_GPU);
+	bpf_map__pin(skel->maps.gpu_state, CHAOS_PIN_GPU);
+	struct bpf_link *gpu_links[6] = { NULL };
+	int kgsl_tp = attach_gpu_tracepoints(skel, gpu_links, true);
+	for (int i = 0; i < 6; i++)
+		bpf_link__destroy(gpu_links[i]);
 	/* Clean up any legacy timer pin left by v5.0-v5.3. */
 	unlink("/sys/fs/bpf/chaos/timer");
 
@@ -1113,12 +1166,62 @@ static int cmd_start(const char *prof_arg, bool force_legacy)
 
 	char state[32] = "unknown";
 	read_sysfs("/sys/kernel/sched_ext/state", state, sizeof(state));
-	printf("chaos: started (state=%s, mode=%s, profile=%s, pinned=%s, gov=%s, knobs=%zu, topo=c0:0x%x(%u,fmin=%u) c1:0x%x(%u,fmin=%u), lb_enable=untouched, panic_on_walt_bug=0)\n",
+	printf("chaos: started (state=%s, mode=%s, profile=%s, pinned=%s, gov=%s, knobs=%zu, kgsl_tp=%d/6, topo=c0:0x%x(%u,fmin=%u) c1:0x%x(%u,fmin=%u), lb_enable=untouched, panic_on_walt_bug=0)\n",
 	       state, native_gate ? "native-gated" : "legacy-isolated",
-	       profile_name(init_cfg.profile_id), CHAOS_PIN_LINK, gov, touched_knobs,
+	       profile_name(init_cfg.profile_id), CHAOS_PIN_LINK, gov, touched_knobs, kgsl_tp,
 	       topo.c0_mask, topo.c0_cap, topo.c0_fmin_perf,
 	       topo.c1_mask, topo.c1_cap, topo.c1_fmin_perf);
 	return strcmp(state, "enabled") == 0 ? 0 : 1;
+}
+
+static int cmd_verify(void)
+{
+	struct chaos_bpf *skel;
+	struct chaos_topo topo;
+	struct bpf_link *gpu_links[6] = { NULL };
+	struct chaos_gpu_state gs = { 0 };
+	__u32 zero = 0;
+	int kgsl_tp;
+
+	libbpf_set_strict_mode(LIBBPF_STRICT_ALL);
+	skel = SCX_OPS_OPEN(chaos_ops, chaos_bpf);
+	if (!skel) {
+		fprintf(stderr, "chaos verify: open failed: %s\n", strerror(errno));
+		return 1;
+	}
+	detect_soc_topology(&topo);
+	skel->rodata->topo_c0_mask      = topo.c0_mask;
+	skel->rodata->topo_c1_mask      = topo.c1_mask;
+	skel->rodata->topo_pack_mask    = topo.pack_mask;
+	skel->rodata->topo_c0_cap       = topo.c0_cap;
+	skel->rodata->topo_c1_cap       = topo.c1_cap;
+	skel->rodata->topo_c0_scale     = topo.c0_scale;
+	skel->rodata->topo_c0_fmin_perf = topo.c0_fmin_perf;
+	skel->rodata->topo_c1_fmin_perf = topo.c1_fmin_perf;
+	skel->rodata->topo_c0_rep_cpu   = topo.c0_rep_cpu;
+	skel->rodata->topo_c1_rep_cpu   = topo.c1_rep_cpu;
+
+	UEI_SET_SIZE(skel, chaos_ops, uei);
+	if (chaos_bpf__load(skel)) {
+		fprintf(stderr, "chaos verify: bpf load failed: %s\n", strerror(errno));
+		chaos_bpf__destroy(skel);
+		return 1;
+	}
+
+	kgsl_tp = attach_gpu_tracepoints(skel, gpu_links, false);
+	usleep(1500000);
+	bpf_map__lookup_elem(skel->maps.gpu_state, &zero, sizeof(zero), &gs, sizeof(gs), 0);
+
+	for (int i = 0; i < 6; i++)
+		bpf_link__destroy(gpu_links[i]);
+	chaos_bpf__destroy(skel);
+
+	printf("chaos verify: OK (bpf_load=0 kgsl_tp=%d/6 gpu_freq=%uMHz busy=%u%% submits=%llu samples=%llu waits=%llu)\n",
+	       kgsl_tp, gs.freq_mhz, gs.busy_pct,
+	       (unsigned long long)gs.submit_cnt,
+	       (unsigned long long)gs.busy_samples,
+	       (unsigned long long)gs.wait_cnt);
+	return kgsl_tp == 6 ? 0 : 1;
 }
 
 static int stop_internal(bool quiet)
@@ -1128,6 +1231,13 @@ static int stop_internal(bool quiet)
 	unlink(CHAOS_PIN_LINK);
 	unlink(CHAOS_PIN_STATS);
 	unlink(CHAOS_PIN_CFG);
+	unlink(CHAOS_PIN_GPU);
+	unlink(CHAOS_PIN_TP_BUSY);
+	unlink(CHAOS_PIN_TP_PWR);
+	unlink(CHAOS_PIN_TP_ISSUE);
+	unlink(CHAOS_PIN_TP_WENT);
+	unlink(CHAOS_PIN_TP_WEXIT);
+	unlink(CHAOS_PIN_TP_THERM);
 	unlink("/sys/fs/bpf/chaos/timer");
 	rmdir(CHAOS_PIN_DIR);
 
@@ -1441,6 +1551,22 @@ static int cmd_status(void)
 		printf("guard=stopped\n");
 	}
 
+	int gfd = bpf_obj_get(CHAOS_PIN_GPU);
+	if (gfd >= 0) {
+		struct chaos_gpu_state gs = { 0 };
+		__u32 zero = 0;
+
+		if (bpf_map_lookup_elem(gfd, &zero, &gs) == 0) {
+			printf("gpu=on freq=%uMHz busy=%u%% ewma=%u therm_cap=%uMHz waiters=%u submits=%llu waits=%llu samples=%llu\n",
+			       gs.freq_mhz, gs.busy_pct, gs.util_ewma, gs.therm_max_mhz,
+			       gs.active_waiters,
+			       (unsigned long long)gs.submit_cnt,
+			       (unsigned long long)gs.wait_cnt,
+			       (unsigned long long)gs.busy_samples);
+		}
+		close(gfd);
+	}
+
 	int fd = bpf_obj_get(CHAOS_PIN_STATS);
 	if (fd < 0)
 		return 0;
@@ -1519,6 +1645,7 @@ static void usage(void)
 		"  chaos start [auto|balanced|performance|powersave] [--legacy]\n"
 		"  chaos guard [--daemon] [auto|balanced|performance|powersave]\n"
 		"  chaos stop\n"
+		"  chaos verify\n"
 		"  chaos status | stats\n"
 		"  chaos config\n"
 		"  chaos profile <auto|balanced|performance|powersave>\n"
@@ -1547,6 +1674,8 @@ int main(int argc, char **argv)
 		return cmd_guard(argc - 2, argv + 2);
 	if (!strcmp(argv[1], "stop"))
 		return cmd_stop();
+	if (!strcmp(argv[1], "verify"))
+		return cmd_verify();
 	if (!strcmp(argv[1], "status") || !strcmp(argv[1], "stats"))
 		return cmd_status();
 	if (!strcmp(argv[1], "config"))

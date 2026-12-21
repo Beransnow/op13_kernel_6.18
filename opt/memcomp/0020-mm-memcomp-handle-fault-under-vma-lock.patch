@@ -1,0 +1,58 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] mm/memcomp: handle memcomp page faults directly under per-VMA lock
+
+In do_swap_page(), is_memcomp_entry() previously dropped the per-VMA read
+lock and returned VM_FAULT_RETRY unconditionally, forcing every memcomp
+compressed-page refault to re-enter do_page_fault(), acquire the coarse
+process-wide mmap_read_lock(), and re-walk the maple tree and page tables.
+
+All memcomp_load() paths are already free of mmap_lock dependencies:
+- mc16_load_zero() already calls vmf_anon_prepare(vmf);
+- mc16_load_resident() uses folio_lock_or_retry(folio, vmf), which honors
+  FAULT_FLAG_VMA_LOCK and drops vma_end_read() when returning VM_FAULT_RETRY;
+- mc16_load() only operates on the read-locked VMA, per-PTE spinlock, and
+  folio allocation/LZ4 decompression.
+
+Ensure vma->anon_vma is prepared via vmf_anon_prepare(vmf) at the top of
+mc16_load() (which is a single predicted branch when vma->anon_vma is already
+set and drops vma_end_read() if VM_FAULT_RETRY is needed), and remove the
+unconditional FAULT_FLAG_VMA_LOCK abort in do_swap_page().
+
+Signed-off-by: whats_up <123578293+walunt236@users.noreply.github.com>
+---
+ mm/memcomp/fault.h | 3 +++
+ mm/memory.c        | 5 -----
+ 2 files changed, 3 insertions(+), 5 deletions(-)
+
+diff --git a/mm/memcomp/fault.h b/mm/memcomp/fault.h
+index 111111111..222222222 100644
+--- a/mm/memcomp/fault.h
++++ b/mm/memcomp/fault.h
+@@ -36,6 +36,9 @@ static inline vm_fault_t mc16_load(struct vm_fault *vmf, bool *locked)
+ 		return VM_FAULT_SIGBUS;
+ 	if (!id)
+ 		return mc16_load_zero(vmf, locked);
++	ret = vmf_anon_prepare(vmf);
++	if (unlikely(ret))
++		return ret;
+ 	if (!mc16_get(id, &refs[0]))
+ 		return memcomp_fault_sigbus_or_retry(vmf);
+ 
+diff --git a/mm/memory.c b/mm/memory.c
+index 111111111..222222222 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -4732,11 +4732,6 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
+ 	entry = pte_to_swp_entry(vmf->orig_pte);
+ 	if (unlikely(non_swap_entry(entry))) {
+ 		if (is_memcomp_entry(entry)) {
+-			if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
+-				vma_end_read(vma);
+-				ret = VM_FAULT_RETRY;
+-				goto out;
+-			}
+ 			ret = memcomp_load(vmf, NULL);
+ 		} else if (is_migration_entry(entry)) {
+ 			migration_entry_wait(vma->vm_mm, vmf->pmd,
+-- 
+2.43.0

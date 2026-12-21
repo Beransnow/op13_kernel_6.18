@@ -1,0 +1,234 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] mm/madvise: expand per-VMA lock to MADV_COLD, MADV_PAGEOUT, MADV_WILLNEED & arm64 remote process_madvise
+
+In Linux 6.18, madvise() only uses per-VMA read locking (MADVISE_VMA_READ_LOCK)
+for local MADV_DONTNEED, MADV_DONTNEED_LOCKED, and MADV_FREE. High-frequency
+Android callers — including ART/WebView MADV_WILLNEED prefetch during cold
+starts and lmkd/CachedAppOptimizer/athena remote process_madvise(MADV_PAGEOUT /
+MADV_COLD) — still acquire the process-wide mmap_read_lock(), contending with
+concurrent mmap/munmap/mprotect writers.
+
+1. Define untagged_addr_remote(mm, addr) as untagged_addr(addr) on arm64,
+   where TBI is architecture-wide and has no dependency on @mm or mmap_lock.
+2. Extend MADVISE_VMA_READ_LOCK to MADV_COLD, MADV_PAGEOUT, and MADV_WILLNEED
+   (using PGWALK_VMA_RDLOCK_VERIFY for page walks and dropping vma_end_read()
+   directly around vfs_fadvise() without re-acquiring mmap_read_lock()).
+3. Allow arm64 remote process_madvise() single-VMA operations to lock the
+   target VMA under RCU via try_vma_read_lock(), falling back seamlessly to
+   mmap_read_lock() when a range spans multiple VMAs or contends with writers.
+
+Signed-off-by: whats_up <123578293+walunt236@users.noreply.github.com>
+---
+ arch/arm64/include/asm/memory.h |  2 +
+ mm/madvise.c                    | 88 ++++++++++++++++++++++++-----------------
+ 2 files changed, 53 insertions(+), 37 deletions(-)
+
+diff --git a/arch/arm64/include/asm/memory.h b/arch/arm64/include/asm/memory.h
+index 2c21263..0a02fd8 100644
+--- a/arch/arm64/include/asm/memory.h
++++ b/arch/arm64/include/asm/memory.h
+@@ -298,6 +298,8 @@ static inline bool kaslr_enabled(void) { return false; }
+ 	(__force __typeof__(addr))__addr;				\
+ })
+ 
++#define untagged_addr_remote(mm, addr)	untagged_addr(addr)
++
+ #if defined(CONFIG_KASAN_SW_TAGS) || defined(CONFIG_KASAN_HW_TAGS)
+ #define __tag_shifted(tag)	((u64)(tag) << 56)
+ #define __tag_reset(addr)	__untagged_addr(addr)
+diff --git a/mm/madvise.c b/mm/madvise.c
+index 569bc5d..1bada3f 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -88,6 +88,20 @@ struct madvise_behavior {
+ 	bool lock_dropped;
+ };
+ 
++static inline enum page_walk_lock get_walk_lock(enum madvise_lock_mode mode)
++{
++	switch (mode) {
++	case MADVISE_VMA_READ_LOCK:
++		return PGWALK_VMA_RDLOCK_VERIFY;
++	case MADVISE_MMAP_READ_LOCK:
++		return PGWALK_RDLOCK;
++	default:
++		/* Other modes don't require fixing up the walk_lock */
++		WARN_ON_ONCE(1);
++		return PGWALK_RDLOCK;
++	}
++}
++
+ #ifdef CONFIG_ANON_VMA_NAME
+ static int madvise_walk_vmas(struct madvise_behavior *madv_behavior);
+ 
+@@ -247,11 +261,6 @@ static int swapin_walk_pmd_entry(pmd_t *pmd, unsigned long start,
+ 	return 0;
+ }
+ 
+-static const struct mm_walk_ops swapin_walk_ops = {
+-	.pmd_entry		= swapin_walk_pmd_entry,
+-	.walk_lock		= PGWALK_RDLOCK,
+-};
+-
+ static void shmem_swapin_range(struct vm_area_struct *vma,
+ 		unsigned long start, unsigned long end,
+ 		struct address_space *mapping)
+@@ -310,7 +319,12 @@ static long madvise_willneed(struct madvise_behavior *madv_behavior)
+ 
+ #ifdef CONFIG_SWAP
+ 	if (!file) {
+-		walk_page_range_vma(vma, start, end, &swapin_walk_ops, vma);
++		struct mm_walk_ops walk_ops = {
++			.pmd_entry = swapin_walk_pmd_entry,
++			.walk_lock = get_walk_lock(madv_behavior->lock_mode),
++		};
++
++		walk_page_range_vma(vma, start, end, &walk_ops, vma);
+ 		lru_add_drain(); /* Push any new pages onto the LRU now */
+ 		return 0;
+ 	}
+@@ -340,6 +354,12 @@ static long madvise_willneed(struct madvise_behavior *madv_behavior)
+ 	get_file(file);
+ 	offset = (loff_t)(start - vma->vm_start)
+ 			+ ((loff_t)vma->vm_pgoff << PAGE_SHIFT);
++	if (madv_behavior->lock_mode == MADVISE_VMA_READ_LOCK) {
++		vma_end_read(vma);
++		vfs_fadvise(file, offset, end - start, POSIX_FADV_WILLNEED);
++		fput(file);
++		return 0;
++	}
+ 	mmap_read_unlock(mm);
+ 	vfs_fadvise(file, offset, end - start, POSIX_FADV_WILLNEED);
+ 	fput(file);
+@@ -597,11 +617,6 @@ out:
+ 	return 0;
+ }
+ 
+-static const struct mm_walk_ops cold_walk_ops = {
+-	.pmd_entry = madvise_cold_or_pageout_pte_range,
+-	.walk_lock = PGWALK_RDLOCK,
+-};
+-
+ static void madvise_cold_page_range(struct mmu_gather *tlb,
+ 		struct madvise_behavior *madv_behavior)
+ 
+@@ -612,9 +627,13 @@ static void madvise_cold_page_range(struct mmu_gather *tlb,
+ 		.pageout = false,
+ 		.tlb = tlb,
+ 	};
++	struct mm_walk_ops walk_ops = {
++		.pmd_entry = madvise_cold_or_pageout_pte_range,
++		.walk_lock = get_walk_lock(madv_behavior->lock_mode),
++	};
+ 
+ 	tlb_start_vma(tlb, vma);
+-	walk_page_range_vma(vma, range->start, range->end, &cold_walk_ops,
++	walk_page_range_vma(vma, range->start, range->end, &walk_ops,
+ 			&walk_private);
+ 	tlb_end_vma(tlb, vma);
+ }
+@@ -644,20 +663,25 @@ static long madvise_cold(struct madvise_behavior *madv_behavior)
+ }
+ 
+ static int madvise_pageout_page_range(struct mmu_gather *tlb,
+-		struct vm_area_struct *vma,
+-		struct madvise_behavior_range *range)
++		struct madvise_behavior *madv_behavior)
+ {
++	struct vm_area_struct *vma = madv_behavior->vma;
++	struct madvise_behavior_range *range = &madv_behavior->range;
+ 	struct madvise_walk_private walk_private = {
+ 		.pageout = true,
+ 		.tlb = tlb,
+ 	};
++	struct mm_walk_ops walk_ops = {
++		.pmd_entry = madvise_cold_or_pageout_pte_range,
++		.walk_lock = get_walk_lock(madv_behavior->lock_mode),
++	};
+ 	int ret;
+ 	LIST_HEAD(folio_list);
+ 
+ 	trace_android_rvh_madvise_pageout_begin(&walk_private.private);
+ 
+ 	tlb_start_vma(tlb, vma);
+-	ret = walk_page_range_vma(vma, range->start, range->end, &cold_walk_ops,
++	ret = walk_page_range_vma(vma, range->start, range->end, &walk_ops,
+ 			    &walk_private);
+ 	tlb_end_vma(tlb, vma);
+ 
+@@ -693,7 +717,7 @@ static long madvise_pageout(struct madvise_behavior *madv_behavior)
+ 
+ 	lru_add_drain();
+ 	tlb_gather_mmu(&tlb, madv_behavior->mm);
+-	ret = madvise_pageout_page_range(&tlb, vma, &madv_behavior->range);
++	ret = madvise_pageout_page_range(&tlb, madv_behavior);
+ 	tlb_finish_mmu(&tlb);
+ 
+ 	trace_android_vh_madvise_pageout_return_error(ret, &return_error);
+@@ -849,20 +873,6 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
+ 	return 0;
+ }
+ 
+-static inline enum page_walk_lock get_walk_lock(enum madvise_lock_mode mode)
+-{
+-	switch (mode) {
+-	case MADVISE_VMA_READ_LOCK:
+-		return PGWALK_VMA_RDLOCK_VERIFY;
+-	case MADVISE_MMAP_READ_LOCK:
+-		return PGWALK_RDLOCK;
+-	default:
+-		/* Other modes don't require fixing up the walk_lock */
+-		WARN_ON_ONCE(1);
+-		return PGWALK_RDLOCK;
+-	}
+-}
+-
+ static int madvise_free_single_vma(struct madvise_behavior *madv_behavior)
+ {
+ 	struct mm_struct *mm = madv_behavior->mm;
+@@ -1663,10 +1673,11 @@ static bool try_vma_read_lock(struct madvise_behavior *madv_behavior)
+ 	if (!vma)
+ 		goto take_mmap_read_lock;
+ 	/*
+-	 * Must span only a single VMA; uffd and remote processes are
+-	 * unsupported.
++	 * Must span only a single VMA; uffd is unsupported, and remote
++	 * processes require an mm-independent untagged_addr_remote() (arm64).
+ 	 */
+-	if (madv_behavior->range.end > vma->vm_end || current->mm != mm ||
++	if (madv_behavior->range.end > vma->vm_end ||
++	    (!IS_ENABLED(CONFIG_ARM64) && current->mm != mm) ||
+ 	    userfaultfd_armed(vma)) {
+ 		vma_end_read(vma);
+ 		goto take_mmap_read_lock;
+@@ -1707,7 +1718,10 @@ int madvise_walk_vmas(struct madvise_behavior *madv_behavior)
+ 	if (madv_behavior->lock_mode == MADVISE_VMA_READ_LOCK &&
+ 	    try_vma_read_lock(madv_behavior)) {
+ 		error = madvise_vma_behavior(madv_behavior);
+-		vma_end_read(madv_behavior->vma);
++		if (!madv_behavior->lock_dropped)
++			vma_end_read(madv_behavior->vma);
++		else
++			madv_behavior->lock_dropped = false;
+ 		return error;
+ 	}
+ 
+@@ -1777,15 +1791,15 @@ static enum madvise_lock_mode get_lock_mode(struct madvise_behavior *madv_behavi
+ 
+ 	switch (madv_behavior->behavior) {
+ 	case MADV_REMOVE:
+-	case MADV_WILLNEED:
+-	case MADV_COLD:
+-	case MADV_PAGEOUT:
+ 	case MADV_POPULATE_READ:
+ 	case MADV_POPULATE_WRITE:
+ 	case MADV_COLLAPSE:
+ 	case MADV_GUARD_INSTALL:
+ 	case MADV_GUARD_REMOVE:
+ 		return MADVISE_MMAP_READ_LOCK;
++	case MADV_WILLNEED:
++	case MADV_COLD:
++	case MADV_PAGEOUT:
+ 	case MADV_DONTNEED:
+ 	case MADV_DONTNEED_LOCKED:
+ 	case MADV_FREE:

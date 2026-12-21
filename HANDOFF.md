@@ -1,4 +1,4 @@
-# 交接说明（2026-12-21 12:31）
+# 交接说明（2026-12-21 12:47）
 
 fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环境迁移、约定和没做完的事。
 
@@ -7,7 +7,11 @@ fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环�
 - `main` 是唯一的工作分支（`origin/main` 最新内核提交 **`352972a`**，最新 `chaos` 提交见 `git log -1`）；手机持久运行 **Run #130**（构建提交 `352972a`，构建时间 `#1 SMP PREEMPT Sun Dec 20 08:11:54 UTC 2026`，活动槽 `_b`；当前通过 KSU 模块 `chaos_sched` **v5.6** 运行 **`chaos` v5.6 `auto`（`native-gated` + `sensor_bridge=yes`，零 `guard`）**，可随时 `/data/adb/modules/chaos_sched/bin/chaos stop` 或 `/data/local/tmp/chaos stop` 还原 100% 原厂 `walt`）。
   - Linux **6.18.68**，Full LTO（补齐 `load-pre`/`constraint-elimination`）+ B1 VP + CS-PGO + 2MB `TEXT_HOT` + `CONFIG_CFI=n` + `SHADOW_CALL_STACK=n`（释放 `x18`，硬件 PAC 在位）+ `HARDENED_USERCOPY=n` + `memcomp` 64B 展开 + `binder_debug` 宏短路 + 68s `fast_relink` + `HDR_SCHEME=3`。
   - **Tier 1（Run #119 起）**：`SLAB_FREELIST_HARDENED=n`、`SLAB_FREELIST_RANDOM=n`、`KASAN=n`、`KFENCE=n`、`SCHED_CLASS_EXT=y`。两个 6.18 永久黑名单：`INIT_STACK_ALL_ZERO=y` 不可关；`SCHEDSTATS=y` 不可关；另永久禁用 `IOMMU_DEFAULT_DMA_LAZY`。
-  - **工程 #1 SLUB Sheaves Everywhere（Run #120 已闭环，`13a5a27`）**、**工程 #2 原生 Rust Binder + Oplus Hans 桥接（Run #123 已闭环，`ad565f9`）**。
+  - **工程 #1 SLUB Sheaves Everywhere（Run #120 已闭环，`13a5a27`）**、**工程 #2 原生 Rust Binder + Oplus Hans 桥接（Run #123 已闭环，`ad565f9`）**、**工程 #4 Per-VMA 无锁扩展（补丁已就位并本地 `clang-22` 零警告验毕，待用户手动触发 `gki_only` 编包）**：
+    - `SCHED_MM_CID` 核实：`CONFIG_SCHED_MM_CID` 依赖 `CONFIG_RSEQ`，本机 GKI 已关 `CONFIG_RSEQ=n`（Android Bionic 不用 `rseq`），上下文切换本就零 `mm_cid` 开销，不引入死代码。
+    - `opt/memcomp/0020-mm-memcomp-handle-fault-under-vma-lock.patch`：打通 `do_swap_page()` → `memcomp_load()` 直接在 `FAULT_FLAG_VMA_LOCK` 下执行（补齐 `mc16_load()` 入口 `vmf_anon_prepare()` 护栏），消灭全机 6.24 GB `memcomp` 压缩匿名页重缺页时退回全局 `mmap_read_lock` 重试的双重缺页惩罚。
+    - `opt/patches/0027-mm-madvise-per-vma-lock-cold-pageout-willneed.patch`：将 `MADVISE_VMA_READ_LOCK` 扩展至 `MADV_COLD`、`MADV_PAGEOUT`、`MADV_WILLNEED`（文件/swap/shmem 全覆盖，文件预读 `vfs_fadvise()` 释放 VMA 读锁免重拿 `mmap_read_lock`），并补齐 arm64 无锁 `untagged_addr_remote()` 让 `lmkd`/`athena` 跨进程 `process_madvise()` 单 VMA 全程免拿全局 `mmap_read_lock`。
+    - 零结构体/KMI ABI 变动，可直接跑 `mode=gki_only` + `memcomp=true` + `lto=full`（~3 分钟快编）。
   - **工程 #3 自研通用多场景 `sched_ext` 调度器 `chaos`（Run #130 内核原生门控 + 语义桥接 + v5.3 `auto` 重型日用与 PMU 双反超原厂闭环）**：
     - **内核地基补丁**：
       - `opt/patches/0024-sched-fair-skip-vendor-newidle-balance-when-scx-enabled.patch`（`ecf3834`，防 WALT newidle 活锁）。
@@ -87,12 +91,12 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 
 ## 未完成 / 下一步（按顺序）
 
-**四大工程路线**：✅ #1 SLUB Sheaves Everywhere（Run #120）→ ✅ #2 原生 Rust Binder + Hans 桥接（Run #123）→ ✅ **#3 自研多场景 `sched_ext` 调度器 `chaos`（Run #130 原生门控 + 语义桥接 + v5.6 `auto` 零崩溃 + SM8750 硬件 EM 能效全面反超闭环）** → ⏳ #4 Linux 6.19 `SCHED_MM_CID` + VMA 无锁扩展 → 🏁 统一重采 B1 VP + CS-PGO。
+**四大工程路线**：✅ #1 SLUB Sheaves Everywhere（Run #120）→ ✅ #2 原生 Rust Binder + Hans 桥接（Run #123）→ ✅ **#3 自研多场景 `sched_ext` 调度器 `chaos` v5.6 + 运行态 `chaos_runtime` v1.1** → ✅ **#4 Per-VMA 无锁扩展（`memcomp` 0020 + `madvise` 0027 已推 `main`，待手动触发 `gki_only` 编包刷机）** → 🏁 统一重采 B1 VP + CS-PGO。
 
 1. **`chaos` 后续收尾（无需重编内核）**：
    - 多日日常长跑验证（信息流/视频/相机/游戏/`s2idle`），核查 `msm_performance`/`game_opt`/`oplus_omrg`/用户态 `scaling_governor` 有无旁路写入；后续迭代 `chaos` 后同步重打 `BUILD_OUT=/home/lily/k618/chaos_build bash opt/chaos/ksu/build_ksu_zip.sh` 并更新手机 `/data/adb/modules/chaos_sched/`，另可评估清理旧轮询 `guard` 代码。
 2. **可选小项（随下次内核编包顺手带）**：`cpufreq_chaos.c` `chaos_update_shared()` 里 `cpu_bw_dl()` 绕过限流同步检查同簇兄弟核；或直接把 `chaos` 调频器 `up/down_rate_limit_us` 默认值设为 `0`（由 `chaos.bpf.c` 独家限流）。
-3. **工程 #4**：Linux 6.19 `SCHED_MM_CID` 重写 + Per-VMA 无锁扩展；之后统一重采 B1+CS PGO。
+3. **工程 #4 编包验证 & 终局 PGO**：手动触发一次 `mode=gki_only`、`memcomp=true`、`lto=full` 编包并刷机验收（含 `memcomp` Per-VMA 缺页 + `madvise` Per-VMA 读锁）；全线四大工程收官后统一重采 B1 VP + CS-PGO。
 
 ## 已知问题（已查明，无需修）
 

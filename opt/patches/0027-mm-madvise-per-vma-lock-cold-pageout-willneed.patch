@@ -8,8 +8,9 @@ starts and lmkd/CachedAppOptimizer/athena remote process_madvise(MADV_PAGEOUT /
 MADV_COLD) — still acquire the process-wide mmap_read_lock(), contending with
 concurrent mmap/munmap/mprotect writers.
 
-1. Define untagged_addr_remote(mm, addr) as untagged_addr(addr) on arm64,
-   where TBI is architecture-wide and has no dependency on @mm or mmap_lock.
+1. Use untagged_addr() directly in get_untagged_addr() on arm64 (where TBI is
+   architecture-wide and has no dependency on @mm or mmap_lock), avoiding any
+   header modification so MODVERSIONS=n gki_only HDR_HASH remains untouched.
 2. Extend MADVISE_VMA_READ_LOCK to MADV_COLD, MADV_PAGEOUT, and MADV_WILLNEED
    (using PGWALK_VMA_RDLOCK_VERIFY for page walks and dropping vma_end_read()
    directly around vfs_fadvise() without re-acquiring mmap_read_lock()).
@@ -19,25 +20,11 @@ concurrent mmap/munmap/mprotect writers.
 
 Signed-off-by: whats_up <123578293+walunt236@users.noreply.github.com>
 ---
- arch/arm64/include/asm/memory.h |  2 +
- mm/madvise.c                    | 88 ++++++++++++++++++++++++-----------------
- 2 files changed, 53 insertions(+), 37 deletions(-)
+ mm/madvise.c | 100 ++++++++++++++++++++++++++++++++++-------------------------
+ 1 file changed, 57 insertions(+), 43 deletions(-)
 
-diff --git a/arch/arm64/include/asm/memory.h b/arch/arm64/include/asm/memory.h
-index 2c21263..0a02fd8 100644
---- a/arch/arm64/include/asm/memory.h
-+++ b/arch/arm64/include/asm/memory.h
-@@ -298,6 +298,8 @@ static inline bool kaslr_enabled(void) { return false; }
- 	(__force __typeof__(addr))__addr;				\
- })
- 
-+#define untagged_addr_remote(mm, addr)	untagged_addr(addr)
-+
- #if defined(CONFIG_KASAN_SW_TAGS) || defined(CONFIG_KASAN_HW_TAGS)
- #define __tag_shifted(tag)	((u64)(tag) << 56)
- #define __tag_reset(addr)	__untagged_addr(addr)
 diff --git a/mm/madvise.c b/mm/madvise.c
-index 569bc5d..1bada3f 100644
+index 569bc5d..15f3286 100644
 --- a/mm/madvise.c
 +++ b/mm/madvise.c
 @@ -88,6 +88,20 @@ struct madvise_behavior {
@@ -193,7 +180,7 @@ index 569bc5d..1bada3f 100644
 -	 * Must span only a single VMA; uffd and remote processes are
 -	 * unsupported.
 +	 * Must span only a single VMA; uffd is unsupported, and remote
-+	 * processes require an mm-independent untagged_addr_remote() (arm64).
++	 * processes require mm-independent address untagging (arm64 TBI).
  	 */
 -	if (madv_behavior->range.end > vma->vm_end || current->mm != mm ||
 +	if (madv_behavior->range.end > vma->vm_end ||
@@ -232,3 +219,26 @@ index 569bc5d..1bada3f 100644
  	case MADV_DONTNEED:
  	case MADV_DONTNEED_LOCKED:
  	case MADV_FREE:
+@@ -1924,16 +1938,16 @@ static bool is_madvise_populate(struct madvise_behavior *madv_behavior)
+ /*
+  * untagged_addr_remote() assumes mmap_lock is already held. On
+  * architectures like x86 and RISC-V, tagging is tricky because each
+- * mm may have a different tagging mask. However, we might only hold
+- * the per-VMA lock (currently only local processes are supported),
+- * so untagged_addr is used to avoid the mmap_lock assertion for
+- * local processes.
++ * mm may have a different tagging mask. On arm64, TBI is
++ * architecture-wide and mm-independent, so untagged_addr() is safe
++ * for both local and remote processes under the per-VMA lock.
+  */
+ static inline unsigned long get_untagged_addr(struct mm_struct *mm,
+ 		unsigned long start)
+ {
+-	return current->mm == mm ? untagged_addr(start) :
+-				   untagged_addr_remote(mm, start);
++	if (IS_ENABLED(CONFIG_ARM64) || current->mm == mm)
++		return untagged_addr(start);
++	return untagged_addr_remote(mm, start);
+ }
+ 
+ static int madvise_do_behavior(unsigned long start, size_t len_in,

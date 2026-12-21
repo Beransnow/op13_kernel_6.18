@@ -1,4 +1,4 @@
-# 交接说明（2026-12-21 12:47）
+# 交接说明（2026-12-21 12:56）
 
 fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环境迁移、约定和没做完的事。
 
@@ -10,8 +10,11 @@ fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环�
   - **工程 #1 SLUB Sheaves Everywhere（Run #120 已闭环，`13a5a27`）**、**工程 #2 原生 Rust Binder + Oplus Hans 桥接（Run #123 已闭环，`ad565f9`）**、**工程 #4 Per-VMA 无锁扩展（补丁已就位并本地 `clang-22` 零警告验毕，待用户手动触发 `gki_only` 编包）**：
     - `SCHED_MM_CID` 核实：`CONFIG_SCHED_MM_CID` 依赖 `CONFIG_RSEQ`，本机 GKI 已关 `CONFIG_RSEQ=n`（Android Bionic 不用 `rseq`），上下文切换本就零 `mm_cid` 开销，不引入死代码。
     - `opt/memcomp/0020-mm-memcomp-handle-fault-under-vma-lock.patch`：打通 `do_swap_page()` → `memcomp_load()` 直接在 `FAULT_FLAG_VMA_LOCK` 下执行（补齐 `mc16_load()` 入口 `vmf_anon_prepare()` 护栏），消灭全机 6.24 GB `memcomp` 压缩匿名页重缺页时退回全局 `mmap_read_lock` 重试的双重缺页惩罚。
-    - `opt/patches/0027-mm-madvise-per-vma-lock-cold-pageout-willneed.patch`：将 `MADVISE_VMA_READ_LOCK` 扩展至 `MADV_COLD`、`MADV_PAGEOUT`、`MADV_WILLNEED`（文件/swap/shmem 全覆盖，文件预读 `vfs_fadvise()` 释放 VMA 读锁免重拿 `mmap_read_lock`），并补齐 arm64 无锁 `untagged_addr_remote()` 让 `lmkd`/`athena` 跨进程 `process_madvise()` 单 VMA 全程免拿全局 `mmap_read_lock`。
-    - 零结构体/KMI ABI 变动，可直接跑 `mode=gki_only` + `memcomp=true` + `lto=full`（~3 分钟快编）。
+    - `opt/patches/0027-mm-madvise-per-vma-lock-cold-pageout-willneed.patch`：将 `MADVISE_VMA_READ_LOCK` 扩展至 `MADV_COLD`、`MADV_PAGEOUT`、`MADV_WILLNEED`（文件/swap/shmem 全覆盖，文件预读 `vfs_fadvise()` 释放 VMA 读锁免重拿 `mmap_read_lock`），并在 `mm/madvise.c` `get_untagged_addr()` 内直接对 `IS_ENABLED(CONFIG_ARM64)` 走 `untagged_addr()` 让 `lmkd`/`athena` 跨进程 `process_madvise()` 单 VMA 免拿 `mmap_read_lock`（零头文件改动，`MODVERSIONS=n` 下 `HDR_HASH` 零变化）。
+    - **AnyKernel3 跨 OTA 卡刷封装（`opt/pack_ak3.sh` + `opt/ak3/anykernel.sh` + `.github/workflows/build-local.yml`）**：
+      - 每次构建在 `boot-full-flash-avb.img` 之外同步产出 `op13-6.18-ak3.zip`（~47 MiB，含 `.sha256`，自动归档进 `out-latest/` 与 `out-runs/<run>-<sha>/`）。
+      - 锁定 `osm0sis/AnyKernel3` `master@41f04bd` 脚本 + 官方纯 64 位 `arm64-tools@cc7d2ce` 二进制（SM8750 Oryon 不支持 32 位 EL0，硬校验全部 7 个工具为 `AArch64 ELF`）；`magiskboot` v31.1 实机对原厂 `boot` 实测确认不误拆 75.5 MiB 内核、精确平移 96 MiB `AVBf` footer 至 `75546624` 并以 `PATCH_VBMETA_FLAG=0` 原样保留当次 ColorOS OTA 的 `com.android.build.boot.{os_version,security_patch,fingerprint}`（`Flags: 0`）。
+    - 零头文件/结构体/KMI ABI 变动，可直接跑 `mode=gki_only` + `memcomp=true` + `lto=full`（~3 分钟快编，同时产出 `boot-full-flash-avb.img` 与 `op13-6.18-ak3.zip`）。
   - **工程 #3 自研通用多场景 `sched_ext` 调度器 `chaos`（Run #130 内核原生门控 + 语义桥接 + v5.3 `auto` 重型日用与 PMU 双反超原厂闭环）**：
     - **内核地基补丁**：
       - `opt/patches/0024-sched-fair-skip-vendor-newidle-balance-when-scx-enabled.patch`（`ecf3834`，防 WALT newidle 活锁）。
@@ -96,7 +99,7 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 1. **`chaos` 后续收尾（无需重编内核）**：
    - 多日日常长跑验证（信息流/视频/相机/游戏/`s2idle`），核查 `msm_performance`/`game_opt`/`oplus_omrg`/用户态 `scaling_governor` 有无旁路写入；后续迭代 `chaos` 后同步重打 `BUILD_OUT=/home/lily/k618/chaos_build bash opt/chaos/ksu/build_ksu_zip.sh` 并更新手机 `/data/adb/modules/chaos_sched/`，另可评估清理旧轮询 `guard` 代码。
 2. **可选小项（随下次内核编包顺手带）**：`cpufreq_chaos.c` `chaos_update_shared()` 里 `cpu_bw_dl()` 绕过限流同步检查同簇兄弟核；或直接把 `chaos` 调频器 `up/down_rate_limit_us` 默认值设为 `0`（由 `chaos.bpf.c` 独家限流）。
-3. **工程 #4 编包验证 & 终局 PGO**：手动触发一次 `mode=gki_only`、`memcomp=true`、`lto=full` 编包并刷机验收（含 `memcomp` Per-VMA 缺页 + `madvise` Per-VMA 读锁）；全线四大工程收官后统一重采 B1 VP + CS-PGO。
+3. **工程 #4 + AK3 编包验证 & 终局 PGO**：手动触发一次 `mode=gki_only`、`memcomp=true`、`lto=full` 编包并刷机验收（同时产出 `boot-full-flash-avb.img` 与 `op13-6.18-ak3.zip`，含 `memcomp` Per-VMA 缺页 + `madvise` Per-VMA 读锁）；全线四大工程收官后统一重采 B1 VP + CS-PGO。
 
 ## 已知问题（已查明，无需修）
 

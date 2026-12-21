@@ -411,6 +411,10 @@ jobs:
         id: avb
         run: bash opt/pack_avb.sh
 
+      - name: AnyKernel3 卡刷封装 (opt/pack_ak3.sh)
+        id: ak3
+        run: bash opt/pack_ak3.sh
+
       - name: 还原上游 scripts/ tools/（保持与 upstream/dev 零差异）
         if: always()
         run: |
@@ -444,6 +448,9 @@ jobs:
           if [ "${{ steps.bootimg.outcome }}" = success ] && [ "${{ steps.avb.outcome }}" = success ]; then
             cp -f out/boot/boot-full-flash-avb.img dist/ 2>/dev/null || true
           fi
+          if [ "${{ steps.bootimg.outcome }}" = success ] && [ "${{ steps.ak3.outcome }}" = success ]; then
+            cp -f out/boot/op13-6.18-ak3.zip dist/ 2>/dev/null || true
+          fi
           cp -f out/boot/*.txt out/boot/*.log out/boot/*.info out/boot/*.sha256 dist/logs/ 2>/dev/null || true
           cp -r out/boot/full dist/logs/full-lists 2>/dev/null || true
           cp out/*.log out/*.txt src/pins.lock dist/logs/ 2>/dev/null || true
@@ -454,6 +461,7 @@ jobs:
           [ "${{ steps.bootimg.outcome }}" = success ] || OUTLATEST_OK=
           [ "${{ steps.qemu.outcome }}" = success ] || OUTLATEST_OK=
           [ "${{ steps.avb.outcome }}" = success ] || OUTLATEST_OK=
+          [ "${{ steps.ak3.outcome }}" = success ] || OUTLATEST_OK=
           if [ "${{ inputs.mode }}" = "full" ]; then
             for o in "${{ steps.gki.outcome }}" "${{ steps.soc.outcome }}" "${{ steps.tp.outcome }}" "${{ steps.oplus.outcome }}" "${{ steps.extra.outcome }}" "${{ steps.vendor.outcome }}" "${{ steps.fallback.outcome }}" "${{ steps.display.outcome }}"; do
               [ "$o" = success ] || OUTLATEST_OK=
@@ -467,6 +475,7 @@ jobs:
             mkdir -p /home/dev/k618/out-latest
             cp -f out/boot/boot-full.img /home/dev/k618/out-latest/ 2>/dev/null || true
             cp -f out/boot/boot-full-flash-avb.img /home/dev/k618/out-latest/ 2>/dev/null || true
+            cp -f out/boot/op13-6.18-ak3.zip out/boot/op13-6.18-ak3.zip.sha256 /home/dev/k618/out-latest/ 2>/dev/null || true
             cp -f out/gki/.config /home/dev/k618/out-latest/gki.config 2>/dev/null || true
             if [ "${{ inputs.mode }}" = "full" ] && [ -f out/full-abi.stamp.pending ]; then
               mv -f out/full-abi.stamp.pending out/full-abi.stamp
@@ -475,11 +484,11 @@ jobs:
               echo "full-abi.stamp 已落盘（full 全绿）"
             fi
             echo "out-latest/ 已更新（全绿）"
-            # 每个全绿 run 的直刷镜像另存一份（artifact 默认不再带镜像，旧版本从这里取），只留最近 10 个（约 1 GB）
+            # 每个全绿 run 的直刷镜像与 AK3 卡刷包另存一份（artifact 默认不再带镜像，旧版本从这里取），只留最近 10 个
             RUNDIR=/home/dev/k618/out-runs/${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}
             mkdir -p "$RUNDIR"
-            cp -f out/boot/boot-full-flash-avb.img "$RUNDIR/" && cp -f out/gki/.config "$RUNDIR/gki.config" 2>/dev/null || true
-            (cd "$RUNDIR" && sha256sum boot-full-flash-avb.img > boot-full-flash-avb.img.sha256) || true
+            cp -f out/boot/boot-full-flash-avb.img out/boot/op13-6.18-ak3.zip "$RUNDIR/" && cp -f out/gki/.config "$RUNDIR/gki.config" 2>/dev/null || true
+            (cd "$RUNDIR" && sha256sum boot-full-flash-avb.img > boot-full-flash-avb.img.sha256 && sha256sum op13-6.18-ak3.zip > op13-6.18-ak3.zip.sha256) || true
             cp -f src/pins.lock "$RUNDIR/" 2>/dev/null || true
             ls -1dt /home/dev/k618/out-runs/*/ | tail -n +11 | xargs -r rm -rf --
             echo "out-runs/ 已存档：$RUNDIR"
@@ -494,10 +503,10 @@ jobs:
             echo "memcomp: ${{ inputs.memcomp && 'on（代替 zram，opt/memcomp）' || 'off' }}"
             echo "kernel_suffix: ${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
             echo '### 体积与 SHA256'
-            for f in out/boot/boot-full.img out/boot/boot-full-flash-avb.img; do
+            for f in out/boot/boot-full.img out/boot/boot-full-flash-avb.img out/boot/op13-6.18-ak3.zip; do
               [ -f "$f" ] && awk -v f="$f" -v s="$(stat -c %s "$f")" 'BEGIN{printf "%s: %d B (%.2f MiB)\n", f, s, s/1048576}'
             done
-            sha256sum out/boot/boot-full-flash-avb.img 2>/dev/null || true
+            sha256sum out/boot/boot-full-flash-avb.img out/boot/op13-6.18-ak3.zip 2>/dev/null || true
             if [ -f "/home/dev/k618/out-runs/${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}/boot-full-flash-avb.img" ]; then
               echo '### 取镜像（编译机在本机 Hyper-V 里，局域网 1 秒内）'
               echo '资源管理器（"此电脑"里的网络位置"g615lm (VM 根目录)"）：'
@@ -524,6 +533,7 @@ jobs:
           name: android17-${{ steps.collect.outputs.rel }}
           path: |
             ${{ inputs.upload_image && 'dist/boot-full-flash-avb.img' || 'dist/gki/kernel.release' }}
+            ${{ inputs.upload_image && 'dist/op13-6.18-ak3.zip' || 'dist/gki/kernel.release' }}
             dist/logs/
             dist/gki/.config
             dist/gki/kernel.release
@@ -541,6 +551,7 @@ jobs:
           overwrite: true
           path: |
             ${{ inputs.upload_image && 'dist/boot-full-flash-avb.img' || 'dist/gki/kernel.release' }}
+            ${{ inputs.upload_image && 'dist/op13-6.18-ak3.zip' || 'dist/gki/kernel.release' }}
             dist/logs/
             dist/gki/.config
             dist/gki/kernel.release
@@ -566,8 +577,8 @@ jobs:
             *)
               echo "::error::未知 mode: ${{ inputs.mode }}"; fail=1 ;;
           esac
-          # 3 种模式统一强制：bootimg / avb 必须 success，且 96 MiB AVB 产物精确存在
-          for s in "boot image=${{ steps.bootimg.outcome }}" "QEMU smoke=${{ steps.qemu.outcome }}" "AVB pack=${{ steps.avb.outcome }}"; do
+          # 3 种模式统一强制：bootimg / qemu / avb / ak3 必须 success，且 96 MiB AVB 与 AK3 产物均就绪
+          for s in "boot image=${{ steps.bootimg.outcome }}" "QEMU smoke=${{ steps.qemu.outcome }}" "AVB pack=${{ steps.avb.outcome }}" "AK3 pack=${{ steps.ak3.outcome }}"; do
             [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
           done
           SZ=$(stat -c %s out/boot/boot-full-flash-avb.img 2>/dev/null || echo 0)
@@ -575,10 +586,15 @@ jobs:
             echo "::error::boot-full-flash-avb.img 大小 $SZ != 100663296"
             fail=1
           fi
+          AK3_SZ=$(stat -c %s out/boot/op13-6.18-ak3.zip 2>/dev/null || echo 0)
+          if [ "$AK3_SZ" -le 1048576 ]; then
+            echo "::error::op13-6.18-ak3.zip 异常或缺失 (size=$AK3_SZ)"
+            fail=1
+          fi
           grep -qE 'VBMeta size:[[:space:]]+[1-9][0-9]* bytes' out/boot/boot-full-flash-avb.info 2>/dev/null \
             || { echo "::error::AVB info 缺少合法的 VBMeta size"; fail=1; }
           if [ "${{ steps.upload.outcome }}" = failure ] && [ "${{ steps.upload_retry.outcome }}" != success ]; then
             echo "::warning::artifact 两次上传都失败（构建本身不受影响）：镜像在编译机 /home/dev/k618/out-latest/"
           fi
-          [ -z "$fail" ] && echo "every step built; 96 MiB AVB 直刷镜像就绪"
+          [ -z "$fail" ] && echo "every step built; 96 MiB AVB 直刷镜像与 AK3 卡刷包均就绪"
           [ -z "$fail" ]

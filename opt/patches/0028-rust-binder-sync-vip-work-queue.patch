@@ -1,0 +1,135 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] binder: add anti-starvation sync VIP queue to Rust Binder
+
+Route synchronous non-background transactions (RT or nice <= 0) into a
+separate vip_work list on ProcessInner with a 4:1 burst cap against normal
+work so foreground IPC avoids head-of-line blocking behind oneway storms.
+---
+--- a/drivers/android/binder/rust_binder_main.rs
++++ b/drivers/android/binder/rust_binder_main.rs
+@@ -181,6 +181,10 @@
+     /// thread that is processing it.
+     fn on_thread_selected(&self, _thread: &Thread) {}
+ 
++    fn is_vip_work(&self) -> bool {
++        false
++    }
++
+     /// Prints this work item for the binder_logs files, hashing userspace pointers like `%p` when
+     /// `hashed` is set.
+     fn debug_print(&self, m: &SeqFile, prefix: &str, tprefix: &str, hashed: bool) -> Result;
+--- a/drivers/android/binder/transaction.rs
++++ b/drivers/android/binder/transaction.rs
+@@ -824,6 +824,14 @@
+         self.flags & TF_ONE_WAY == 0
+     }
+ 
++    fn is_vip_work(&self) -> bool {
++        if self.flags & TF_ONE_WAY != 0 {
++            return false;
++        }
++        prio::is_rt_policy(self.priority.sched_policy)
++            || self.priority.prio <= prio::DEFAULT_PRIO
++    }
++
+     fn debug_print(&self, m: &SeqFile, _prefix: &str, tprefix: &str, _hashed: bool) -> Result {
+         self.debug_print_inner(m, tprefix);
+         Ok(())
+--- a/drivers/android/binder/process.rs
++++ b/drivers/android/binder/process.rs
+@@ -113,6 +113,8 @@
+     nodes: RBTree<u64, DArc<Node>>,
+     mapping: Option<Mapping>,
+     work: List<DTRWrap<dyn DeliverToRead>>,
++    vip_work: List<DTRWrap<dyn DeliverToRead>>,
++    vip_burst: u8,
+     delivered_deaths: List<DTRWrap<NodeDeath>, 2>,
+ 
+     /// The number of requested threads that haven't registered yet.
+@@ -149,6 +151,8 @@
+             mapping: None,
+             nodes: RBTree::new(),
+             work: List::new(),
++            vip_work: List::new(),
++            vip_burst: 0,
+             delivered_deaths: List::new(),
+             requested_thread_count: 0,
+             max_threads: 0,
+@@ -163,6 +167,19 @@
+         }
+     }
+ 
++    fn has_work(&self) -> bool {
++        !self.vip_work.is_empty() || !self.work.is_empty()
++    }
++
++    fn pop_work(&mut self) -> Option<DLArc<dyn DeliverToRead>> {
++        if !self.vip_work.is_empty() && (self.work.is_empty() || self.vip_burst < 4) {
++            self.vip_burst = self.vip_burst.saturating_add(1);
++            return self.vip_work.pop_front();
++        }
++        self.vip_burst = 0;
++        self.work.pop_front().or_else(|| self.vip_work.pop_front())
++    }
++
+     /// Schedule the work item for execution on this process.
+     ///
+     /// If any threads are ready for work, then the work item is given directly to that thread and
+@@ -205,7 +222,11 @@
+             //    they may be blocked on the waitqueue without having been
+             //    added to waiting_threads. For this case, we wake it up
+             //    directly.
+-            self.work.push_back(work);
++            if work.is_vip_work() {
++                self.vip_work.push_back(work);
++            } else {
++                self.work.push_back(work);
++            }
+ 
+             // Wake up polling threads, if any.
+             proc.notify_poll(sync);
+@@ -664,6 +685,9 @@
+         }
+ 
+         let inner = self.inner.lock();
++        for work in &inner.vip_work {
++            work.debug_print(m, "  ", "  pending transaction ", hashed)?;
++        }
+         for work in &inner.work {
+             work.debug_print(m, "  ", "  pending transaction ", hashed)?;
+         }
+@@ -680,7 +704,7 @@
+ 
+     /// Attempts to fetch a work item from the process queue.
+     pub(crate) fn get_work(&self) -> Option<DLArc<dyn DeliverToRead>> {
+-        self.inner.lock().work.pop_front()
++        self.inner.lock().pop_work()
+     }
+ 
+     /// Attempts to fetch a work item from the process queue. If none is available, it registers the
+@@ -696,14 +720,14 @@
+     ) -> GetWorkOrRegister<'a> {
+         let mut inner = self.inner.lock();
+ 
+-        if thread_has_deferred_work && !inner.work.is_empty() {
++        if thread_has_deferred_work && inner.has_work() {
+             if let Some(work) = thread.pop_work_even_if_deferred() {
+                 return GetWorkOrRegister::Work(work);
+             }
+         }
+ 
+         // Try to get work from the process queue.
+-        if let Some(work) = inner.work.pop_front() {
++        if let Some(work) = inner.pop_work() {
+             return GetWorkOrRegister::Work(work);
+         }
+ 
+@@ -1838,7 +1862,7 @@
+             table.register_wait(file, poll);
+         }
+         let (from_proc, mut mask) = thread.poll()?;
+-        if mask == 0 && from_proc && !this.inner.lock().work.is_empty() {
++        if mask == 0 && from_proc && this.inner.lock().has_work() {
+             mask |= bindings::POLLIN;
+         }
+         Ok(mask)

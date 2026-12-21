@@ -107,6 +107,7 @@ static const struct chaos_cfg default_cfg = {
 	.use_vendor_hints  = 1,
 	.gpu_synergy       = 1,
 	.pmu_synergy       = 1,
+	.binder_synergy    = 1,
 };
 
 UEI_DEFINE(uei);
@@ -148,6 +149,21 @@ static u32 c1_eff_cap = CHAOS_C1_CAP;
 static u64 therm_sample_ts;
 static struct chaos_gpu_state g_gpu __attribute__((aligned(64)));
 static struct chaos_pmu_state g_pmu __attribute__((aligned(64)));
+static struct chaos_binder_state g_binder __attribute__((aligned(64)));
+
+#define BINDER_META_SYNC_T0	1U
+#define BINDER_META_ASYNC_BG	2U
+#define BINDER_META_WANT_C1	4U
+#define BINDER_CHAIN_MAX_HOP	3U
+#define BINDER_TTL_NS		50000000ULL
+
+struct binder_txn_meta {
+	u64 ts_ns;
+	u16 uclamp_min;
+	u8  hop;
+	u8  flags;
+	u32 pad;
+};
 
 struct task_ctx {
 	u64 vtime;			/* Per-task virtual time */
@@ -185,6 +201,10 @@ struct task_ctx {
 	u16 ipc_ewma_x100;
 	u8  mem_stall_pct;
 	u8  pmu_samples;
+	u64 binder_until_ts;
+	u16 binder_uclamp;
+	u8  binder_hop;
+	u8  binder_flags;
 };
 
 struct cpu_ctx {
@@ -273,6 +293,27 @@ struct {
 	__uint(value_size, sizeof(struct chaos_pmu_state));
 	__uint(max_entries, 1);
 } pmu_state SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(key_size, sizeof(u32));
+	__uint(value_size, sizeof(struct chaos_binder_state));
+	__uint(max_entries, 1);
+} binder_state SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(key_size, sizeof(s32));
+	__uint(value_size, sizeof(struct binder_txn_meta));
+	__uint(max_entries, 2048);
+} binder_txns SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(key_size, sizeof(s32));
+	__uint(value_size, sizeof(struct binder_txn_meta));
+	__uint(max_entries, 1024);
+} binder_pending_tid SEC(".maps");
 
 struct tp_sched_switch {
 	u64 pad0;
@@ -576,6 +617,191 @@ int tp_kgsl_thermal_constraint_prog(struct tp_kgsl_thermal_constraint *ctx)
 {
 	g_gpu.therm_max_mhz = ctx->max_freq > 0 ? ((u32)ctx->max_freq / 1000000U) : 0;
 	sync_gpu_map();
+	return 0;
+}
+
+struct tp_binder_transaction {
+	u64 pad0;
+	s32 debug_id;
+	s32 target_node;
+	s32 to_proc;
+	s32 to_thread;
+	s32 reply;
+	u32 code;
+	u32 flags;
+};
+
+struct tp_binder_thread_selected {
+	u64 pad0;
+	s32 debug_id;
+	s32 to_thread;
+};
+
+struct tp_binder_transaction_received {
+	u64 pad0;
+	s32 debug_id;
+};
+
+struct tp_binder_wait_for_work {
+	u64 pad0;
+	u8  proc_work;
+	u8  transaction_stack;
+	u8  thread_todo;
+};
+
+static __always_inline void sync_binder_map(void)
+{
+	u32 zero = 0;
+	struct chaos_binder_state *m = bpf_map_lookup_elem(&binder_state, &zero);
+
+	if (m)
+		*m = g_binder;
+}
+
+static __always_inline void clear_binder_ctx(struct task_ctx *tctx)
+{
+	tctx->binder_until_ts = 0;
+	tctx->binder_uclamp = 0;
+	tctx->binder_hop = 0;
+	tctx->binder_flags = 0;
+}
+
+static __always_inline void maybe_sync_binder_map(void)
+{
+	u64 total = g_binder.sync_txns + g_binder.async_bg_txns + g_binder.recv_hits;
+
+	if (total <= 16ULL || (total & 15ULL) == 0ULL)
+		sync_binder_map();
+}
+
+static __always_inline bool task_is_t0_preempt(const struct chaos_cfg *c,
+					       const struct task_ctx *tctx, u64 now)
+{
+	if (!tctx)
+		return false;
+	if (tctx->t0_direct)
+		return true;
+	return c->binder_synergy && tctx->binder_until_ts &&
+	       now < tctx->binder_until_ts &&
+	       (tctx->binder_flags & BINDER_META_SYNC_T0);
+}
+
+SEC("tp/binder/binder_transaction")
+int tp_binder_transaction_prog(struct tp_binder_transaction *ctx)
+{
+	struct task_struct *cur = bpf_get_current_task_btf();
+	struct task_ctx *tctx = cur ? bpf_task_storage_get(&task_stor, cur, NULL, 0) : NULL;
+	u64 now = bpf_ktime_get_ns();
+	s32 txn_id = ctx->debug_id;
+	bool is_oneway = (ctx->flags & 0x01U) != 0;
+
+	if (ctx->reply) {
+		if (tctx)
+			clear_binder_ctx(tctx);
+		return 0;
+	}
+	if (!is_oneway) {
+		bool in_chain = tctx && tctx->binder_until_ts && now < tctx->binder_until_ts &&
+				(tctx->binder_flags & BINDER_META_SYNC_T0);
+		bool is_rt = cur ? (BPF_CORE_READ(cur, prio) < 100) : false;
+
+		if ((tctx && tctx->t0_direct) || is_rt ||
+		    (in_chain && tctx->binder_hop < BINDER_CHAIN_MAX_HOP)) {
+			struct binder_txn_meta meta = {};
+			u16 uc = 0;
+			u8 hop = in_chain ? (u8)(tctx->binder_hop + 1) : 1;
+
+			if (tctx)
+				uc = tctx->uclamp_min > tctx->binder_uclamp
+				     ? tctx->uclamp_min : tctx->binder_uclamp;
+			if (is_rt && uc < 320U)
+				uc = 320U;
+			if (uc > 512U && !(tctx && tctx->last_want_c1))
+				uc = 512U;
+			meta.ts_ns = now;
+			meta.uclamp_min = uc;
+			meta.hop = hop;
+			meta.flags = BINDER_META_SYNC_T0 |
+				     ((tctx && tctx->last_want_c1) ? BINDER_META_WANT_C1 : 0);
+			bpf_map_update_elem(&binder_txns, &txn_id, &meta, BPF_ANY);
+			if (ctx->to_thread > 0) {
+				s32 tid = ctx->to_thread;
+
+				bpf_map_update_elem(&binder_pending_tid, &tid, &meta, BPF_ANY);
+			}
+			g_binder.sync_txns++;
+			if (hop >= 2)
+				g_binder.chain_hops++;
+			maybe_sync_binder_map();
+		}
+	} else if (tctx && tctx->tier == TIER_BACKGROUND) {
+		struct binder_txn_meta meta = {};
+
+		meta.ts_ns = now;
+		meta.flags = BINDER_META_ASYNC_BG;
+		bpf_map_update_elem(&binder_txns, &txn_id, &meta, BPF_ANY);
+		g_binder.async_bg_txns++;
+		maybe_sync_binder_map();
+	}
+	return 0;
+}
+
+SEC("tp/binder/binder_transaction_thread_selected")
+int tp_binder_thread_selected_prog(struct tp_binder_thread_selected *ctx)
+{
+	s32 txn_id = ctx->debug_id;
+	s32 tid = ctx->to_thread;
+	struct binder_txn_meta *meta;
+
+	if (tid <= 0)
+		return 0;
+	meta = bpf_map_lookup_elem(&binder_txns, &txn_id);
+	if (!meta)
+		return 0;
+	bpf_map_update_elem(&binder_pending_tid, &tid, meta, BPF_ANY);
+	g_binder.sel_hits++;
+	return 0;
+}
+
+SEC("tp/binder/binder_transaction_received")
+int tp_binder_transaction_received_prog(struct tp_binder_transaction_received *ctx)
+{
+	s32 txn_id = ctx->debug_id;
+	struct binder_txn_meta *meta = bpf_map_lookup_elem(&binder_txns, &txn_id);
+	struct task_struct *cur;
+	struct task_ctx *tctx;
+	u64 now;
+	s32 cur_tid;
+
+	if (!meta)
+		return 0;
+	now = bpf_ktime_get_ns();
+	cur_tid = (s32)(bpf_get_current_pid_tgid() & 0xffffffffULL);
+	cur = bpf_get_current_task_btf();
+	tctx = cur ? bpf_task_storage_get(&task_stor, cur, NULL, 0) : NULL;
+	if (tctx && now >= meta->ts_ns && (now - meta->ts_ns) < BINDER_TTL_NS) {
+		tctx->binder_until_ts = now + BINDER_TTL_NS;
+		tctx->binder_uclamp = meta->uclamp_min;
+		tctx->binder_hop = meta->hop;
+		tctx->binder_flags = meta->flags;
+	}
+	bpf_map_delete_elem(&binder_txns, &txn_id);
+	bpf_map_delete_elem(&binder_pending_tid, &cur_tid);
+	g_binder.recv_hits++;
+	maybe_sync_binder_map();
+	return 0;
+}
+
+SEC("tp/binder/binder_wait_for_work")
+int tp_binder_wait_for_work_prog(struct tp_binder_wait_for_work *ctx)
+{
+	if (!ctx->transaction_stack && !ctx->thread_todo) {
+		struct task_struct *cur = bpf_get_current_task_btf();
+		struct task_ctx *tctx = cur ? bpf_task_storage_get(&task_stor, cur, NULL, 0) : NULL;
+
+		if (tctx && tctx->binder_until_ts)
+			clear_binder_ctx(tctx);
+	}
 	return 0;
 }
 
@@ -1217,8 +1443,32 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 	bool vendor_crit = false;
 	bool vendor_heavy = false;
 	bool allows_c1 = mask_allows_all_c1(allowed);
+	bool binder_sync_t0 = false;
+	bool binder_async_bg = false;
 
 	read_task_hints(p, tctx, now, &umin, &umax, &lat_sens);
+
+	if (c->binder_synergy && !is_kthread && tctx) {
+		s32 tid = p->pid;
+		struct binder_txn_meta *pm = bpf_map_lookup_elem(&binder_pending_tid, &tid);
+
+		if (pm) {
+			if (now >= pm->ts_ns && (now - pm->ts_ns) < BINDER_TTL_NS) {
+				tctx->binder_until_ts = now + BINDER_TTL_NS;
+				tctx->binder_uclamp = pm->uclamp_min;
+				tctx->binder_hop = pm->hop;
+				tctx->binder_flags = pm->flags;
+			}
+			bpf_map_delete_elem(&binder_pending_tid, &tid);
+		}
+		if (tctx->binder_until_ts && now < tctx->binder_until_ts) {
+			binder_sync_t0 = (tctx->binder_flags & BINDER_META_SYNC_T0) != 0;
+			binder_async_bg = (tctx->binder_flags & BINDER_META_ASYNC_BG) != 0;
+			if (binder_sync_t0 && tctx->binder_uclamp > umin)
+				umin = tctx->binder_uclamp;
+		}
+	}
+
 	*out_umin = umin;
 	*out_umax = umax;
 
@@ -1246,8 +1496,8 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 			vendor_heavy = true;
 	}
 
-	/* Tier 3: Background / throttled (unless boosted by uclamp or ColorOS UX/FBG). */
-	if (umin < c->t0_uclamp_min && !vendor_crit &&
+	/* Tier 3: Background / throttled (unless boosted by uclamp, ColorOS UX/FBG, or sync Binder). */
+	if (umin < c->t0_uclamp_min && !vendor_crit && !binder_sync_t0 &&
 	    (umax <= c->t3_uclamp_max || nice >= 10 ||
 	     policy == CHAOS_SCHED_BATCH || policy == CHAOS_SCHED_IDLE ||
 	     (c->t3_cpuset_bg && !is_kthread && !lat_sens && umin == 0 &&
@@ -1290,10 +1540,15 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 			tier = TIER_INTERACTIVE;
 			direct_t0 = true;
 			stat_inc(st, STAT_GPU_SUBMIT_T0);
+		} else if (binder_sync_t0) {
+			tier = TIER_INTERACTIVE;
+			stat_inc(st, STAT_BINDER_SYNC_BOOST);
+			if (tctx->binder_hop >= 2)
+				stat_inc(st, STAT_BINDER_CHAIN_HOP);
 		} else if (tctx && now < tctx->inherit_until_ts) {
 			tier = TIER_INTERACTIVE;
 			stat_inc(st, STAT_T0_INHERIT);
-		} else if (is_wakeup && tctx && c->crit_inherit_ms > 0) {
+		} else if (is_wakeup && tctx && c->crit_inherit_ms > 0 && !binder_async_bg) {
 			struct task_struct *waker = bpf_get_current_task_btf();
 
 			if (waker && waker != p) {
@@ -1313,6 +1568,11 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 		    tctx->run_avg_ns > 0 && tctx->run_avg_ns <= burst_thresh_ns &&
 		    tctx->util_ewma < 350) {
 			tier = TIER_BURST;
+		}
+		if (binder_async_bg && tier == TIER_NORMAL && umin == 0 &&
+		    !vendor_crit && !lat_sens) {
+			tier = TIER_BACKGROUND;
+			stat_inc(st, STAT_BINDER_ASYNC_DEPRIO);
 		}
 	}
 
@@ -1642,8 +1902,8 @@ s32 BPF_STRUCT_OPS(chaos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wa
 		    (idle_avail & topo_c1_mask)) {
 			u32 t3_c0 = CHAOS_READ_ONCE(cpu_t3_mask) & topo_c0_mask &
 				    allowed & ~rt_busy;
-			bool prefer_c0_preempt = (tier == TIER_INTERACTIVE && tctx &&
-						  tctx->t0_direct && t3_c0 != 0);
+			bool prefer_c0_preempt = (tier == TIER_INTERACTIVE &&
+						  task_is_t0_preempt(c, tctx, now) && t3_c0 != 0);
 
 			if (!prefer_c0_preempt &&
 			    (((dhint & (1U << DSQ_C0_CRIT)) &&
@@ -1878,7 +2138,7 @@ void BPF_STRUCT_OPS(chaos_enqueue, struct task_struct *p, u64 enq_flags)
 			dsq_mark_nonempty(DSQ_C1_NORM, now);
 		}
 		if (!kick_idle_mask(allowed, topo_c1_mask) &&
-		    tier == TIER_INTERACTIVE && tctx && tctx->t0_direct)
+		    tier == TIER_INTERACTIVE && task_is_t0_preempt(c, tctx, now))
 			preempt_t3_mask(allowed, topo_c1_mask);
 		return;
 	}
@@ -1906,7 +2166,7 @@ void BPF_STRUCT_OPS(chaos_enqueue, struct task_struct *p, u64 enq_flags)
 						 vtime, enq_flags);
 			dsq_mark_nonempty(DSQ_C0_CRIT, now);
 			if (!kick_idle_mask(allowed, topo_c0_mask) &&
-			    tctx && tctx->t0_direct)
+			    task_is_t0_preempt(c, tctx, now))
 				preempt_t3_mask(allowed, topo_c0_mask);
 		} else if (tier == TIER_BACKGROUND) {
 			stat_inc(st, STAT_ENQ_C0_BG);

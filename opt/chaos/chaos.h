@@ -34,6 +34,11 @@
 #define CHAOS_PIN_PMU_INST	"/sys/fs/bpf/chaos/pmu_inst"
 #define CHAOS_PIN_PMU_STALL	"/sys/fs/bpf/chaos/pmu_stall"
 #define CHAOS_PIN_TP_PMU	"/sys/fs/bpf/chaos/tp_pmu_sw"
+#define CHAOS_PIN_BINDER	"/sys/fs/bpf/chaos/binder"
+#define CHAOS_PIN_TP_BTRANS	"/sys/fs/bpf/chaos/tp_b_trans"
+#define CHAOS_PIN_TP_BSEL	"/sys/fs/bpf/chaos/tp_b_sel"
+#define CHAOS_PIN_TP_BRECV	"/sys/fs/bpf/chaos/tp_b_recv"
+#define CHAOS_PIN_TP_BWAIT	"/sys/fs/bpf/chaos/tp_b_wait"
 
 /* 4-Tier autonomous task classification. */
 enum chaos_tier {
@@ -89,6 +94,7 @@ struct chaos_cfg {
 	__u32 use_vendor_hints;		/* 1 = consume ColorOS task/frame sensor bridge kfuncs */
 	__u32 gpu_synergy;		/* 1 = CPU-GPU KGSL tracepoint co-scheduling */
 	__u32 pmu_synergy;		/* 1 = hardware PMU IPC/memory-wall scheduling */
+	__u32 binder_synergy;		/* 1 = Rust Binder multi-hop sync IPC synergy */
 };
 
 /* Per-CPU telemetry counters (BPF_MAP_TYPE_PERCPU_ARRAY, pinned at /sys/fs/bpf/chaos/stats). */
@@ -139,6 +145,9 @@ enum chaos_stat_idx {
 	STAT_GPU_BOUND_SAVE,
 	STAT_PMU_MEMWALL_SAVE,
 	STAT_PMU_COMPUTE_BOOST,
+	STAT_BINDER_SYNC_BOOST,
+	STAT_BINDER_CHAIN_HOP,
+	STAT_BINDER_ASYNC_DEPRIO,
 	STAT_NR,
 };
 
@@ -150,6 +159,14 @@ struct chaos_pmu_state {
 	__u32 last_mem_pct;
 	__u32 avg_ipc_x100;
 	__u32 avg_mem_pct;
+};
+
+struct chaos_binder_state {
+	__u64 sync_txns;
+	__u64 chain_hops;
+	__u64 async_bg_txns;
+	__u64 sel_hits;
+	__u64 recv_hits;
 };
 
 struct chaos_gpu_state {

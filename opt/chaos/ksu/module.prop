@@ -1,6 +1,6 @@
 id=chaos_sched
 name=Chaos sched_ext
-version=v6.1
-versionCode=610
+version=v6.2
+versionCode=620
 author=whats_up
-description=Native-gated SM8750 sched_ext (v6.1 chaos-GPU+PMU): KGSL 6-TP CPU+GPU co-scheduling, armv8_pmuv3 IPC/memory-wall awareness, thermal capacity, auto topology/EM, cpu0 packing, SCMI-coalesced DVFS, zero-subprog JIT.
+description=Native-gated SM8750 sched_ext (v6.2 chaos-Binder): Rust Binder multi-hop sync IPC inheritance + async isolation, KGSL 6-TP CPU+GPU co-scheduling, armv8_pmuv3 IPC/memory-wall awareness, thermal capacity, auto topology/EM, cpu0 packing, SCMI-coalesced DVFS, zero-subprog JIT.

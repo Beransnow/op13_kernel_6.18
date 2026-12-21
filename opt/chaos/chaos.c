@@ -216,7 +216,10 @@ static const char *const stat_names[STAT_NR] = {
 	[STAT_GPU_FENCE_BOOST]   = "gpu_fence_boost",
 	[STAT_GPU_BOUND_SAVE]    = "gpu_bound_save",
 	[STAT_PMU_MEMWALL_SAVE]  = "pmu_memwall_save",
-	[STAT_PMU_COMPUTE_BOOST] = "pmu_compute_boost",
+	[STAT_PMU_COMPUTE_BOOST]   = "pmu_compute_boost",
+	[STAT_BINDER_SYNC_BOOST]   = "binder_sync_boost",
+	[STAT_BINDER_CHAIN_HOP]    = "binder_chain_hop",
+	[STAT_BINDER_ASYNC_DEPRIO] = "binder_async_deprio",
 };
 
 static const struct chaos_cfg preset_auto = {
@@ -244,6 +247,7 @@ static const struct chaos_cfg preset_auto = {
 	.use_vendor_hints  = 1,
 	.gpu_synergy       = 1,
 	.pmu_synergy       = 1,
+	.binder_synergy    = 1,
 };
 
 static const struct chaos_cfg preset_balanced = {
@@ -271,6 +275,7 @@ static const struct chaos_cfg preset_balanced = {
 	.use_vendor_hints  = 1,
 	.gpu_synergy       = 1,
 	.pmu_synergy       = 1,
+	.binder_synergy    = 1,
 };
 
 static const struct chaos_cfg preset_performance = {
@@ -298,6 +303,7 @@ static const struct chaos_cfg preset_performance = {
 	.use_vendor_hints  = 1,
 	.gpu_synergy       = 1,
 	.pmu_synergy       = 1,
+	.binder_synergy    = 1,
 };
 
 static const struct chaos_cfg preset_powersave = {
@@ -325,6 +331,7 @@ static const struct chaos_cfg preset_powersave = {
 	.use_vendor_hints  = 1,
 	.gpu_synergy       = 1,
 	.pmu_synergy       = 1,
+	.binder_synergy    = 1,
 };
 
 struct tune_desc {
@@ -361,6 +368,7 @@ static const struct tune_desc tune_table[] = {
 	TUNE_FIELD(use_vendor_hints,    0, 1),
 	TUNE_FIELD(gpu_synergy,         0, 1),
 	TUNE_FIELD(pmu_synergy,         0, 1),
+	TUNE_FIELD(binder_synergy,      0, 1),
 };
 
 static const char *profile_name(__u32 id)
@@ -1023,6 +1031,18 @@ static void disable_gpu_tp_autoattach(struct chaos_bpf *skel)
 			bpf_program__set_autoattach(progs[i], false);
 	if (skel->progs.tp_pmu_sched_switch)
 		bpf_program__set_autoattach(skel->progs.tp_pmu_sched_switch, false);
+	{
+		struct bpf_program *bprogs[4] = {
+			skel->progs.tp_binder_transaction_prog,
+			skel->progs.tp_binder_thread_selected_prog,
+			skel->progs.tp_binder_transaction_received_prog,
+			skel->progs.tp_binder_wait_for_work_prog,
+		};
+
+		for (int i = 0; i < 4; i++)
+			if (bprogs[i])
+				bpf_program__set_autoattach(bprogs[i], false);
+	}
 }
 
 static int open_pmu_event(int cpu, __u32 type, __u64 config)
@@ -1092,6 +1112,41 @@ static int attach_gpu_tracepoints(struct chaos_bpf *skel,
 	int attached = 0;
 
 	for (int i = 0; i < 6; i++) {
+		links[i] = NULL;
+		if (!progs[i])
+			continue;
+		links[i] = bpf_program__attach(progs[i]);
+		if (!links[i])
+			continue;
+		if (pin) {
+			unlink(pins[i]);
+			if (bpf_link__pin(links[i], pins[i]) != 0)
+				fprintf(stderr, "chaos: warn: pin %s failed: %s\n",
+					pins[i], strerror(errno));
+		}
+		attached++;
+	}
+	return attached;
+}
+
+static int attach_binder_tracepoints(struct chaos_bpf *skel,
+				     struct bpf_link *links[4], bool pin)
+{
+	struct bpf_program *progs[4] = {
+		skel->progs.tp_binder_transaction_prog,
+		skel->progs.tp_binder_thread_selected_prog,
+		skel->progs.tp_binder_transaction_received_prog,
+		skel->progs.tp_binder_wait_for_work_prog,
+	};
+	static const char *const pins[4] = {
+		CHAOS_PIN_TP_BTRANS,
+		CHAOS_PIN_TP_BSEL,
+		CHAOS_PIN_TP_BRECV,
+		CHAOS_PIN_TP_BWAIT,
+	};
+	int attached = 0;
+
+	for (int i = 0; i < 4; i++) {
 		links[i] = NULL;
 		if (!progs[i])
 			continue;
@@ -1231,6 +1286,12 @@ static int cmd_start(const char *prof_arg, bool force_legacy)
 	int kgsl_tp = attach_gpu_tracepoints(skel, gpu_links, true);
 	for (int i = 0; i < 6; i++)
 		bpf_link__destroy(gpu_links[i]);
+	unlink(CHAOS_PIN_BINDER);
+	bpf_map__pin(skel->maps.binder_state, CHAOS_PIN_BINDER);
+	struct bpf_link *binder_links[4] = { NULL };
+	int binder_tp = attach_binder_tracepoints(skel, binder_links, true);
+	for (int i = 0; i < 4; i++)
+		bpf_link__destroy(binder_links[i]);
 	int pmu_cpus = setup_pmu_events(skel);
 	if (pmu_cpus > 0) {
 		struct bpf_link *plink = bpf_program__attach(skel->progs.tp_pmu_sched_switch);
@@ -1257,9 +1318,9 @@ static int cmd_start(const char *prof_arg, bool force_legacy)
 
 	char state[32] = "unknown";
 	read_sysfs("/sys/kernel/sched_ext/state", state, sizeof(state));
-	printf("chaos: started (state=%s, mode=%s, profile=%s, pinned=%s, gov=%s, knobs=%zu, kgsl_tp=%d/6, pmu_cpus=%d/8, topo=c0:0x%x(%u,fmin=%u) c1:0x%x(%u,fmin=%u), lb_enable=untouched, panic_on_walt_bug=0)\n",
+	printf("chaos: started (state=%s, mode=%s, profile=%s, pinned=%s, gov=%s, knobs=%zu, kgsl_tp=%d/6, binder_tp=%d/4, pmu_cpus=%d/8, topo=c0:0x%x(%u,fmin=%u) c1:0x%x(%u,fmin=%u), lb_enable=untouched, panic_on_walt_bug=0)\n",
 	       state, native_gate ? "native-gated" : "legacy-isolated",
-	       profile_name(init_cfg.profile_id), CHAOS_PIN_LINK, gov, touched_knobs, kgsl_tp, pmu_cpus,
+	       profile_name(init_cfg.profile_id), CHAOS_PIN_LINK, gov, touched_knobs, kgsl_tp, binder_tp, pmu_cpus,
 	       topo.c0_mask, topo.c0_cap, topo.c0_fmin_perf,
 	       topo.c1_mask, topo.c1_cap, topo.c1_fmin_perf);
 	return strcmp(state, "enabled") == 0 ? 0 : 1;
@@ -1270,11 +1331,13 @@ static int cmd_verify(void)
 	struct chaos_bpf *skel;
 	struct chaos_topo topo;
 	struct bpf_link *gpu_links[6] = { NULL };
+	struct bpf_link *binder_links[4] = { NULL };
 	struct bpf_link *plink = NULL;
 	struct chaos_gpu_state gs = { 0 };
 	struct chaos_pmu_state ps = { 0 };
+	struct chaos_binder_state bs = { 0 };
 	__u32 zero = 0;
-	int kgsl_tp, pmu_cpus;
+	int kgsl_tp, binder_tp, pmu_cpus;
 
 	libbpf_set_strict_mode(LIBBPF_STRICT_ALL);
 	skel = SCX_OPS_OPEN(chaos_ops, chaos_bpf);
@@ -1303,26 +1366,36 @@ static int cmd_verify(void)
 	}
 
 	kgsl_tp = attach_gpu_tracepoints(skel, gpu_links, false);
+	binder_tp = attach_binder_tracepoints(skel, binder_links, false);
 	pmu_cpus = setup_pmu_events(skel);
 	if (pmu_cpus > 0)
 		plink = bpf_program__attach(skel->progs.tp_pmu_sched_switch);
 	usleep(1500000);
 	bpf_map__lookup_elem(skel->maps.gpu_state, &zero, sizeof(zero), &gs, sizeof(gs), 0);
 	bpf_map__lookup_elem(skel->maps.pmu_state, &zero, sizeof(zero), &ps, sizeof(ps), 0);
+	bpf_map__lookup_elem(skel->maps.binder_state, &zero, sizeof(zero), &bs, sizeof(bs), 0);
 
 	bpf_link__destroy(plink);
+	for (int i = 0; i < 4; i++)
+		bpf_link__destroy(binder_links[i]);
 	for (int i = 0; i < 6; i++)
 		bpf_link__destroy(gpu_links[i]);
 	chaos_bpf__destroy(skel);
 
-	printf("chaos verify: OK (bpf_load=0 kgsl_tp=%d/6 pmu_cpus=%d/8 pmu_samples=%llu avg_ipc=%.2f avg_mem=%u%% gpu_busy=%u%% gpu_samples=%llu)\n",
-	       kgsl_tp, pmu_cpus,
+	printf("chaos verify: OK (bpf_load=0 kgsl_tp=%d/6 binder_tp=%d/4 binder_sync=%llu binder_hops=%llu binder_bg=%llu binder_sel=%llu binder_recv=%llu pmu_cpus=%d/8 pmu_samples=%llu avg_ipc=%.2f avg_mem=%u%% gpu_busy=%u%% gpu_samples=%llu)\n",
+	       kgsl_tp, binder_tp,
+	       (unsigned long long)bs.sync_txns,
+	       (unsigned long long)bs.chain_hops,
+	       (unsigned long long)bs.async_bg_txns,
+	       (unsigned long long)bs.sel_hits,
+	       (unsigned long long)bs.recv_hits,
+	       pmu_cpus,
 	       (unsigned long long)ps.samples,
 	       (double)ps.avg_ipc_x100 / 100.0,
 	       ps.avg_mem_pct,
 	       gs.busy_pct,
 	       (unsigned long long)gs.busy_samples);
-	return (kgsl_tp == 6 && pmu_cpus == 8 && ps.samples > 0) ? 0 : 1;
+	return (kgsl_tp == 6 && binder_tp == 4 && pmu_cpus == 8 && ps.samples > 0) ? 0 : 1;
 }
 
 static int stop_internal(bool quiet)
@@ -1344,6 +1417,11 @@ static int stop_internal(bool quiet)
 	unlink(CHAOS_PIN_PMU_CYC);
 	unlink(CHAOS_PIN_PMU_INST);
 	unlink(CHAOS_PIN_PMU_STALL);
+	unlink(CHAOS_PIN_BINDER);
+	unlink(CHAOS_PIN_TP_BTRANS);
+	unlink(CHAOS_PIN_TP_BSEL);
+	unlink(CHAOS_PIN_TP_BRECV);
+	unlink(CHAOS_PIN_TP_BWAIT);
 	unlink("/sys/fs/bpf/chaos/timer");
 	rmdir(CHAOS_PIN_DIR);
 
@@ -1687,6 +1765,22 @@ static int cmd_status(void)
 			       (unsigned long long)ps.compute_hits);
 		}
 		close(pfd);
+	}
+
+	int bfd = bpf_obj_get(CHAOS_PIN_BINDER);
+	if (bfd >= 0) {
+		struct chaos_binder_state bs = { 0 };
+		__u32 zero = 0;
+
+		if (bpf_map_lookup_elem(bfd, &zero, &bs) == 0) {
+			printf("binder=on sync=%llu hops=%llu async_bg=%llu sel=%llu recv=%llu\n",
+			       (unsigned long long)bs.sync_txns,
+			       (unsigned long long)bs.chain_hops,
+			       (unsigned long long)bs.async_bg_txns,
+			       (unsigned long long)bs.sel_hits,
+			       (unsigned long long)bs.recv_hits);
+		}
+		close(bfd);
 	}
 
 	int fd = bpf_obj_get(CHAOS_PIN_STATS);

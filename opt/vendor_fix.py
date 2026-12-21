@@ -87,7 +87,7 @@ FIXES = [
      "\t}\n"
      "#endif /* CONFIG_ASHMEM */\n",
      "op13 fork: 6.18 Rust ashmem private_data"),
-    # ---- op13 fork: chaos 原生所有权门控（scx_switched_all() / __scx_switched_all）----
+    # ---- op13 fork: chaos 原生所有权门控（scx_enabled() / __scx_enabled）----
     # WALT 模式下为单条 NOP（零开销、100% 官调）；chaos（full-switch sched_ext）接管时
     # 静默所有 ColorOS 冲突执行器，保留 frame_group policy_util / preferred_cluster 等传感器语义。
     # 1) cpufreq_bouncing: 释放 freq_qos 2438MHz 钳制，禁止在 chaos 期间重新限频；
@@ -99,10 +99,10 @@ FIXES = [
      "#include <trace/hooks/sched.h>\n"
      "\n"
      "/* op13 fork: chaos-gate: cpufreq_bouncing header (opt/vendor_fix.py) */\n"
-     "extern struct static_key_false __scx_switched_all;\n"
+     "extern struct static_key_false __scx_enabled;\n"
      "static __always_inline bool chaos_scx_owns_all(void)\n"
      "{\n"
-     "\treturn static_branch_unlikely(&__scx_switched_all);\n"
+     "\treturn static_branch_unlikely(&__scx_enabled);\n"
      "}\n",
      "chaos-gate: cpufreq_bouncing header"),
     ("**/cpufreq_bouncing/cpufreq_bouncing.c",
@@ -232,7 +232,7 @@ FIXES = [
      "\tif (!__frame_boost_enabled())\n"
      "\t\treturn false;\n"
      "\t/* op13 fork: chaos-gate: frame_group policy_util (opt/vendor_fix.py) */\n"
-     "\tif (scx_switched_all())\n"
+     "\tif (scx_enabled())\n"
      "\t\treturn false;\n"
      "\n"
      "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_CFBT)\n",
@@ -256,7 +256,7 @@ FIXES = [
      "\t}\n"
      "\trcu_read_unlock();\n",
      "\t/* op13 fork: chaos-gate: frame_group def_update (opt/vendor_fix.py) */\n"
-     "\tif (!scx_switched_all()) {\n"
+     "\tif (!scx_enabled()) {\n"
      "\t\trcu_read_lock();\n"
      "\t\tif (need_update_prev_freq) {\n"
      "\t\t\trq = cpu_rq(prev_cpu);\n"
@@ -285,7 +285,7 @@ FIXES = [
      "\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_SF_FRAMEBOOST);\n"
      "\t}\n",
      "\t/* op13 fork: chaos-gate: frame_group sf_update (opt/vendor_fix.py) */\n"
-     "\tif (need_update && !scx_switched_all()) {\n"
+     "\tif (need_update && !scx_enabled()) {\n"
      "\t\trq = task_rq(tsk);\n"
      "\t\tif (fbg_hook.update_freq)\n"
      "\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_SF_FRAMEBOOST);\n"
@@ -304,7 +304,7 @@ FIXES = [
      "\traw_spin_unlock_irqrestore(&grp->lock, flags);\n"
      "\n"
      "\t/* op13 fork: chaos-gate: frame_group input_update (opt/vendor_fix.py) */\n"
-     "\tif (scx_switched_all())\n"
+     "\tif (scx_enabled())\n"
      "\t\treturn;\n"
      "\n"
      "\trq = task_rq(tsk);\n"
@@ -321,7 +321,7 @@ FIXES = [
      "\tif (unlikely(fbg_hook.update_freq == NULL))\n"
      "\t\treturn;\n"
      "\t/* op13 fork: chaos-gate: frame_group ed_hook (opt/vendor_fix.py) */\n"
-     "\tif (scx_switched_all())\n"
+     "\tif (scx_enabled())\n"
      "\t\treturn;\n"
      "\n"
      "\tif (fbg_is_ed_task(next, fbg_wall_clock)) {\n",
@@ -342,7 +342,7 @@ FIXES = [
      "\tstruct rq *rq = NULL;\n"
      "\n"
      "\t/* op13 fork: chaos-gate: cfbt notify_update_freq (opt/vendor_fix.py) */\n"
-     "\tif (scx_switched_all())\n"
+     "\tif (scx_enabled())\n"
      "\t\treturn;\n"
      "\n"
      "\trcu_read_lock();\n",
@@ -366,7 +366,7 @@ FIXES = [
      "\tstruct rq *rq;\n"
      "\n"
      "\t/* op13 fork: chaos-gate: cfbt select_task_rq (opt/vendor_fix.py) */\n"
-     "\tif (scx_switched_all())\n"
+     "\tif (scx_enabled())\n"
      "\t\treturn false;\n"
      "\n"
      "\tif (!is_cfbt_enabled())\n",
@@ -382,7 +382,7 @@ FIXES = [
      "\tif (unlikely(!lb_enable))\n"
      "\t\treturn false;\n"
      "\t/* op13 fork: chaos-gate: sa_balance tick (opt/vendor_fix.py) */\n"
-     "\tif (scx_switched_all())\n"
+     "\tif (scx_enabled())\n"
      "\t\treturn true;\n",
      "chaos-gate: sa_balance tick"),
     ("**/sched_assist/sa_balance.c",
@@ -393,7 +393,7 @@ FIXES = [
      "\tif (unlikely(!lb_enable))\n"
      "\t\treturn false;\n"
      "\t/* op13 fork: chaos-gate: sa_balance newidle (opt/vendor_fix.py) */\n"
-     "\tif (scx_switched_all())\n"
+     "\tif (scx_enabled())\n"
      "\t\treturn true;\n"
      "\t/*\n"
      "\t * Do not pull tasks towards unavailable cpus.\n",
@@ -407,7 +407,7 @@ FIXES = [
      "\tif (unlikely(!global_sched_assist_enabled))\n"
      "\t\treturn;\n"
      "\t/* op13 fork: chaos-gate: sa_fair replace_next (opt/vendor_fix.py) */\n"
-     "\tif (scx_switched_all())\n"
+     "\tif (scx_enabled())\n"
      "\t\treturn;\n"
      "\n"
      "\tspin_lock_irqsave(orq->ux_list_lock, irqflag);\n",
@@ -416,7 +416,7 @@ FIXES = [
      "\t/* this cpu is running in this function, no rcu primitives needed*/\n"
      "\tcurr = rq->curr;\n",
      "\t/* op13 fork: chaos-gate: sa_fair check_preempt (opt/vendor_fix.py) */\n"
-     "\tif (scx_switched_all())\n"
+     "\tif (scx_enabled())\n"
      "\t\treturn;\n"
      "\n"
      "\t/* this cpu is running in this function, no rcu primitives needed*/\n"
@@ -429,7 +429,7 @@ FIXES = [
      "void android_rvh_can_migrate_task_handler(void *unused, struct task_struct *p, int dst_cpu, int *can_migrate)\n"
      "{\n"
      "\t/* op13 fork: chaos-gate: sa_fair can_migrate (opt/vendor_fix.py) */\n"
-     "\tif (scx_switched_all())\n"
+     "\tif (scx_enabled())\n"
      "\t\treturn;\n"
      "\n"
      "\tif (should_ux_task_skip_cpu(p, dst_cpu))\n",

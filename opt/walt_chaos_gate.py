@@ -3,14 +3,15 @@
 
 由 opt/apply_inject.py 注入 scripts/build_walt.sh：
 - 默认模式（$W/walt，在 scripts/walt_fix.py 之后调用）：
+  统一采用 scx_enabled() 覆盖 enabling+all / enabled / disabling 全过渡窗口：
   1) input-boost.c: do_input_boost() 取消待处理 boost 并清 sched_boost_active 后直接返回；
-     inputboost_input_event() 在 scx_switched_all() 时直接返回。
-  2) walt_lb.c: walt_lb_tick() 在 scx_switched_all() 时直接返回。
-  3) walt.c: walt_do_sched_yield() 在 scx_switched_all() 时直接返回。
-  （core_ctl.c 已自带 scx_enabled() 门控；walt_cfs/walt_lb 的 fair 钩子在 scx_switched_all() 下不会被公平类调用。）
+     inputboost_input_event() 在 scx_enabled() 时直接返回。
+  2) walt_lb.c: walt_lb_tick() 与 walt_newidle_balance() 在 scx_enabled() 时直接返回。
+  3) walt.c: walt_do_sched_yield() 与 walt_update_task_ravg() 在 scx_enabled() 时直接返回（根治 walt.c:2968 卸载竞态）。
+  4) core_ctl.c: sbt_ctl_check() 在 scx_enabled() 时退出 pause。
 - --penalty 模式（$P，在 scripts/vendor_fix618.py 之后调用）：
-  1) penalty.c: 声明 __scx_switched_all（保留原 CRLF/LF 行尾），android_rvh_before_do_sched_yield()
-     在 chaos 全权接管时跳过 yield 睡眠惩罚。
+  1) penalty.c: 声明 __scx_enabled（保留原 CRLF/LF 行尾），android_rvh_before_do_sched_yield()
+     在 scx_enabled() 时跳过 yield 睡眠惩罚。
 
 所有锚点必须正好命中一处，否则中止构建。
 """
@@ -31,7 +32,7 @@ WALT_FIXES = [
         "\t\tsched_boost_active = false;\n"
         "\t}\n"
         "\t/* op13 fork: chaos-gate: input-boost do_input_boost (opt/walt_chaos_gate.py) */\n"
-        "\tif (scx_switched_all())\n"
+        "\tif (scx_enabled())\n"
         "\t\treturn;\n"
         "\n"
         "\t/* Set the input_boost_min for all CPUs in the system */\n",
@@ -55,7 +56,7 @@ WALT_FIXES = [
         "\tint enabled = 0;\n"
         "\n"
         "\t/* op13 fork: chaos-gate: input-boost input_event (opt/walt_chaos_gate.py) */\n"
-        "\tif (scx_switched_all())\n"
+        "\tif (scx_enabled())\n"
         "\t\treturn;\n"
         "\n"
         "\tfor_each_possible_cpu(cpu) {\n",
@@ -87,7 +88,7 @@ WALT_FIXES = [
         "\tbool need_up_migrate = false;\n"
         "#endif\n"
         "\t/* op13 fork: chaos-gate: walt_lb tick (opt/walt_chaos_gate.py) */\n"
-        "\tif (scx_switched_all())\n"
+        "\tif (scx_enabled())\n"
         "\t\treturn;\n"
         "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_LOADBALANCE)\n",
         "chaos-gate: walt_lb tick",
@@ -109,7 +110,7 @@ WALT_FIXES = [
         "\tif (unlikely(walt_disabled))\n"
         "\t\treturn;\n"
         "\t/* op13 fork: chaos-gate: walt do_sched_yield (opt/walt_chaos_gate.py) */\n"
-        "\tif (scx_switched_all())\n"
+        "\tif (scx_enabled())\n"
         "\t\treturn;\n",
         "chaos-gate: walt do_sched_yield",
     ),
@@ -126,7 +127,7 @@ WALT_FIXES = [
         "\tcpumask_t local_cpus;\n"
         "\n"
         "\t/* op13 fork: chaos-gate: core_ctl sbt_pause (opt/walt_chaos_gate.py) */\n"
-        "\tif (scx_switched_all()) {\n"
+        "\tif (scx_enabled()) {\n"
         "\t\tif (prev_is_sbt && cpumask_weight(&cpus_for_sbt_pause) != 0) {\n"
         "\t\t\tcpumask_copy(&local_cpus, &cpus_for_sbt_pause);\n"
         "\t\t\twalt_resume_cpus(&local_cpus, PAUSE_SBT);\n"
@@ -140,6 +141,41 @@ WALT_FIXES = [
         "\tnow_is_sbt = core_ctl_is_sbt(prev_is_sbt_windows, wakeup_ctr_sum);\n",
         "chaos-gate: core_ctl sbt_pause",
     ),
+    (
+        "walt_lb.c",
+        "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_LOADBALANCE)\n"
+        "\tif (__oplus_newidle_balance(NULL, this_rq, rf, pulled_task, done))\n"
+        "\t\treturn;\n"
+        "#endif\n"
+        "\tif (unlikely(walt_disabled))\n"
+        "\t\treturn;\n",
+        "\t/* op13 fork: chaos-gate: walt_lb newidle_balance (opt/walt_chaos_gate.py) */\n"
+        "\tif (scx_enabled())\n"
+        "\t\treturn;\n"
+        "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_LOADBALANCE)\n"
+        "\tif (__oplus_newidle_balance(NULL, this_rq, rf, pulled_task, done))\n"
+        "\t\treturn;\n"
+        "#endif\n"
+        "\tif (unlikely(walt_disabled))\n"
+        "\t\treturn;\n",
+        "chaos-gate: walt_lb newidle_balance",
+    ),
+    (
+        "walt.c",
+        "\tif (!wrq->window_start || wts->mark_start == wallclock)\n"
+        "\t\treturn;\n"
+        "\n"
+        "\tif (unlikely(!raw_spin_is_locked(&rq->__lock))) {\n",
+        "\tif (!wrq->window_start || wts->mark_start == wallclock)\n"
+        "\t\treturn;\n"
+        "\n"
+        "\t/* op13 fork: chaos-gate: walt ravg scx transition guard (opt/walt_chaos_gate.py) */\n"
+        "\tif (scx_enabled())\n"
+        "\t\treturn;\n"
+        "\n"
+        "\tif (unlikely(!raw_spin_is_locked(&rq->__lock))) {\n",
+        "chaos-gate: walt ravg scx transition guard",
+    ),
 ]
 
 PENALTY_FIXES = [
@@ -150,10 +186,10 @@ PENALTY_FIXES = [
         "#include <linux/static_key.h>\n"
         "\n"
         "/* op13 fork: chaos-gate: penalty header (opt/walt_chaos_gate.py) */\n"
-        "extern struct static_key_false __scx_switched_all;\n"
+        "extern struct static_key_false __scx_enabled;\n"
         "static __always_inline bool chaos_scx_owns_all(void)\n"
         "{\n"
-        "\treturn static_branch_unlikely(&__scx_switched_all);\n"
+        "\treturn static_branch_unlikely(&__scx_enabled);\n"
         "}\n",
         "chaos-gate: penalty header",
     ),

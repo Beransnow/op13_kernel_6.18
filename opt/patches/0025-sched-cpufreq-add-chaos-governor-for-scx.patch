@@ -18,7 +18,7 @@ new file mode 100644
 index 000000000..859073b92
 --- /dev/null
 +++ b/kernel/sched/cpufreq_chaos.c
-@@ -0,0 +1,784 @@
+@@ -0,0 +1,788 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * cpufreq_chaos.c - cpufreq governor driven directly by sched_ext.
@@ -338,7 +338,11 @@ index 000000000..859073b92
 +	chaos_note_limits_change(cg_policy);
 +
 +	cg_cpu->last_update = time;
-+	flags = chaos_commit_flags(cg_cpu, flags);
++	for_each_cpu(j, policy->cpus) {
++		struct chaos_cpu *j_cg_cpu = &per_cpu(chaos_cpu, j);
++
++		flags = chaos_commit_flags(j_cg_cpu, flags);
++	}
 +
 +	if (chaos_can_skip_early(cg_policy, time, flags))
 +		goto unlock;

@@ -355,6 +355,10 @@ def main():
     else:
         print("pgo: LTO backend split-machine-functions: not accepted, left out")
 
+    if lld_lto_flag_ok(["-mllvm", "-enable-ext-tsp-block-placement=true"]):
+        ldflags.append("-mllvm -enable-ext-tsp-block-placement=true")
+        print("pgo: LTO backend ExtTSP block placement: enabled")
+
     # The merged profile can carry both B1 IR/VP and the second-level CSIR
     # records. LLVM only consumes CS records in the LTO backend when the CS
     # profile is passed to ld.lld, so add that flag to vmlinux.o's link args

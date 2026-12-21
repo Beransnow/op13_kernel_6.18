@@ -10,6 +10,10 @@
 
 char _license[] SEC("license") = "GPL";
 
+#ifndef BPF_F_PRESERVE_ELEMS
+#define BPF_F_PRESERVE_ELEMS	(1U << 11)
+#endif
+
 #define CHAOS_PF_KTHREAD	0x00200000U
 #define CHAOS_SCHED_BATCH	3U
 #define CHAOS_SCHED_IDLE	5U
@@ -102,6 +106,7 @@ static const struct chaos_cfg default_cfg = {
 	.t3_cpuset_bg      = 1,
 	.use_vendor_hints  = 1,
 	.gpu_synergy       = 1,
+	.pmu_synergy       = 1,
 };
 
 UEI_DEFINE(uei);
@@ -142,6 +147,7 @@ static u32 c0_eff_cap __attribute__((aligned(64))) = CHAOS_C0_CAP;
 static u32 c1_eff_cap = CHAOS_C1_CAP;
 static u64 therm_sample_ts;
 static struct chaos_gpu_state g_gpu __attribute__((aligned(64)));
+static struct chaos_pmu_state g_pmu __attribute__((aligned(64)));
 
 struct task_ctx {
 	u64 vtime;			/* Per-task virtual time */
@@ -175,6 +181,10 @@ struct task_ctx {
 	u64 gpu_wait_start_ts;
 	u64 gpu_fence_wake_ts;
 	u32 gpu_wait_ewma_us;
+	u64 pmu_ts;
+	u16 ipc_ewma_x100;
+	u8  mem_stall_pct;
+	u8  pmu_samples;
 };
 
 struct cpu_ctx {
@@ -194,6 +204,12 @@ struct cpu_ctx {
 	u8  cur_tier;			/* Cached local tier (0=other/idle, 1=T3) */
 	u8  sync_streak;		/* Consecutive SCX_WAKE_SYNC bypasses since dispatch */
 	u8  pad;
+	u32 pmu_owner_pid;
+	u64 pmu_start_ts;
+	u64 pmu_last_ts;
+	u64 pmu_base_cyc;
+	u64 pmu_base_inst;
+	u64 pmu_base_stall;
 } __attribute__((aligned(64)));
 
 /* 64B cacheline-isolated per-CPU contexts in .bss (zero map lookup). */
@@ -226,6 +242,172 @@ struct {
 	__uint(value_size, sizeof(struct chaos_gpu_state));
 	__uint(max_entries, 1);
 } gpu_state SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);
+	__uint(key_size, sizeof(u32));
+	__uint(value_size, sizeof(u32));
+	__uint(max_entries, CHAOS_NR_CPUS);
+	__uint(map_flags, BPF_F_PRESERVE_ELEMS);
+} pmu_cyc SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);
+	__uint(key_size, sizeof(u32));
+	__uint(value_size, sizeof(u32));
+	__uint(max_entries, CHAOS_NR_CPUS);
+	__uint(map_flags, BPF_F_PRESERVE_ELEMS);
+} pmu_inst SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);
+	__uint(key_size, sizeof(u32));
+	__uint(value_size, sizeof(u32));
+	__uint(max_entries, CHAOS_NR_CPUS);
+	__uint(map_flags, BPF_F_PRESERVE_ELEMS);
+} pmu_stall SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(key_size, sizeof(u32));
+	__uint(value_size, sizeof(struct chaos_pmu_state));
+	__uint(max_entries, 1);
+} pmu_state SEC(".maps");
+
+struct tp_sched_switch {
+	u64 pad0;
+	char prev_comm[16];
+	s32 prev_pid;
+	s32 prev_prio;
+	s64 prev_state;
+	char next_comm[16];
+	s32 next_pid;
+	s32 next_prio;
+};
+
+static __always_inline bool read_local_pmu(u64 *cyc, u64 *inst, u64 *stall)
+{
+	struct bpf_perf_event_value v = {};
+
+	if (bpf_perf_event_read_value(&pmu_cyc, BPF_F_CURRENT_CPU, &v, sizeof(v)) < 0 ||
+	    v.running == 0)
+		return false;
+	*cyc = v.counter;
+	if (bpf_perf_event_read_value(&pmu_inst, BPF_F_CURRENT_CPU, &v, sizeof(v)) < 0 ||
+	    v.running == 0)
+		return false;
+	*inst = v.counter;
+	if (bpf_perf_event_read_value(&pmu_stall, BPF_F_CURRENT_CPU, &v, sizeof(v)) < 0 ||
+	    v.running == 0)
+		return false;
+	*stall = v.counter;
+	return true;
+}
+
+static __always_inline void sync_pmu_map(void)
+{
+	u32 zero = 0;
+	struct chaos_pmu_state *m = bpf_map_lookup_elem(&pmu_state, &zero);
+
+	if (m)
+		*m = g_pmu;
+}
+
+static __always_inline bool task_is_pmu_memwall(const struct task_ctx *tctx, u64 now)
+{
+	if (!tctx || tctx->pmu_samples < 3 || !tctx->pmu_ts ||
+	    now <= tctx->pmu_ts || (now - tctx->pmu_ts) >= 200000000ULL)
+		return false;
+	return tctx->mem_stall_pct >= 45 && tctx->ipc_ewma_x100 <= 90;
+}
+
+static __always_inline bool task_is_pmu_compute(const struct task_ctx *tctx, u64 now)
+{
+	if (!tctx || tctx->pmu_samples < 3 || !tctx->pmu_ts ||
+	    now <= tctx->pmu_ts || (now - tctx->pmu_ts) >= 200000000ULL)
+		return false;
+	return tctx->ipc_ewma_x100 >= 220 && tctx->mem_stall_pct <= 20;
+}
+
+SEC("tp/sched/sched_switch")
+int tp_pmu_sched_switch(struct tp_sched_switch *ctx)
+{
+	s32 cpu = (s32)bpf_get_smp_processor_id();
+	struct cpu_ctx *cctx;
+	u64 now = bpf_ktime_get_ns();
+	u64 cyc = 0, inst = 0, stall = 0;
+
+	if (cpu < 0 || cpu >= CHAOS_NR_CPUS)
+		return 0;
+	cctx = &cpu_ctxs[cpu];
+
+	if (ctx->prev_pid > 0 && (u32)ctx->prev_pid == cctx->pmu_owner_pid) {
+		cctx->pmu_owner_pid = 0;
+		if (cctx->pmu_start_ts && now > cctx->pmu_start_ts &&
+		    (now - cctx->pmu_start_ts) >= 500000ULL &&
+		    read_local_pmu(&cyc, &inst, &stall) &&
+		    cyc > cctx->pmu_base_cyc &&
+		    inst >= cctx->pmu_base_inst &&
+		    stall >= cctx->pmu_base_stall) {
+			u64 d_cyc = cyc - cctx->pmu_base_cyc;
+
+			if (d_cyc >= 200000ULL) {
+				u32 ipc = (u32)(((inst - cctx->pmu_base_inst) * 100ULL) / d_cyc);
+				u32 mpct = (u32)(((stall - cctx->pmu_base_stall) * 100ULL) / d_cyc);
+				struct task_struct *cur = bpf_get_current_task_btf();
+				struct task_ctx *tctx = cur ? bpf_task_storage_get(&task_stor, cur, NULL, 0) : NULL;
+				u64 n;
+
+				if (ipc > 800U)
+					ipc = 800U;
+				if (mpct > 100U)
+					mpct = 100U;
+				if (tctx) {
+					if (tctx->pmu_samples == 0) {
+						tctx->ipc_ewma_x100 = (u16)ipc;
+						tctx->mem_stall_pct = (u8)mpct;
+					} else {
+						tctx->ipc_ewma_x100 = (u16)(((u32)tctx->ipc_ewma_x100 * 3U + ipc) >> 2);
+						tctx->mem_stall_pct = (u8)(((u32)tctx->mem_stall_pct * 3U + mpct) >> 2);
+					}
+					if (tctx->pmu_samples < 255)
+						tctx->pmu_samples++;
+					tctx->pmu_ts = now;
+				}
+				n = ++g_pmu.samples;
+				g_pmu.last_ipc_x100 = ipc;
+				g_pmu.last_mem_pct = mpct;
+				if (n == 1) {
+					g_pmu.avg_ipc_x100 = ipc;
+					g_pmu.avg_mem_pct = mpct;
+				} else {
+					g_pmu.avg_ipc_x100 = (g_pmu.avg_ipc_x100 * 7U + ipc) >> 3;
+					g_pmu.avg_mem_pct = (g_pmu.avg_mem_pct * 7U + mpct) >> 3;
+				}
+				if (mpct >= 45U && ipc <= 90U)
+					g_pmu.memwall_hits++;
+				else if (ipc >= 220U && mpct <= 20U)
+					g_pmu.compute_hits++;
+				if (n <= 4 || (n & 15ULL) == 0)
+					sync_pmu_map();
+				cctx->pmu_last_ts = now;
+			}
+		}
+	}
+
+	if (ctx->next_pid > 0 && cctx->pmu_owner_pid == 0 &&
+	    (!cctx->pmu_last_ts || (now > cctx->pmu_last_ts &&
+				    (now - cctx->pmu_last_ts) >= 2000000ULL))) {
+		if (read_local_pmu(&cyc, &inst, &stall)) {
+			cctx->pmu_base_cyc = cyc;
+			cctx->pmu_base_inst = inst;
+			cctx->pmu_base_stall = stall;
+			cctx->pmu_start_ts = now;
+			cctx->pmu_owner_pid = (u32)ctx->next_pid;
+		}
+	}
+	return 0;
+}
 
 struct tp_kgsl_gpubusy {
 	u64 pad0;
@@ -842,7 +1024,8 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 					   struct cpu_ctx *cctx,
 					   struct chaos_stats *st, u64 now,
 					   u32 task_util, u32 umin, u32 umax,
-					   u8 tier, bool frame_elig, bool gpu_bound)
+					   u8 tier, bool frame_elig, bool gpu_bound,
+					   bool memwall)
 {
 	u32 cpu_util = cctx->util_ewma;
 	u32 demand = task_util > cpu_util ? task_util : cpu_util;
@@ -894,6 +1077,8 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 
 	if (gpu_bound && c0 && umin < 720U && headroom > 104U)
 		headroom = 104U;
+	if (memwall && c0 && umin < 740U && headroom > 104U)
+		headroom = 104U;
 
 	demand = (demand * headroom) / 100U;
 
@@ -911,6 +1096,10 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 		if (gpu_bound && umin < 720U && target > 720U) {
 			target = 720U;
 			stat_inc(st, STAT_GPU_BOUND_SAVE);
+		}
+		if (memwall && umin < 740U && target > 740U) {
+			target = 740U;
+			stat_inc(st, STAT_PMU_MEMWALL_SAVE);
 		}
 		if (target <= topo_c0_fmin_perf)
 			target = 0;
@@ -1151,6 +1340,11 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 			if (tctx->util_ewma >= promo_util)
 				stat_inc(st, STAT_GPU_BOUND_SAVE);
 			want_c1 = false;
+		} else if (c->pmu_synergy && umin < c->c1_promote_uclamp &&
+			   tctx->util_ewma < 920U && task_is_pmu_memwall(tctx, now)) {
+			if (tctx->util_ewma >= promo_util)
+				stat_inc(st, STAT_PMU_MEMWALL_SAVE);
+			want_c1 = false;
 		} else {
 			if (vendor_heavy && c->use_vendor_hints) {
 				s32 cur_cpu = (s32)bpf_get_smp_processor_id();
@@ -1164,6 +1358,13 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 					promo_util = promo_util > 120 ? promo_util - 120 : 0;
 					stat_inc(st, STAT_FRAME_BOOST_HIT);
 				}
+			}
+			if (c->pmu_synergy && task_is_pmu_compute(tctx, now) &&
+			    promo_util > c->c1_demote_util + 80U) {
+				promo_util -= 80U;
+				if (tctx->util_ewma >= promo_util &&
+				    tctx->util_ewma < promo_util + 80U)
+					stat_inc(st, STAT_PMU_COMPUTE_BOOST);
 			}
 			if (umin >= c->c1_promote_uclamp || tctx->util_ewma >= promo_util) {
 				want_c1 = true;
@@ -1961,12 +2162,14 @@ void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 			bool frame_elig = (tctx->vendor_hot != 0) || (umin > 0) ||
 					  (tctx->lat_sens != 0 && tctx->t0_direct != 0);
 			bool gpu_bound = c->gpu_synergy && task_is_gpu_bound(tctx, now);
+			bool memwall = c->pmu_synergy && tctx->util_ewma >= 520U &&
+				       task_is_pmu_memwall(tctx, now);
 
 			update_cpuperf(cpu, c, cctx, st, now, tctx->util_ewma, umin, umax,
-				       tctx->tier, frame_elig, gpu_bound);
+				       tctx->tier, frame_elig, gpu_bound, memwall);
 		}
 	} else {
-		update_cpuperf(cpu, c, cctx, st, now, 64, umin, umax, TIER_NORMAL, umin > 0, false);
+		update_cpuperf(cpu, c, cctx, st, now, 64, umin, umax, TIER_NORMAL, umin > 0, false, false);
 	}
 }
 
@@ -2114,9 +2317,11 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 			bool frame_elig = (tctx->vendor_hot != 0) || (umin > 0) ||
 					  (tctx->lat_sens != 0 && tctx->t0_direct != 0);
 			bool gpu_bound = c->gpu_synergy && task_is_gpu_bound(tctx, now);
+			bool memwall = c->pmu_synergy && tctx->util_ewma >= 520U &&
+				       task_is_pmu_memwall(tctx, now);
 
 			update_cpuperf(cpu, c, cctx, st, now, tctx->util_ewma, umin, umax,
-				       tctx->tier, frame_elig, gpu_bound);
+				       tctx->tier, frame_elig, gpu_bound, memwall);
 		}
 	}
 

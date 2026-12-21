@@ -22,11 +22,19 @@ for pkg in com.android.systemui com.android.launcher com.android.settings; do
   cmd package compile -m speed -f "$pkg" >/dev/null 2>&1 || true
 done
 
-echo "[chaos-rt] 3/3 Recompiling heavy daily apps (speed-profile for AppImage + hot layout) ..."
+echo "[chaos-rt] 3/3 Recompiling heavy daily apps (speed-profile if prof exists, else speed) ..."
 for pkg in com.tencent.mm com.tencent.mobileqq tv.danmaku.bili com.ss.android.ugc.aweme com.twitter.android com.max.xiaoheihe com.android.chrome com.google.android.inputmethod.latin; do
   if pm path "$pkg" >/dev/null 2>&1; then
-    echo "  -> speed-profile: $pkg"
     cmd package compile -m speed-profile -f "$pkg" >/dev/null 2>&1 || true
+    odex=$(ls /data/app/*/${pkg}*/oat/arm64/base.odex 2>/dev/null | head -n 1)
+    cf=""
+    [ -r "$odex" ] && cf=$(oatdump --header-only --oat-file="$odex" 2>/dev/null | awk -F'= ' '/compiler-filter/{print $2; exit}')
+    if [ "$cf" != "speed-profile" ]; then
+      echo "  -> speed (no prof, fallback from ${cf:-none}): $pkg"
+      cmd package compile -m speed -f "$pkg" >/dev/null 2>&1 || true
+    else
+      echo "  -> speed-profile (AppImage+hot): $pkg"
+    fi
   fi
 done
 

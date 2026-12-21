@@ -1,52 +1,46 @@
-# Unlock SM8750 Oryon hardware ISA features in ART/dex2oat (verified via dex2oat64 + oatdump).
-# Note: Oryon has crc32, atomics (lse), fp16, dotprod, and NO sve.
+# ART & USAP
 dalvik.vm.isa.arm64.features=lse,crc,fp16,dotprod
-
-# Enable USAP (Unspecialized App Process) pre-forked pool for lower cold-start fork latency.
 dalvik.vm.usap_pool_enabled=true
 persist.sys.usap_pool_enabled=true
 sys.usap.enable=true
 dalvik.vm.usap_pool_size_max=3
 dalvik.vm.usap_pool_size_min=1
-
-# 16 GB RAM flagship ART heap watermarks (fewer early heap-growth GCs during launch & 120Hz scroll).
 dalvik.vm.heapstartsize=24m
 dalvik.vm.heapminfree=8m
 dalvik.vm.heapmaxfree=48m
 vendor.oplus.dalvik.vm.heapstartsize=24m
 vendor.oplus.dalvik.vm.heapminfree=8m
 vendor.oplus.dalvik.vm.heapmaxfree=48m
-
-# Prevent Android bg-dexopt from downgrading apps to verify/JIT after 7 idle days.
 pm.dexopt.downgrade_after_inactive_days=60
-
-# Disable always-on Perfetto & ColorOS SurfaceFlinger display tracing overhead.
-persist.traced.enable=0
-debug.sf.oplus_display_trace.enable=0
-
-# Activate USAP via Android 14-17 DeviceConfig namespace (ZygoteProcess reads runtime_native).
 persist.device_config.runtime_native.usap_pool_enabled=true
 persist.device_config.runtime_native.usap_pool_size_max=3
 persist.device_config.runtime_native.usap_pool_size_min=1
 persist.device_config.runtime_native.usap_refill_threshold=1
-
-# Disable global ART lock contention profiling & periodic statsd metric dumps.
 persist.device_config.runtime_native_boot.disable_lock_profiling=true
 persist.device_config.runtime_native.metrics.write-to-statsd=false
 
-# 16 GB RAM 2K (1440x3168) 120Hz HWUI caches (reduce bitmap eviction & GPU re-upload stutter).
+# Render & HWUI
+debug.renderengine.backend=skiavkthreaded
 ro.hwui.texture_cache_size=128
 ro.hwui.layer_cache_size=64
 ro.hwui.path_cache_size=48
 ro.hwui.r_buffer_cache_size=12
 ro.hwui.drop_shadow_cache_size=8
 
-# Disable verified always-on vendor diagnostic/tracing flags.
+# Trace & Telemetry
+persist.traced.enable=0
+debug.sf.oplus_display_trace.enable=0
 persist.sys.oplus.bt.diagnose_tool_on=false
 persist.sys.midasd.enable=0
 persist.vendor.tracing.hsuart.enabled=0
+persist.device_config.interaction_jank_monitor.enabled=false
+persist.sys.input.statistics.enable=0
+persist.sys.input.tracker.enable=0
+persist.device_config.activity_manager.bg_current_drain_auto_restrict_abusive_apps_enabled=true
+persist.sys.lmk.reportkills=false
+persist.sys.fflag.override.settings_enable_monitor_phantom_procs=false
 
-# In-process liblog short-circuit (W = warnings/errors only; events buffer for io_prefetch untouched).
+# logd (W)
 log.tag.SDM=W
 log.tag.SensorFeature=W
 log.tag.UsageStatsService=W
@@ -70,14 +64,3 @@ log.tag.Finsky=W
 log.tag.MediaProvider=W
 log.tag.ContinuousTransitionController=W
 log.tag.AccessibilityWindowManager=W
-
-# Disable CUJ InteractionJankMonitor & touch-event telemetry overhead.
-persist.device_config.interaction_jank_monitor.enabled=false
-persist.sys.input.statistics.enable=0
-persist.sys.input.tracker.enable=0
-
-# Enable Android automatic restriction of abusive background power drainers;
-# disable lmkd kill-report statsd chatter & phantom-process polling monitor.
-persist.device_config.activity_manager.bg_current_drain_auto_restrict_abusive_apps_enabled=true
-persist.sys.lmk.reportkills=false
-persist.sys.fflag.override.settings_enable_monitor_phantom_procs=false

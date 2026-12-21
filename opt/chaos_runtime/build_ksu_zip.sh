@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build flashable KernelSU zip for Chaos Runtime Tuner v1.3.
+# Build flashable KernelSU zip for Chaos Runtime Tuner v2.0.
 set -euo pipefail
 
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -8,11 +8,14 @@ ZIP_OUT="$BUILD_OUT/chaos-runtime-ksu.zip"
 STAGE="$BUILD_OUT/rt_ksu_stage"
 
 rm -rf "$STAGE" "$ZIP_OUT"
-mkdir -p "$STAGE"
+mkdir -p "$STAGE/system_ext/etc/permissions"
 cp "$DIR/module.prop" "$DIR/system.prop" "$DIR/customize.sh" "$DIR/service.sh" \
    "$DIR/action.sh" "$DIR/reopt_apps.sh" "$DIR/uninstall.sh" "$STAGE/"
+cp "$DIR/system_ext/etc/permissions/oplus-feature-hans.xml" \
+   "$STAGE/system_ext/etc/permissions/oplus-feature-hans.xml"
 chmod 755 "$STAGE/customize.sh" "$STAGE/service.sh" "$STAGE/action.sh" \
           "$STAGE/reopt_apps.sh" "$STAGE/uninstall.sh"
+chmod 644 "$STAGE/system_ext/etc/permissions/oplus-feature-hans.xml"
 
 (cd "$STAGE" && python3 -c '
 import os, zipfile, sys
@@ -31,6 +34,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
 ' "$ZIP_OUT")
 
 rm -rf "$STAGE"
+python3 -m zipfile -l "$ZIP_OUT"
 ls -lh "$ZIP_OUT"
 sha256sum "$ZIP_OUT"
 echo "[chaos-runtime-ksu] OK: $ZIP_OUT"

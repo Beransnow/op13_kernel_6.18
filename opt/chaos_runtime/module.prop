@@ -1,6 +1,6 @@
 id=chaos_runtime
 name=Chaos Runtime Tuner
-version=v1.3
-versionCode=130
+version=v2.0
+versionCode=200
 author=whats_up
-description=Zero-daemon SM8750 runtime tuner for chaos (v1.3): ART Oryon ISA (lse,crc,fp16,dotprod), USAP device_config, disable ART lock-prof/statsd/JankMonitor/touch-stats/phantom-procs/lmk-reportkills, auto-restrict abusive BG drainers, 23 log.tag=W, 16GB 2K120 HWUI caches, and safe cpuctl.
+description=Zero-daemon SM8750 unified runtime tuner for chaos (v2.0): mTHP/MGLRU/memcomp/VM, fq+RPS net, uclamp/cpuctl/IO, ART Oryon ISA + USAP + HWUI + skiavkthreaded, telemetry/logd trim, GMS unlock & Hans XML.

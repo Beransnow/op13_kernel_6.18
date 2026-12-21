@@ -1,78 +1,191 @@
 #!/system/bin/sh
-# Zero-daemon one-shot runtime tuner for OnePlus 13 (SM8750 / ColorOS 17 / chaos).
-# 1) Tightens strictly safe low-priority cpuctl groups (log/l-background/restricted-background/dex2oat).
-#    NEVER touches /dev/cpuctl/background (holds system_server workers & launching apps).
-# 2) Stops idle Perfetto traced/traced_probes when persist.traced.enable=0.
-# 3) Keeps stock UFS 4.0 read_ahead_kb=512 (A/B verified faster than 128 KB), mTHP 16kB=always,
-#    memcomp (3.26x LZ4+dedup), and F2FS GC untouched.
+# Unified zero-daemon SM8750 runtime tuner (chaos_runtime v2.0).
 
 STATE_DIR="/data/adb/chaos_runtime"
-LOG_FILE="$STATE_DIR/boot.log"
+LOG="$STATE_DIR/boot.log"
+THP="/sys/kernel/mm/transparent_hugepage"
+MODE=boot
+[ "${1:-}" = "--now" ] && MODE=now
+FAILS=0
 mkdir -p "$STATE_DIR"
 
-log() {
-  echo "$(date '+%Y-%m-%d %H:%M:%S') [chaos-rt] $1" >> "$LOG_FILE"
+if [ "$MODE" = boot ]; then
+  i=0
+  while [ "$(getprop sys.boot_completed)" != "1" ] && [ "$i" -lt 120 ]; do
+    sleep 1
+    i=$((i + 1))
+  done
+  sleep 5
+fi
+
+trim_log() {
+  [ -f "$LOG" ] || return 0
+  lines=$(wc -l < "$LOG" 2>/dev/null || echo 0)
+  if [ "$lines" -gt 300 ]; then
+    tail -n 150 "$LOG" > "$LOG.tmp" 2>/dev/null && mv -f "$LOG.tmp" "$LOG"
+  fi
 }
 
-# Wait for Android boot completion so init/vendor rc scripts finish first.
-i=0
-while [ "$(getprop sys.boot_completed)" != "1" ] && [ "$i" -lt 120 ]; do
-  sleep 1
-  i=$((i + 1))
-done
-sleep 5
+w() {
+  local p="$1" v="$2" got
+  if [ ! -e "$p" ]; then
+    echo "  [SKIP] $p" >> "$LOG"
+    return 0
+  fi
+  [ -w "$p" ] || chmod 0644 "$p" 2>/dev/null
+  if ! printf '%s\n' "$v" > "$p" 2>>"$LOG"; then
+    echo "  [FAIL] $p <- $v" >> "$LOG"
+    FAILS=$((FAILS + 1))
+    return 1
+  fi
+  got=$(cat "$p" 2>/dev/null | tr -d '\n')
+  [ "$got" = "$v" ] && return 0
+  case "$got" in
+    *"$v"*) return 0 ;;
+  esac
+  echo "  [MISMATCH] $p want=$v got=$got" >> "$LOG"
+  FAILS=$((FAILS + 1))
+  return 1
+}
+
+apply_thp() {
+  w "$THP/enabled" madvise
+  w "$THP/defrag" defer
+  for spec in 16:always 64:madvise 2048:madvise 32:never 128:never 256:never 512:never 1024:never; do
+    w "$THP/hugepages-${spec%%:*}kB/enabled" "${spec##*:}"
+  done
+}
+
+apply_mm() {
+  w /proc/sys/vm/min_free_kbytes 32768
+  w /proc/sys/vm/watermark_scale_factor 80
+  w /proc/sys/vm/dirty_ratio 10
+  w /proc/sys/vm/dirty_background_ratio 3
+  w /proc/sys/vm/page-cluster 0
+  w /proc/sys/vm/compaction_proactiveness 10
+  w /proc/sys/vm/stat_interval 5
+  w /proc/sys/vm/max_map_count 262144
+  w /sys/kernel/mm/lru_gen/enabled 0x0003
+  w /sys/kernel/mm/lru_gen/min_ttl_ms 1000
+  w /proc/sys/vm/dirty_expire_centisecs 1000
+  w /sys/kernel/mm/memcomp/dedup_enable 1
+  w /sys/kernel/mm/memcomp/recomp_enable 0
+  w /sys/module/memcomp/parameters/max_stored_pct 50
+}
+
+apply_sched() {
+  w /proc/sys/kernel/sched_schedstats 0
+  for dev in /sys/block/sd[a-f]/queue/rq_affinity; do
+    [ -e "$dev" ] && w "$dev" 2
+  done
+}
 
 tune_cg() {
-  _cg="$1"
-  _umax="$2"
-  _sh="$3"
-  _dir="/dev/cpuctl/$_cg"
-  [ -d "$_dir" ] || return 0
-  [ -w "$_dir/cpu.uclamp.max" ] && echo "$_umax" > "$_dir/cpu.uclamp.max" 2>/dev/null || true
-  [ -w "$_dir/cpu.shares" ] && echo "$_sh" > "$_dir/cpu.shares" 2>/dev/null || true
+  local dir="/dev/cpuctl/$1"
+  [ -d "$dir" ] || return 0
+  [ -w "$dir/cpu.uclamp.max" ] && echo "$2" > "$dir/cpu.uclamp.max" 2>/dev/null || true
+  [ -w "$dir/cpu.shares" ] && echo "$3" > "$dir/cpu.shares" 2>/dev/null || true
 }
 
-# Tighten strictly safe low-priority / logging / bg-compile groups only.
-tune_cg "l-background"          35 256
-tune_cg "restricted-background" 35 256
-tune_cg "dex2oat"               60 512
-tune_cg "log"                   30 256
+# Leave /dev/cpuctl/background untouched.
+apply_cpuctl() {
+  w /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive 1
+  w /dev/cpuctl/display/cpu.uclamp.latency_sensitive 1
+  w /dev/cpuctl/touch/cpu.uclamp.latency_sensitive 1
+  w /dev/cpuctl/camera-daemon/cpu.uclamp.latency_sensitive 1
+  tune_cg "l-background"          35 256
+  tune_cg "restricted-background" 35 256
+  tune_cg "dex2oat"               60 512
+  tune_cg "log"                   30 256
+}
 
-# Stop idle Perfetto daemons & ColorOS SF display trace (re-applied post-boot after vendor rc).
-setprop debug.sf.oplus_display_trace.enable 0 2>/dev/null || true
-if [ "$(getprop persist.traced.enable)" = "0" ]; then
-  stop traced_probes 2>/dev/null || true
-  stop traced 2>/dev/null || true
+apply_net() {
+  if [ "$(cat /proc/sys/net/core/default_qdisc 2>/dev/null)" != "fq" ]; then
+    w /proc/sys/net/core/default_qdisc fq
+  fi
+  w /proc/sys/net/ipv4/tcp_slow_start_after_idle 0
+  w /proc/sys/net/ipv4/tcp_ecn 3
+  w /proc/sys/net/ipv4/tcp_fastopen 3
+  w /proc/sys/net/ipv4/tcp_notsent_lowat 131072
+  w /proc/sys/net/core/rps_sock_flow_entries 32768
+  w /proc/sys/net/ipv4/tcp_limit_output_bytes 1048576
+  for rq in /sys/class/net/wlan0/queues/rx-*; do
+    [ -d "$rq" ] || continue
+    w "$rq/rps_cpus" 3c
+    w "$rq/rps_flow_cnt" 4096
+  done
+  for rq in /sys/class/net/rmnet_*/queues/rx-*; do
+    [ -d "$rq" ] || continue
+    [ -w "$rq/rps_flow_cnt" ] || continue
+    case "$(cat "$rq/rps_cpus" 2>/dev/null)" in
+      ""|0|00|00000000) continue ;;
+    esac
+    w "$rq/rps_flow_cnt" 4096
+  done
+}
+
+apply_runtime() {
+  for p in persist.sys.oplus.gservicesRestricted persist.sys.oplus.dns_proxyd; do
+    [ "$(getprop "$p" 2>/dev/null)" != "0" ] && setprop "$p" 0 2>/dev/null || true
+  done
+
+  setprop debug.sf.oplus_display_trace.enable 0 2>/dev/null || true
+  if [ "$(getprop persist.traced.enable)" = "0" ]; then
+    stop traced_probes 2>/dev/null || true
+    stop traced 2>/dev/null || true
+  fi
+
+  if command -v cmd >/dev/null 2>&1; then
+    cmd device_config put runtime_native usap_pool_enabled true >/dev/null 2>&1 || true
+    cmd device_config put runtime_native usap_pool_size_max 3 >/dev/null 2>&1 || true
+    cmd device_config put runtime_native usap_pool_size_min 1 >/dev/null 2>&1 || true
+    cmd device_config put runtime_native usap_refill_threshold 1 >/dev/null 2>&1 || true
+    cmd device_config put runtime_native metrics.write-to-statsd false >/dev/null 2>&1 || true
+    cmd device_config put runtime_native_boot disable_lock_profiling true >/dev/null 2>&1 || true
+    cmd device_config put interaction_jank_monitor enabled false >/dev/null 2>&1 || true
+    cmd device_config put activity_manager bg_current_drain_auto_restrict_abusive_apps_enabled true >/dev/null 2>&1 || true
+  fi
+
+  setprop persist.sys.oplus.bt.diagnose_tool_on false 2>/dev/null || true
+  setprop persist.sys.midasd.enable 0 2>/dev/null || true
+  setprop persist.vendor.tracing.hsuart.enabled 0 2>/dev/null || true
+  setprop persist.sys.input.statistics.enable 0 2>/dev/null || true
+  setprop persist.sys.input.tracker.enable 0 2>/dev/null || true
+  setprop persist.sys.lmk.reportkills false 2>/dev/null || true
+  setprop persist.sys.fflag.override.settings_enable_monitor_phantom_procs false 2>/dev/null || true
+
+  for tag in SDM SensorFeature UsageStatsService IntervalStats WindowManager WindowManagerShell \
+             InsetsSourceProvider WM-GreedyScheduler ActivityTaskManager DeviceStatisticsService \
+             libnfc_nci APM_AudioPolicyManager AudioFlinger AudioBoost AudioPolicyManagerExtImpl \
+             AudioRecord AudioTrack GameAudioEffects PatchPanel Finsky MediaProvider \
+             ContinuousTransitionController AccessibilityWindowManager; do
+    setprop "log.tag.$tag" W 2>/dev/null || true
+  done
+}
+
+snapshot() {
+  {
+    echo "=== v2.0 $(date '+%F %T') mode=$MODE fails=$FAILS ==="
+    echo "  thp=$(cat $THP/enabled 2>/dev/null) 16k=$(cat $THP/hugepages-16kB/enabled 2>/dev/null) 64k=$(cat $THP/hugepages-64kB/enabled 2>/dev/null) 2m=$(cat $THP/hugepages-2048kB/enabled 2>/dev/null)"
+    echo "  mglru=$(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null) minfree=$(cat /proc/sys/vm/min_free_kbytes 2>/dev/null) wm=$(cat /proc/sys/vm/watermark_scale_factor 2>/dev/null) dirty=$(cat /proc/sys/vm/dirty_ratio 2>/dev/null)/$(cat /proc/sys/vm/dirty_background_ratio 2>/dev/null) memcomp_dedup=$(cat /sys/kernel/mm/memcomp/dedup_enable 2>/dev/null)"
+    echo "  qdisc=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null) rps0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_cpus 2>/dev/null) rfc0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_flow_cnt 2>/dev/null) rq_aff=$(cat /sys/block/sd*/queue/rq_affinity 2>/dev/null | sort -u | tr '\n' ',')"
+    echo "  uclamp top.ls=$(cat /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive 2>/dev/null) disp.ls=$(cat /dev/cpuctl/display/cpu.uclamp.latency_sensitive 2>/dev/null) touch.ls=$(cat /dev/cpuctl/touch/cpu.uclamp.latency_sensitive 2>/dev/null) cam.ls=$(cat /dev/cpuctl/camera-daemon/cpu.uclamp.latency_sensitive 2>/dev/null) lbg=$(cat /dev/cpuctl/l-background/cpu.uclamp.max 2>/dev/null) log=$(cat /dev/cpuctl/log/cpu.uclamp.max 2>/dev/null) dex=$(cat /dev/cpuctl/dex2oat/cpu.uclamp.max 2>/dev/null)"
+    echo "  rt isa=$(getprop dalvik.vm.isa.arm64.features) re=$(getprop debug.renderengine.backend) traced=$(getprop persist.traced.enable) gms=$(getprop persist.sys.oplus.gservicesRestricted)/$(getprop persist.sys.oplus.dns_proxyd)"
+  } >> "$LOG" 2>&1
+}
+
+trim_log
+apply_thp
+apply_mm
+apply_sched
+apply_cpuctl
+apply_net
+apply_runtime
+snapshot
+
+if [ "$MODE" = boot ]; then
+  for d in 30 60 120 300; do
+    ( sleep "$d"; apply_thp; apply_mm; apply_sched; apply_cpuctl; apply_net; apply_runtime
+      echo "=== delayed +${d}s $(date '+%F %T') fails=$FAILS ===" ) >> "$LOG" 2>&1 &
+  done
 fi
-
-# Re-apply DeviceConfig ART runtime flags (USAP pool activation + drop lock-profiling & statsd tax).
-if command -v cmd >/dev/null 2>&1; then
-  cmd device_config put runtime_native usap_pool_enabled true >/dev/null 2>&1 || true
-  cmd device_config put runtime_native usap_pool_size_max 3 >/dev/null 2>&1 || true
-  cmd device_config put runtime_native usap_pool_size_min 1 >/dev/null 2>&1 || true
-  cmd device_config put runtime_native usap_refill_threshold 1 >/dev/null 2>&1 || true
-  cmd device_config put runtime_native metrics.write-to-statsd false >/dev/null 2>&1 || true
-  cmd device_config put runtime_native_boot disable_lock_profiling true >/dev/null 2>&1 || true
-  cmd device_config put interaction_jank_monitor enabled false >/dev/null 2>&1 || true
-  cmd device_config put activity_manager bg_current_drain_auto_restrict_abusive_apps_enabled true >/dev/null 2>&1 || true
-fi
-
-# Re-apply vendor diagnostic/tracing & telemetry disables after ROM init scripts settle.
-setprop persist.sys.oplus.bt.diagnose_tool_on false 2>/dev/null || true
-setprop persist.sys.midasd.enable 0 2>/dev/null || true
-setprop persist.vendor.tracing.hsuart.enabled 0 2>/dev/null || true
-setprop persist.sys.input.statistics.enable 0 2>/dev/null || true
-setprop persist.sys.input.tracker.enable 0 2>/dev/null || true
-setprop persist.sys.lmk.reportkills false 2>/dev/null || true
-setprop persist.sys.fflag.override.settings_enable_monitor_phantom_procs false 2>/dev/null || true
-
-# In-process liblog short-circuit (keeps warnings/errors & events buffer for io_prefetch intact).
-for tag in SDM SensorFeature UsageStatsService IntervalStats WindowManager WindowManagerShell \
-           InsetsSourceProvider WM-GreedyScheduler ActivityTaskManager DeviceStatisticsService \
-           libnfc_nci APM_AudioPolicyManager AudioFlinger AudioBoost AudioPolicyManagerExtImpl \
-           AudioRecord AudioTrack GameAudioEffects PatchPanel Finsky MediaProvider \
-           ContinuousTransitionController AccessibilityWindowManager; do
-  setprop "log.tag.$tag" W 2>/dev/null || true
-done
-
-log "OK: v1.3 cpuctl(l-bg/r-bg=35%/256 log=30%/256 dex2oat=60%/512), device_config(usap=true,lockprof=off,statsd=off,jankmon=off,bg_restrict=on), touch_stats=off, log.tag=W(23 tags), isa=$(getprop dalvik.vm.isa.arm64.features), traced=$(getprop persist.traced.enable)"

@@ -45,4 +45,28 @@ if [ "$(getprop persist.traced.enable)" = "0" ]; then
   stop traced 2>/dev/null || true
 fi
 
-log "OK: safe cpuctl tuned (l-bg/r-bg=35%/256 log=30%/256 dex2oat=60%/512), isa=$(getprop dalvik.vm.isa.arm64.features), traced=$(getprop persist.traced.enable)"
+# Re-apply DeviceConfig ART runtime flags (USAP pool activation + drop lock-profiling & statsd tax).
+if command -v cmd >/dev/null 2>&1; then
+  cmd device_config put runtime_native usap_pool_enabled true >/dev/null 2>&1 || true
+  cmd device_config put runtime_native usap_pool_size_max 3 >/dev/null 2>&1 || true
+  cmd device_config put runtime_native usap_pool_size_min 1 >/dev/null 2>&1 || true
+  cmd device_config put runtime_native usap_refill_threshold 1 >/dev/null 2>&1 || true
+  cmd device_config put runtime_native metrics.write-to-statsd false >/dev/null 2>&1 || true
+  cmd device_config put runtime_native_boot disable_lock_profiling true >/dev/null 2>&1 || true
+fi
+
+# Re-apply vendor diagnostic/tracing disables after ROM init scripts settle.
+setprop persist.sys.oplus.bt.diagnose_tool_on false 2>/dev/null || true
+setprop persist.sys.midasd.enable 0 2>/dev/null || true
+setprop persist.vendor.tracing.hsuart.enabled 0 2>/dev/null || true
+
+# In-process liblog short-circuit (keeps warnings/errors & events buffer for io_prefetch intact).
+for tag in SDM SensorFeature UsageStatsService IntervalStats WindowManager WindowManagerShell \
+           InsetsSourceProvider WM-GreedyScheduler ActivityTaskManager DeviceStatisticsService \
+           libnfc_nci APM_AudioPolicyManager AudioFlinger AudioBoost AudioPolicyManagerExtImpl \
+           AudioRecord AudioTrack GameAudioEffects PatchPanel Finsky MediaProvider \
+           ContinuousTransitionController AccessibilityWindowManager; do
+  setprop "log.tag.$tag" W 2>/dev/null || true
+done
+
+log "OK: v1.2 cpuctl(l-bg/r-bg=35%/256 log=30%/256 dex2oat=60%/512), device_config(usap=true,lockprof=off,statsd=off), log.tag=W(23 tags), isa=$(getprop dalvik.vm.isa.arm64.features), traced=$(getprop persist.traced.enable)"

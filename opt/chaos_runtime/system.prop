@@ -23,3 +23,50 @@ pm.dexopt.downgrade_after_inactive_days=60
 # Disable always-on Perfetto & ColorOS SurfaceFlinger display tracing overhead.
 persist.traced.enable=0
 debug.sf.oplus_display_trace.enable=0
+
+# Activate USAP via Android 14-17 DeviceConfig namespace (ZygoteProcess reads runtime_native).
+persist.device_config.runtime_native.usap_pool_enabled=true
+persist.device_config.runtime_native.usap_pool_size_max=3
+persist.device_config.runtime_native.usap_pool_size_min=1
+persist.device_config.runtime_native.usap_refill_threshold=1
+
+# Disable global ART lock contention profiling & periodic statsd metric dumps.
+persist.device_config.runtime_native_boot.disable_lock_profiling=true
+persist.device_config.runtime_native.metrics.write-to-statsd=false
+
+# 16 GB RAM 2K (1440x3168) 120Hz HWUI caches (reduce bitmap eviction & GPU re-upload stutter).
+ro.hwui.texture_cache_size=128
+ro.hwui.layer_cache_size=64
+ro.hwui.path_cache_size=48
+ro.hwui.r_buffer_cache_size=12
+ro.hwui.drop_shadow_cache_size=8
+
+# Disable verified always-on vendor diagnostic/tracing flags.
+persist.sys.oplus.bt.diagnose_tool_on=false
+persist.sys.midasd.enable=0
+persist.vendor.tracing.hsuart.enabled=0
+
+# In-process liblog short-circuit (W = warnings/errors only; events buffer for io_prefetch untouched).
+log.tag.SDM=W
+log.tag.SensorFeature=W
+log.tag.UsageStatsService=W
+log.tag.IntervalStats=W
+log.tag.WindowManager=W
+log.tag.WindowManagerShell=W
+log.tag.InsetsSourceProvider=W
+log.tag.WM-GreedyScheduler=W
+log.tag.ActivityTaskManager=W
+log.tag.DeviceStatisticsService=W
+log.tag.libnfc_nci=W
+log.tag.APM_AudioPolicyManager=W
+log.tag.AudioFlinger=W
+log.tag.AudioBoost=W
+log.tag.AudioPolicyManagerExtImpl=W
+log.tag.AudioRecord=W
+log.tag.AudioTrack=W
+log.tag.GameAudioEffects=W
+log.tag.PatchPanel=W
+log.tag.Finsky=W
+log.tag.MediaProvider=W
+log.tag.ContinuousTransitionController=W
+log.tag.AccessibilityWindowManager=W

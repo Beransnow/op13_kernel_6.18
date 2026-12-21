@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build flashable KernelSU zip for Chaos Runtime Tuner v1.0.
+# Build flashable KernelSU zip for Chaos Runtime Tuner v1.2.
 set -euo pipefail
 
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

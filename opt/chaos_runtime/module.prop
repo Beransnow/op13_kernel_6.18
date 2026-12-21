@@ -1,6 +1,6 @@
 id=chaos_runtime
 name=Chaos Runtime Tuner
-version=v1.1
-versionCode=110
+version=v1.2
+versionCode=120
 author=whats_up
-description=Zero-daemon SM8750 runtime optimization companion for chaos (v1.1): ART Oryon ISA (lse,crc,fp16,dotprod), USAP pre-fork pool, 16GB ART heap watermarks, disable ColorOS SF display trace & idle traced, and safe log/l-background/dex2oat cpuctl tightening.
+description=Zero-daemon SM8750 runtime optimization companion for chaos (v1.2): ART Oryon ISA (lse,crc,fp16,dotprod), USAP device_config activation, disable ART lock profiling & statsd metrics, in-process liblog spam suppression, 16GB 2K 120Hz HWUI caches, and safe cpuctl tightening.

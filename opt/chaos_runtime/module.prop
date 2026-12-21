@@ -1,6 +1,6 @@
 id=chaos_runtime
 name=Chaos Runtime Tuner
-version=v1.2
-versionCode=120
+version=v1.3
+versionCode=130
 author=whats_up
-description=Zero-daemon SM8750 runtime optimization companion for chaos (v1.2): ART Oryon ISA (lse,crc,fp16,dotprod), USAP device_config activation, disable ART lock profiling & statsd metrics, in-process liblog spam suppression, 16GB 2K 120Hz HWUI caches, and safe cpuctl tightening.
+description=Zero-daemon SM8750 runtime tuner for chaos (v1.3): ART Oryon ISA (lse,crc,fp16,dotprod), USAP device_config, disable ART lock-prof/statsd/JankMonitor/touch-stats/phantom-procs/lmk-reportkills, auto-restrict abusive BG drainers, 23 log.tag=W, 16GB 2K120 HWUI caches, and safe cpuctl.

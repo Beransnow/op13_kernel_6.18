@@ -53,12 +53,18 @@ if command -v cmd >/dev/null 2>&1; then
   cmd device_config put runtime_native usap_refill_threshold 1 >/dev/null 2>&1 || true
   cmd device_config put runtime_native metrics.write-to-statsd false >/dev/null 2>&1 || true
   cmd device_config put runtime_native_boot disable_lock_profiling true >/dev/null 2>&1 || true
+  cmd device_config put interaction_jank_monitor enabled false >/dev/null 2>&1 || true
+  cmd device_config put activity_manager bg_current_drain_auto_restrict_abusive_apps_enabled true >/dev/null 2>&1 || true
 fi
 
-# Re-apply vendor diagnostic/tracing disables after ROM init scripts settle.
+# Re-apply vendor diagnostic/tracing & telemetry disables after ROM init scripts settle.
 setprop persist.sys.oplus.bt.diagnose_tool_on false 2>/dev/null || true
 setprop persist.sys.midasd.enable 0 2>/dev/null || true
 setprop persist.vendor.tracing.hsuart.enabled 0 2>/dev/null || true
+setprop persist.sys.input.statistics.enable 0 2>/dev/null || true
+setprop persist.sys.input.tracker.enable 0 2>/dev/null || true
+setprop persist.sys.lmk.reportkills false 2>/dev/null || true
+setprop persist.sys.fflag.override.settings_enable_monitor_phantom_procs false 2>/dev/null || true
 
 # In-process liblog short-circuit (keeps warnings/errors & events buffer for io_prefetch intact).
 for tag in SDM SensorFeature UsageStatsService IntervalStats WindowManager WindowManagerShell \
@@ -69,4 +75,4 @@ for tag in SDM SensorFeature UsageStatsService IntervalStats WindowManager Windo
   setprop "log.tag.$tag" W 2>/dev/null || true
 done
 
-log "OK: v1.2 cpuctl(l-bg/r-bg=35%/256 log=30%/256 dex2oat=60%/512), device_config(usap=true,lockprof=off,statsd=off), log.tag=W(23 tags), isa=$(getprop dalvik.vm.isa.arm64.features), traced=$(getprop persist.traced.enable)"
+log "OK: v1.3 cpuctl(l-bg/r-bg=35%/256 log=30%/256 dex2oat=60%/512), device_config(usap=true,lockprof=off,statsd=off,jankmon=off,bg_restrict=on), touch_stats=off, log.tag=W(23 tags), isa=$(getprop dalvik.vm.isa.arm64.features), traced=$(getprop persist.traced.enable)"

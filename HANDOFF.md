@@ -1,4 +1,4 @@
-# 交接说明（2026-12-21 20:17）
+# 交接说明（2026-12-21 20:24）
 
 fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环境迁移、约定和没做完的事。
 
@@ -46,11 +46,11 @@ fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环�
         4. **`chaos_select_cpu()` 单核绑定快路径**：对 `p->nr_cpus_allowed == 1`（`kworker/N`、`ksoftirqd/N`、`erofs_worker/N`）直接跳过 `scx_bpf_get_idle_cpumask()` + `put_cpumask()` 探测。
         5. **升级 [bench_realworld.sh](opt/chaos/bench_realworld.sh) 硬件功耗口径**：内置从实机 `debugfs/energy_model/cpu{0,6}` 提取的 16+16 档精确 EM 功耗表 + `cpuidle state0 (WFI) / state1 (PC)` 逐核深睡与唤醒率统计，有线 USB 充电下 100% 免疫充电电流干扰。
       - **继承 v5.4/v5.5 全部核心基石**：0 个 `.text` 子程序（`TEXT_SIZE=00000000`，根治 ARM64 `Oops - FPAC`）、零 `bpf_timer`（根治 ABBA 死锁）、`dsq_enq_ts[8]` 500 µs 宽限窗、`c1_last_down_ts` 4ms 双簇降频门控、C0 EM 拐点 `700/480`、活动帧 `fputil` C0 地板（`1152–1996 MHz`）、零 kfunc 既闲核快返。
-      - **运行态伴生零常驻 KSU 模块 `chaos_runtime` v1.2（`opt/chaos_runtime/`，SHA256 `f7a44239de6351d9b54fb11d90e0ce56a9b1ee22b8f327a1b230fcb4ed8048df`，`5,773` B，已同步 `/data/adb/modules/chaos_runtime/` 与 D 盘备份）**：
-        - **ART SM8750 Oryon 硬件 ISA + 全核心 App 脱 `verify` 实证**：`dalvik.vm.isa.arm64.features=lse,crc,fp16,dotprod` + `pm.dexopt.downgrade_after_inactive_days=60`；已实机将 `SystemUI`/`Launcher`/`Settings`/`tv.danmaku.bili` 升至 **`speed`**、`com.tencent.mm`/`com.tencent.mobileqq`/`com.android.vending` 升至 **`speed-profile`**（`oatdump` 全数验证 `-a53,crc,lse,fp16,dotprod,-sve`）。
-        - **v1.2 新增运行态观测税清理与图形缓存扩容**：通过 `device_config` 开启 `runtime_native/usap_pool_enabled=true`（`min=1, max=3, refill=1`）、关闭 `runtime_native/metrics.write-to-statsd=false` 与 `runtime_native_boot/disable_lock_profiling=true`；禁用 `persist.sys.oplus.bt.diagnose_tool_on=false`、`persist.sys.midasd.enable=0`、`persist.vendor.tracing.hsuart.enabled=0`；静音 23 个高频 `log.tag.*=W`（**实测 10s `main+system` 日志从 `2,454` 条暴降至 `593` 条 = `-75.8%`**，`events` 缓冲与 `io_prefetch` 完好）；放宽 16GB 2K 120Hz HWUI 缓存（`texture=128/layer=64/path=48/r_buffer=12/drop_shadow=8`）。
-        - **安全组 `cpuctl` 与已装模块协同体检**：`l-background`/`restricted-background`（`35%/256`）、`log`（`30%/256`）、`dex2oat`（`60%/512`）与 `persist.traced.enable=0`；核实 `art_timegc` v1.0.6（`libart.so` 原生支持 `time_based_gc_trigger.cc`，与 16GB 堆水线正向互补）、`qcom_opt` v2.4.2、`io_prefetch` v1.0.0（`1.4 MB` RSS，`41.26 MB` in `1ms`）、`ddr_llcc_unlock` v1.5.4 零冲突。
-        - *（注：HWUI 大缓存、USAP `zygote64` 池与 `disable_lock_profiling` 在下次正常重启后全进程完全生效。）*
+      - **运行态伴生零常驻 KSU 模块 `chaos_runtime` v1.3（`opt/chaos_runtime/`，SHA256 `2ce425f847988e4e3091f8d5dbddd6c0308d8d97dcc8fb94f7930c3bd8f8025d`，`6,179` B，已同步 `/data/adb/modules/chaos_runtime/` 与 D 盘备份）**：
+        - **平面 #5（`boot.oat` / `services.jar` / `oplus-services.jar` + 主力 App 全量 Oryon ISA 实证）**：`dalvik.vm.isa.arm64.features=lse,crc,fp16,dotprod` + `pm.dexopt.downgrade_after_inactive_days=60`；查明 `boot.oat`/`services.jar`/`oplus-services.jar` 原先仍为 `-a53,-crc,-lse,-fp16,-dotprod,-sve`（`odrefresh --check=79`），已跑 `odrefresh --force-compile`（exit `80`, `--check=0`）全量翻成 **`-a53,crc,lse,fp16,dotprod,-sve`**（`18,982,928` / `11,769,760` / `8,439,352` B，`speed-profile`）；主力 App 亦全数 `speed`/`speed-profile` + Oryon ISA。
+        - **平面 #1（`libc.so` 分配器）与平面 #2（PerfHAL/QAPE）体检结论**：反汇编 `oplus_malloc_init_once_func`（`0xb3f64`）并查 `/proc/pid/maps`（`scudo=0, gwp_asan=0, 17 [anon:libc_malloc]`）实证 ColorOS 17 已全机默认 **`jemalloc`**（零 Scudo 税）；`/vendor/etc/perf/perfboostsconfig.xml` 中全部 `Target="sun"` 条目均 `Enable="false"`、`kgsl-3d0` 干净（`160..1100 MHz`, `msm-adreno-tz`），无需改 XML。
+        - **平面 #3/#4（观测税、触控统计、`system_server` / LMKD / HWUI）**：`device_config` 开启 `usap_pool_enabled=true`（`min=1, max=3, refill=1`）、`bg_current_drain_auto_restrict_abusive_apps_enabled=true`，关闭 `metrics.write-to-statsd=false`、`disable_lock_profiling=true`、`interaction_jank_monitor/enabled=false`；关闭 `persist.sys.input.statistics.enable=0`、`persist.sys.input.tracker.enable=0`、`persist.sys.lmk.reportkills=false`、`settings_enable_monitor_phantom_procs=false`、`bt.diagnose_tool_on=false`、`midasd=0`、`hsuart tracing=0`；静音 23 个 `log.tag.*=W`（10s `main+system` 日志 **`2,454 → 593` 条 = `-75.8%`**，`events` 完好）；放宽 16GB 2K120 HWUI 缓存（`128/64/48/12/8`）及安全 `cpuctl`（`l-bg/r-bg=35%/256`, `log=30%/256`, `dex2oat=60%/512`）。
+        - *（注：新版 `boot.oat`/`services.jar`/`oplus-services.jar`、HWUI 大缓存、USAP `zygote64` 池与 `disable_lock_profiling` 在下次正常重启后全进程完全生效。）*
       - **KSU 模块 `chaos_sched`（用户明确保留以便迭代）**：`opt/chaos/ksu/`、`chaos-ksu.zip`（`1,296,339` B，SHA256 `add08697cb8b2609c5b3f766e73c0a33fdbbf2904e0dd57c31c0c44661fbc331`）与手机 `/data/adb/modules/chaos_sched/`（`version=v5.6`、`versionCode=560`，`bin/chaos` `3,022,864` B、SHA256 `9c5d603d8a874b3bfd9c8931d60fb9d9b2e1470294a33f463e1f94ccfdac3271`）已全部同步并开启 `profile=auto`。
     - **Run #130 有线 USB 同口径硬件 EM + `cpuidle` + PMU 背靠背实测（`chaos` v5.6 `auto` vs 原厂 `walt`，全部亮屏满血）**：
       - **15s 亮屏静置硬件 EM & 深睡**：v5.6 **`TOTAL_EM=70.9`（C0 `63.3` / C1 `7.6`，C1 `PC=89.6%`）** vs 原厂 `walt` `TOTAL_EM=72.0`（C0 `61.3` / C1 `10.7`，C1 `PC=88.3%`）——**静置 CPU 等效功耗更低、C1 深睡更深（C1 静置功耗低 `-29%`）**。
@@ -112,7 +112,7 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 
 ## 未完成 / 下一步（按顺序）
 
-**四大工程路线**：✅ #1 SLUB Sheaves Everywhere（Run #120）→ ✅ #2 原生 Rust Binder + Hans 桥接（Run #123）→ ✅ **#3 自研多场景 `sched_ext` 调度器 `chaos` v5.8 + 运行态 `chaos_runtime` v1.2** → ✅ **#4 Per-VMA 无锁扩展（Run #131 `954c9ad` 已闭环刷入，含 AK3）** → 🏁 统一重采 B1 VP + CS-PGO。
+**四大工程路线**：✅ #1 SLUB Sheaves Everywhere（Run #120）→ ✅ #2 原生 Rust Binder + Hans 桥接（Run #123）→ ✅ **#3 自研多场景 `sched_ext` 调度器 `chaos` v5.8 + 运行态 `chaos_runtime` v1.3** → ✅ **#4 Per-VMA 无锁扩展（Run #131 `954c9ad` 已闭环刷入，含 AK3）** → 🏁 统一重采 B1 VP + CS-PGO。
 
 1. **`chaos` 后续收尾（无需重编内核）**：
    - 多日日常长跑验证（信息流/视频/相机/游戏/`s2idle`），核查 `msm_performance`/`game_opt`/`oplus_omrg`/用户态 `scaling_governor` 有无旁路写入；后续迭代 `chaos` 后同步重打 `BUILD_OUT=/home/lily/k618/chaos_build bash opt/chaos/ksu/build_ksu_zip.sh` 并更新手机 `/data/adb/modules/chaos_sched/`，另可评估清理旧轮询 `guard` 代码。

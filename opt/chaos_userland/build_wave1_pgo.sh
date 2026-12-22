@@ -93,7 +93,7 @@ build_one() {
   fi
 }
 
-LIBS=(libharfbuzz_ng.so libjpeg.so libexpat.so libpcre2.so liblz4.so libpng.so)
+LIBS=(libharfbuzz_ng.so libexpat.so libpcre2.so)
 
 echo "=== STAGE 1: BUILD PGO-INSTRUMENTED WAVE 1 LIBS ==="
 for lib in "${LIBS[@]}"; do

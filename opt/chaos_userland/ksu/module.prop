@@ -1,6 +1,6 @@
 id=chaos_userland
 name=Chaos Userland Oryon-1
-version=v1.0
-versionCode=100
+version=v1.1
+versionCode=110
 author=whats_up
-description=LLVM 22 -mcpu=oryon-1 Full-LTO + PGO + ExtTSP optimized daily-use native libraries for SM8750 (100% ABI-verified, zero-daemon KSU mount).
+description=LLVM 22 -mcpu=oryon-1 Full-LTO + IR-PGO + ExtTSP optimized daily-use native libraries (libsqlite, libharfbuzz_ng, libft2, libexpat, libpcre2; 100% ABI & cross-DSO verified, zero-daemon KSU mount).

@@ -17,6 +17,10 @@ count=0
 shopt -s nullglob
 for built in "$BUILT_DIR"/*.so; do
   name=$(basename "$built")
+  if [ "$name" = "libpng.so" ]; then
+    echo "[pkg] ERROR: libpng.so is forbidden (static copy inside libandroidfw.so)" >&2
+    exit 1
+  fi
   stock="$STOCK_DIR/$name"
   if [ ! -f "$stock" ]; then
     echo "[pkg] ERROR: missing stock reference for $name ($stock)" >&2

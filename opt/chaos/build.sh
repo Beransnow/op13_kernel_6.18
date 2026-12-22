@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Cross-compile chaos (fully static arm64 binary) using LLVM 22, bpftool,
-# the kernel's own BTF (vmlinux.unstripped), and in-tree tools/lib/bpf.
+# Cross-compile chaos (C BPF CO-RE + zero-dep Rust static arm64 userspace).
 set -euo pipefail
 
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -47,21 +46,38 @@ echo "[chaos] building BPF object (arm64 CO-RE)..."
 	-I"$COMMON/tools/sched_ext/include" \
 	-c "$DIR/chaos.bpf.c" -o "$OUT/chaos.bpf.o"
 
+# Guard: zero BPF-to-BPF subprogs (.text == 0) to avoid ARM64 PAC JIT Oops
+TEXT_SZ=$(/usr/lib/llvm-22/bin/llvm-readelf -S "$OUT/chaos.bpf.o" | awk '$2==".text"{print $6}')
+if [ -n "${TEXT_SZ:-}" ] && [ "$TEXT_SZ" != "00000000" ] && [ "$TEXT_SZ" != "0000000000000000" ]; then
+	echo "[chaos] ERROR: chaos.bpf.o .text=$TEXT_SZ != 0 (ARM64 PAC redline)" >&2
+	exit 1
+fi
+
 "$BPFTOOL" gen skeleton "$OUT/chaos.bpf.o" > "$OUT/chaos.skel.h"
+
+echo "[chaos] building C libbpf/skel FFI shim..."
+"$CLANG" --target=aarch64-linux-gnu -O2 -Wall -Wextra -Wno-sign-compare \
+	-ffunction-sections -fdata-sections \
+	-I"$OUT" -I"$DIR" \
+	-I"$OUT/libbpf-install/usr/include" \
+	-I"$COMMON/tools/sched_ext/include" \
+	-I"$COMMON/tools/include/uapi" \
+	-c "$DIR/bpf_shim.c" -o "$OUT/bpf_shim.o"
+
+echo "[chaos] building Rust userspace (aarch64-unknown-linux-gnu, oryon-1)..."
+(cd "$DIR" && cargo build --release --target aarch64-unknown-linux-gnu)
+RUST_LIB="$DIR/target/aarch64-unknown-linux-gnu/release/libchaos_rs.a"
 
 echo "[chaos] linking static arm64 loader..."
 SYSROOT_LIB=${SYSROOT_LIB:-/home/dev/k618/arm64-sysroot/lib}
 EXTRA_LFLAGS=()
 [ -d "$SYSROOT_LIB" ] && EXTRA_LFLAGS+=(-L"$SYSROOT_LIB")
-"$CLANG" --target=aarch64-linux-gnu -O2 -Wall -Wextra -Wno-sign-compare \
-	-I"$OUT" -I"$DIR" \
-	-I"$OUT/libbpf-install/usr/include" \
-	-I"$COMMON/tools/sched_ext/include" \
-	-I"$COMMON/tools/include/uapi" \
+"$CLANG" --target=aarch64-linux-gnu -O2 -Wl,--gc-sections \
 	"${EXTRA_LFLAGS[@]}" \
-	"$DIR/chaos.c" "$OUT/libbpf/libbpf.a" \
-	-lelf -lz -lzstd -static -o "$OUT/chaos"
+	"$OUT/bpf_shim.o" "$RUST_LIB" "$OUT/libbpf/libbpf.a" \
+	-lelf -lz -lzstd -lpthread -ldl -lm -static -o "$OUT/chaos"
 
 /usr/lib/llvm-22/bin/llvm-strip --strip-all "$OUT/chaos"
 ls -lh "$OUT/chaos"
+sha256sum "$OUT/chaos"
 echo "[chaos] OK: $OUT/chaos"

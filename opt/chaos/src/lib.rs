@@ -1,0 +1,691 @@
+mod abi;
+mod sysfs;
+mod topo;
+
+use std::ffi::{c_void, CStr, CString};
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+use std::ptr;
+use std::thread;
+use std::time::Duration;
+
+use abi::{
+    chaos_ffi_attach_binder, chaos_ffi_attach_gpu, chaos_ffi_attach_ops, chaos_ffi_attach_pmu,
+    chaos_ffi_destroy, chaos_ffi_link_destroy, chaos_ffi_link_pin, chaos_ffi_map_lookup,
+    chaos_ffi_map_update, chaos_ffi_num_possible_cpus, chaos_ffi_obj_get, chaos_ffi_open_load,
+    chaos_ffi_pin_core_maps, chaos_ffi_read_states, chaos_ffi_seed_cfg, chaos_ffi_update_pmu_cpu,
+    close, dup2, fork, get_profile_preset, kill, nice, open, open_pmu_event, profile_name,
+    reset_and_install_signals, setsid, stop_requested, ChaosBinderState, ChaosCfg, ChaosGpuState,
+    ChaosPmuState, ChaosStats, ALL_PIN_FILES, CHAOS_NR_CPUS, CHAOS_PIN_BINDER, CHAOS_PIN_CFG,
+    CHAOS_PIN_DIR, CHAOS_PIN_GPU, CHAOS_PIN_LINK, CHAOS_PIN_PMU, CHAOS_PIN_STATS, O_RDWR,
+    PERF_TYPE_RAW, PRESET_AUTO, PROFILE_CUSTOM, SIGTERM, STAT_DVFS_RATELIMIT, STAT_DVFS_SET,
+    STAT_DVFS_SKIP, STAT_LAT_GE8M, STAT_LAT_LT200, STAT_LAT_LT2M, STAT_LAT_LT50, STAT_LAT_LT500,
+    STAT_LAT_LT8M, STAT_NAMES, STAT_NR, STAT_TIER0, STAT_TIER1, STAT_TIER2, STAT_TIER3, TUNE_TABLE,
+};
+use sysfs::{
+    enforce_conflicts_once, ensure_state_dirs, isolate_oppo_conflicts, kernel_has_native_chaos_gate,
+    read_guard_pid, read_sysfs, read_u64_sysfs, restore_oppo_conflicts, restore_walt_bug_original,
+    save_walt_bug_original, select_target_governor, wait_sched_ext_disabled, write_guard_status,
+    write_sysfs, write_text_file, CHAOS_GOV_P0_PATH, CHAOS_GOV_P6_PATH, CHAOS_GUARD_PID,
+    CHAOS_GUARD_STATUS, CHAOS_WALT_BUG_PATH, CONFLICT_KNOBS,
+};
+use topo::detect_soc_topology;
+
+fn setup_pmu_events(skel: *mut c_void) -> i32 {
+    let pmu_type = read_u64_sysfs("/sys/bus/event_source/devices/armv8_pmuv3/type")
+        .map_or(PERF_TYPE_RAW, |v| v as u32);
+    let mut ready = 0;
+
+    for cpu in 0..CHAOS_NR_CPUS {
+        let fd_c = open_pmu_event(cpu as i32, pmu_type, 0x0011);
+        let fd_i = open_pmu_event(cpu as i32, pmu_type, 0x0008);
+        let fd_s = open_pmu_event(cpu as i32, pmu_type, 0x4005);
+        if fd_c < 0 || fd_i < 0 || fd_s < 0 {
+            if cpu == 0 {
+                let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                eprintln!(
+                    "chaos: pmu open cpu0 (type={pmu_type}) failed: cyc={fd_c} inst={fd_i} stall={fd_s} errno={err}"
+                );
+            }
+        } else if unsafe { chaos_ffi_update_pmu_cpu(skel, cpu as u32, fd_c, fd_i, fd_s) } == 0 {
+            ready += 1;
+        } else if cpu == 0 {
+            let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            eprintln!("chaos: pmu map update cpu0 failed: errno={err}");
+        }
+        unsafe {
+            if fd_c >= 0 { close(fd_c); }
+            if fd_i >= 0 { close(fd_i); }
+            if fd_s >= 0 { close(fd_s); }
+        }
+    }
+    ready
+}
+
+fn bpf_obj_get_path(path: &str) -> i32 {
+    let Ok(c) = CString::new(path) else { return -1 };
+    unsafe { chaos_ffi_obj_get(c.as_ptr() as *const u8) }
+}
+
+fn cmd_start(prof_arg: Option<&str>, force_legacy: bool) -> i32 {
+    let init_cfg = match prof_arg {
+        Some(name) => match get_profile_preset(name) {
+            Some(c) => c,
+            None => {
+                eprintln!("chaos: unknown profile '{name}' (expected auto|balanced|performance|powersave)");
+                return 1;
+            }
+        },
+        None => PRESET_AUTO,
+    };
+
+    if Path::new(CHAOS_PIN_LINK).exists() {
+        eprintln!("chaos: already pinned at {CHAOS_PIN_LINK} (run 'stop' first)");
+        return 1;
+    }
+    if let Err(e) = fs::create_dir(CHAOS_PIN_DIR) {
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            eprintln!("chaos: mkdir {CHAOS_PIN_DIR}: {e}");
+            return 1;
+        }
+    }
+    if let Err(msg) = save_walt_bug_original() {
+        eprintln!("{msg}");
+        let _ = fs::remove_dir(CHAOS_PIN_DIR);
+        return 1;
+    }
+    if let Err(e) = write_sysfs(CHAOS_WALT_BUG_PATH, "0") {
+        eprintln!("chaos: write {CHAOS_WALT_BUG_PATH}=0 failed: {e}");
+        restore_walt_bug_original();
+        let _ = fs::remove_dir(CHAOS_PIN_DIR);
+        return 1;
+    }
+
+    let topo = detect_soc_topology();
+    let mut err_code = 0i32;
+    let skel = unsafe { chaos_ffi_open_load(&topo, &mut err_code) };
+    if skel.is_null() {
+        eprintln!("chaos: failed to open/load BPF skeleton: {}", io::Error::from_raw_os_error(err_code));
+        restore_walt_bug_original();
+        let _ = fs::remove_dir(CHAOS_PIN_DIR);
+        return 1;
+    }
+
+    let rc = unsafe { chaos_ffi_seed_cfg(skel, &init_cfg) };
+    if rc != 0 {
+        eprintln!("chaos: seed cfg map failed: {}", io::Error::from_raw_os_error(-rc));
+        unsafe { chaos_ffi_destroy(skel) };
+        restore_walt_bug_original();
+        let _ = fs::remove_dir(CHAOS_PIN_DIR);
+        return 1;
+    }
+
+    let native_gate = !force_legacy && kernel_has_native_chaos_gate();
+    let (gov, touched_knobs) = isolate_oppo_conflicts(native_gate);
+
+    let link = unsafe { chaos_ffi_attach_ops(skel) };
+    if link.is_null() {
+        eprintln!("chaos: attach_struct_ops failed: {}", io::Error::last_os_error());
+        restore_oppo_conflicts();
+        restore_walt_bug_original();
+        unsafe { chaos_ffi_destroy(skel) };
+        let _ = fs::remove_dir(CHAOS_PIN_DIR);
+        return 1;
+    }
+
+    let pin_c = CString::new(CHAOS_PIN_LINK).unwrap();
+    let pin_rc = unsafe { chaos_ffi_link_pin(link, pin_c.as_ptr() as *const u8) };
+    if pin_rc != 0 {
+        eprintln!("chaos: pin link {CHAOS_PIN_LINK} failed: {}", io::Error::from_raw_os_error(-pin_rc));
+        unsafe { chaos_ffi_link_destroy(link) };
+        wait_sched_ext_disabled();
+        restore_oppo_conflicts();
+        restore_walt_bug_original();
+        unsafe { chaos_ffi_destroy(skel) };
+        let _ = fs::remove_dir(CHAOS_PIN_DIR);
+        return 1;
+    }
+
+    unsafe { chaos_ffi_pin_core_maps(skel) };
+
+    let mut gpu_links = [ptr::null_mut::<c_void>(); 6];
+    let kgsl_tp = unsafe { chaos_ffi_attach_gpu(skel, gpu_links.as_mut_ptr(), true) };
+    for l in gpu_links {
+        unsafe { chaos_ffi_link_destroy(l) };
+    }
+
+    let mut binder_links = [ptr::null_mut::<c_void>(); 4];
+    let binder_tp = unsafe { chaos_ffi_attach_binder(skel, binder_links.as_mut_ptr(), true) };
+    for l in binder_links {
+        unsafe { chaos_ffi_link_destroy(l) };
+    }
+
+    let pmu_cpus = setup_pmu_events(skel);
+    if pmu_cpus > 0 {
+        let plink = unsafe { chaos_ffi_attach_pmu(skel, true) };
+        unsafe { chaos_ffi_link_destroy(plink) };
+    }
+    let _ = fs::remove_file("/sys/fs/bpf/chaos/timer");
+
+    unsafe {
+        chaos_ffi_link_destroy(link);
+        chaos_ffi_destroy(skel);
+    }
+
+    let state = read_sysfs("/sys/kernel/sched_ext/state").unwrap_or_else(|_| "unknown".into());
+    println!(
+        "chaos: started (state={state}, mode={}, profile={}, pinned={CHAOS_PIN_LINK}, gov={gov}, knobs={touched_knobs}, kgsl_tp={kgsl_tp}/6, binder_tp={binder_tp}/4, pmu_cpus={pmu_cpus}/8, topo=c0:0x{:x}({},fmin={}) c1:0x{:x}({},fmin={}), lb_enable=untouched, panic_on_walt_bug=0)",
+        if native_gate { "native-gated" } else { "legacy-isolated" },
+        profile_name(init_cfg.profile_id),
+        topo.c0_mask, topo.c0_cap, topo.c0_fmin_perf,
+        topo.c1_mask, topo.c1_cap, topo.c1_fmin_perf,
+    );
+    if state == "enabled" { 0 } else { 1 }
+}
+
+fn cmd_verify() -> i32 {
+    let topo = detect_soc_topology();
+    let mut err_code = 0i32;
+    let skel = unsafe { chaos_ffi_open_load(&topo, &mut err_code) };
+    if skel.is_null() {
+        eprintln!("chaos verify: bpf load failed: {}", io::Error::from_raw_os_error(err_code));
+        return 1;
+    }
+
+    let mut gpu_links = [ptr::null_mut::<c_void>(); 6];
+    let mut binder_links = [ptr::null_mut::<c_void>(); 4];
+    let kgsl_tp = unsafe { chaos_ffi_attach_gpu(skel, gpu_links.as_mut_ptr(), false) };
+    let binder_tp = unsafe { chaos_ffi_attach_binder(skel, binder_links.as_mut_ptr(), false) };
+    let pmu_cpus = setup_pmu_events(skel);
+    let plink = if pmu_cpus > 0 {
+        unsafe { chaos_ffi_attach_pmu(skel, false) }
+    } else {
+        ptr::null_mut()
+    };
+
+    thread::sleep(Duration::from_millis(1500));
+
+    let mut gs = ChaosGpuState::default();
+    let mut ps = ChaosPmuState::default();
+    let mut bs = ChaosBinderState::default();
+    unsafe {
+        chaos_ffi_read_states(skel, &mut gs, &mut ps, &mut bs);
+        chaos_ffi_link_destroy(plink);
+        for l in binder_links { chaos_ffi_link_destroy(l); }
+        for l in gpu_links { chaos_ffi_link_destroy(l); }
+        chaos_ffi_destroy(skel);
+    }
+
+    println!(
+        "chaos verify: OK (bpf_load=0 kgsl_tp={kgsl_tp}/6 binder_tp={binder_tp}/4 binder_sync={} binder_hops={} binder_bg={} binder_sel={} binder_recv={} pmu_cpus={pmu_cpus}/8 pmu_samples={} avg_ipc={:.2} avg_mem={}% gpu_busy={}% gpu_submits={} gpu_samples={})",
+        bs.sync_txns, bs.chain_hops, bs.async_bg_txns, bs.sel_hits, bs.recv_hits,
+        ps.samples, ps.avg_ipc_x100 as f64 / 100.0, ps.avg_mem_pct,
+        gs.busy_pct, gs.submit_cnt, gs.busy_samples
+    );
+    if kgsl_tp == 6 && binder_tp == 4 && pmu_cpus == 8 && ps.samples > 0 { 0 } else { 1 }
+}
+
+fn stop_internal(quiet: bool) -> i32 {
+    for p in ALL_PIN_FILES {
+        let _ = fs::remove_file(p);
+    }
+    let _ = fs::remove_dir(CHAOS_PIN_DIR);
+
+    if !wait_sched_ext_disabled() {
+        eprintln!("chaos: stop aborted: sched_ext was not disabled; conflict nodes left untouched");
+        return 1;
+    }
+
+    thread::sleep(Duration::from_millis(50));
+    let restored = restore_oppo_conflicts();
+    restore_walt_bug_original();
+    let _ = fs::remove_file(CHAOS_GUARD_PID);
+    let _ = fs::remove_file(CHAOS_GUARD_STATUS);
+
+    let state = read_sysfs("/sys/kernel/sched_ext/state").unwrap_or_else(|_| "unknown".into());
+    if !quiet {
+        println!("chaos: stopped (state={state}, restored {restored} knobs + panic_on_walt_bug, lb_enable=untouched)");
+    }
+    0
+}
+
+fn cmd_stop() -> i32 {
+    if let Some(gpid) = read_guard_pid() {
+        unsafe { kill(gpid, SIGTERM) };
+        for _ in 0..60 {
+            if unsafe { kill(gpid, 0) } != 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if !Path::new(CHAOS_PIN_LINK).exists() && read_guard_pid().is_none() {
+            if read_sysfs("/sys/kernel/sched_ext/state").is_ok_and(|s| s == "disabled") {
+                println!("chaos: stopped (guard pid={gpid} exited cleanly, state=disabled)");
+                return 0;
+            }
+        }
+    }
+    stop_internal(false)
+}
+
+fn cmd_guard(args: &[String]) -> i32 {
+    let mut daemonize = false;
+    let mut prof_arg: Option<&str> = None;
+    for a in args {
+        if a == "--daemon" || a == "-d" {
+            daemonize = true;
+        } else if prof_arg.is_none() {
+            prof_arg = Some(a.as_str());
+        }
+    }
+
+    if read_guard_pid().is_some() {
+        eprintln!("chaos: guard already running (run 'chaos stop' first)");
+        return 1;
+    }
+    if !Path::new(CHAOS_PIN_LINK).exists() && cmd_start(prof_arg, false) != 0 {
+        return 1;
+    }
+
+    if daemonize {
+        let pid = unsafe { fork() };
+        if pid < 0 {
+            eprintln!("chaos: fork: {}", io::Error::last_os_error());
+            return 1;
+        }
+        if pid > 0 {
+            println!("chaos: guard daemon launched (pid={pid})");
+            return 0;
+        }
+        unsafe {
+            setsid();
+            let devnull = open(b"/dev/null\0".as_ptr(), O_RDWR);
+            if devnull >= 0 {
+                dup2(devnull, 0);
+                dup2(devnull, 1);
+                dup2(devnull, 2);
+                if devnull > 2 {
+                    close(devnull);
+                }
+            }
+        }
+    }
+
+    ensure_state_dirs();
+    let _ = write_text_file(CHAOS_GUARD_PID, &format!("{}\n", std::process::id()));
+    unsafe { nice(19) };
+    reset_and_install_signals();
+
+    let gov = select_target_governor();
+    let gov_only = kernel_has_native_chaos_gate();
+    let mut per_knob = vec![0u64; CONFLICT_KNOBS.len()];
+    let mut total_fixes = 0u64;
+    let mut fast_cycles = 5;
+
+    write_guard_status(0, &per_knob);
+
+    while !stop_requested() {
+        if read_sysfs("/sys/kernel/sched_ext/state").is_ok_and(|s| s != "enabled") {
+            stop_internal(true);
+            return 0;
+        }
+        let fixed = enforce_conflicts_once(gov, gov_only, &mut per_knob);
+        if fixed > 0 {
+            total_fixes += fixed;
+            fast_cycles = 5;
+            write_guard_status(total_fixes, &per_knob);
+        }
+        if fast_cycles > 0 {
+            fast_cycles -= 1;
+            thread::sleep(Duration::from_millis(300));
+        } else {
+            thread::sleep(Duration::from_millis(1500));
+        }
+    }
+
+    stop_internal(daemonize)
+}
+
+fn cmd_profile(prof_arg: &str) -> i32 {
+    let Some(next_cfg) = get_profile_preset(prof_arg) else {
+        eprintln!("chaos: unknown profile '{prof_arg}' (expected auto|balanced|performance|powersave)");
+        return 1;
+    };
+    let fd = bpf_obj_get_path(CHAOS_PIN_CFG);
+    if fd < 0 {
+        eprintln!("chaos: cannot open {CHAOS_PIN_CFG} ({}) — is chaos started?", io::Error::last_os_error());
+        return 1;
+    }
+    let zero = 0u32;
+    let rc = unsafe {
+        chaos_ffi_map_update(fd, &zero as *const u32 as *const c_void, &next_cfg as *const ChaosCfg as *const c_void)
+    };
+    unsafe { close(fd) };
+    if rc != 0 {
+        eprintln!("chaos: update cfg failed: {}", io::Error::last_os_error());
+        return 1;
+    }
+    println!("chaos: profile switched live -> {}", profile_name(next_cfg.profile_id));
+    0
+}
+
+fn apply_tune_pairs(cur: &mut ChaosCfg, pairs: &[String]) -> Result<(), String> {
+    for pair in pairs {
+        let Some((k, v_str)) = pair.split_once('=') else {
+            return Err(format!("chaos: invalid pair '{pair}' (expected key=val)"));
+        };
+        if k.is_empty() || v_str.is_empty() {
+            return Err(format!("chaos: invalid pair '{pair}' (expected key=val)"));
+        }
+        let v: u32 = v_str
+            .parse()
+            .map_err(|_| format!("chaos: invalid numeric value in '{pair}'"))?;
+        let Some(desc) = TUNE_TABLE.iter().find(|d| d.name == k) else {
+            return Err(format!("chaos: unknown tunable '{k}' (run 'chaos config' to list)"));
+        };
+        if v < desc.min_val || v > desc.max_val {
+            return Err(format!(
+                "chaos: {}={v} out of range [{}..{}]",
+                desc.name, desc.min_val, desc.max_val
+            ));
+        }
+        (desc.set)(cur, v);
+    }
+    cur.profile_id = PROFILE_CUSTOM;
+    Ok(())
+}
+
+fn cmd_tune(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("usage: chaos tune <key=val> [key2=val2 ...]");
+        return 1;
+    }
+    let fd = bpf_obj_get_path(CHAOS_PIN_CFG);
+    if fd < 0 {
+        eprintln!("chaos: cannot open {CHAOS_PIN_CFG} ({}) — is chaos started?", io::Error::last_os_error());
+        return 1;
+    }
+    let zero = 0u32;
+    let mut cur = ChaosCfg::default();
+    if unsafe { chaos_ffi_map_lookup(fd, &zero as *const u32 as *const c_void, &mut cur as *mut ChaosCfg as *mut c_void) } != 0 {
+        eprintln!("chaos: read cfg failed: {}", io::Error::last_os_error());
+        unsafe { close(fd) };
+        return 1;
+    }
+    if let Err(msg) = apply_tune_pairs(&mut cur, args) {
+        eprintln!("{msg}");
+        unsafe { close(fd) };
+        return 1;
+    }
+    if unsafe { chaos_ffi_map_update(fd, &zero as *const u32 as *const c_void, &cur as *const ChaosCfg as *const c_void) } != 0 {
+        eprintln!("chaos: update cfg failed: {}", io::Error::last_os_error());
+        unsafe { close(fd) };
+        return 1;
+    }
+    unsafe { close(fd) };
+    println!("chaos: live tune applied (profile=custom)");
+    for a in args {
+        println!("  {a}");
+    }
+    0
+}
+
+fn cmd_config() -> i32 {
+    let fd = bpf_obj_get_path(CHAOS_PIN_CFG);
+    if fd < 0 {
+        eprintln!("chaos: cannot open {CHAOS_PIN_CFG} ({}) — is chaos started?", io::Error::last_os_error());
+        return 1;
+    }
+    let zero = 0u32;
+    let mut cur = ChaosCfg::default();
+    let rc = unsafe {
+        chaos_ffi_map_lookup(fd, &zero as *const u32 as *const c_void, &mut cur as *mut ChaosCfg as *mut c_void)
+    };
+    unsafe { close(fd) };
+    if rc != 0 {
+        eprintln!("chaos: read cfg failed: {}", io::Error::last_os_error());
+        return 1;
+    }
+    println!("profile={} ({})", profile_name(cur.profile_id), cur.profile_id);
+    for d in TUNE_TABLE {
+        println!("  {:<20} = {}  [{}..{}]", d.name, (d.get)(&cur), d.min_val, d.max_val);
+    }
+    0
+}
+
+fn cmd_status() -> i32 {
+    let r = |p: &str, d: &str| read_sysfs(p).unwrap_or_else(|_| d.to_owned());
+    let state = r("/sys/kernel/sched_ext/state", "unknown");
+    let ops = r("/sys/kernel/sched_ext/root/ops", "?");
+    let rej = r("/sys/kernel/sched_ext/nr_rejected", "?");
+    let gov0 = r(CHAOS_GOV_P0_PATH, "?");
+    let gov6 = r(CHAOS_GOV_P6_PATH, "?");
+    let cc0 = r("/sys/devices/system/cpu/cpu0/core_ctl/enable", "?");
+    let cc6 = r("/sys/devices/system/cpu/cpu6/core_ctl/enable", "?");
+    let cb = r("/sys/module/cpufreq_bouncing/parameters/enable", "?");
+    let sa = r("/proc/oplus_scheduler/sched_assist/sched_assist_enabled", "?");
+    let sg = r("/proc/oplus_scheduler/sched_assist/sched_group_enabled", "?");
+    let fb = r("/proc/sys/fbg/frame_boost_enabled", "?");
+    let ib = r("/proc/sys/walt/input_boost/input_boost_ms", "?");
+    let lb = r("/proc/oplus_scheduler/sched_assist/lb_enable", "?");
+
+    let mut prof = "-";
+    let cfd = bpf_obj_get_path(CHAOS_PIN_CFG);
+    if cfd >= 0 {
+        let zero = 0u32;
+        let mut cur = ChaosCfg::default();
+        if unsafe { chaos_ffi_map_lookup(cfd, &zero as *const u32 as *const c_void, &mut cur as *mut ChaosCfg as *mut c_void) } == 0 {
+            prof = profile_name(cur.profile_id);
+        }
+        unsafe { close(cfd) };
+    }
+
+    let native_gate = kernel_has_native_chaos_gate();
+    let pinned = i32::from(Path::new(CHAOS_PIN_LINK).exists());
+    println!(
+        "state={state} ops={ops} mode={} sensor_bridge={} profile={prof} nr_rejected={rej} pinned={pinned} gov={gov0}/{gov6} core_ctl={cc0}/{cc6} bouncing={cb} sa={sa} sg={sg} fb={fb} ib={ib}ms lb={lb}",
+        if native_gate { "native-gated" } else { "legacy-isolated" },
+        if native_gate { "yes" } else { "no" },
+    );
+
+    if read_guard_pid().is_some() {
+        let gstat = read_sysfs(CHAOS_GUARD_STATUS).unwrap_or_default();
+        println!("guard=running {}", if gstat.is_empty() { "(initializing)" } else { &gstat });
+    } else {
+        println!("guard=stopped");
+    }
+
+    let zero = 0u32;
+    let gfd = bpf_obj_get_path(CHAOS_PIN_GPU);
+    if gfd >= 0 {
+        let mut gs = ChaosGpuState::default();
+        if unsafe { chaos_ffi_map_lookup(gfd, &zero as *const u32 as *const c_void, &mut gs as *mut ChaosGpuState as *mut c_void) } == 0 {
+            println!(
+                "gpu=on freq={}MHz busy={}% ewma={} therm_cap={}MHz waiters={} submits={} waits={} samples={}",
+                gs.freq_mhz, gs.busy_pct, gs.util_ewma, gs.therm_max_mhz,
+                gs.active_waiters, gs.submit_cnt, gs.wait_cnt, gs.busy_samples
+            );
+        }
+        unsafe { close(gfd) };
+    }
+
+    let pfd = bpf_obj_get_path(CHAOS_PIN_PMU);
+    if pfd >= 0 {
+        let mut ps = ChaosPmuState::default();
+        if unsafe { chaos_ffi_map_lookup(pfd, &zero as *const u32 as *const c_void, &mut ps as *mut ChaosPmuState as *mut c_void) } == 0 {
+            println!(
+                "pmu=on samples={} avg_ipc={:.2} avg_mem_stall={}% memwall={} compute={}",
+                ps.samples, ps.avg_ipc_x100 as f64 / 100.0, ps.avg_mem_pct,
+                ps.memwall_hits, ps.compute_hits
+            );
+        }
+        unsafe { close(pfd) };
+    }
+
+    let bfd = bpf_obj_get_path(CHAOS_PIN_BINDER);
+    if bfd >= 0 {
+        let mut bs = ChaosBinderState::default();
+        if unsafe { chaos_ffi_map_lookup(bfd, &zero as *const u32 as *const c_void, &mut bs as *mut ChaosBinderState as *mut c_void) } == 0 {
+            println!(
+                "binder=on sync={} hops={} async_bg={} sel={} recv={}",
+                bs.sync_txns, bs.chain_hops, bs.async_bg_txns, bs.sel_hits, bs.recv_hits
+            );
+        }
+        unsafe { close(bfd) };
+    }
+
+    let fd = bpf_obj_get_path(CHAOS_PIN_STATS);
+    if fd < 0 {
+        return 0;
+    }
+
+    let ncpus = match unsafe { chaos_ffi_num_possible_cpus() } {
+        n if n > 0 && n <= 64 => n as usize,
+        _ => CHAOS_NR_CPUS,
+    };
+    let mut percpu = vec![ChaosStats::default(); ncpus];
+    let mut sums = [0u64; STAT_NR];
+    if unsafe { chaos_ffi_map_lookup(fd, &zero as *const u32 as *const c_void, percpu.as_mut_ptr() as *mut c_void) } == 0 {
+        for i in 0..STAT_NR {
+            let sum: u64 = percpu.iter().map(|c| c.cnt[i]).sum();
+            sums[i] = sum;
+            println!("  {:<22} {sum}", STAT_NAMES[i]);
+        }
+    }
+    unsafe { close(fd) };
+
+    let t_tot = sums[STAT_TIER0] + sums[STAT_TIER1] + sums[STAT_TIER2] + sums[STAT_TIER3];
+    if t_tot > 0 {
+        let pct = |v: u64| 100.0 * v as f64 / t_tot as f64;
+        println!(
+            "  tier_share             T0={:.1}% T1={:.1}% T2={:.1}% T3={:.1}%",
+            pct(sums[STAT_TIER0]), pct(sums[STAT_TIER1]), pct(sums[STAT_TIER2]), pct(sums[STAT_TIER3])
+        );
+    }
+
+    let d_tot = sums[STAT_DVFS_SET] + sums[STAT_DVFS_SKIP] + sums[STAT_DVFS_RATELIMIT];
+    if d_tot > 0 {
+        let pct = |v: u64| 100.0 * v as f64 / d_tot as f64;
+        println!(
+            "  dvfs_saved             {:.1}% (deadband={:.1}% ratelimit={:.1}%)",
+            pct(sums[STAT_DVFS_SKIP] + sums[STAT_DVFS_RATELIMIT]),
+            pct(sums[STAT_DVFS_SKIP]),
+            pct(sums[STAT_DVFS_RATELIMIT])
+        );
+    }
+
+    let bvals = [
+        sums[STAT_LAT_LT50], sums[STAT_LAT_LT200], sums[STAT_LAT_LT500],
+        sums[STAT_LAT_LT2M], sums[STAT_LAT_LT8M], sums[STAT_LAT_GE8M],
+    ];
+    let l_tot: u64 = bvals.iter().sum();
+    if l_tot > 0 {
+        const BLABELS: [&str; 6] = ["<50us", "<200us", "<500us", "<2ms", "<8ms", ">=8ms"];
+        let mut acc = 0u64;
+        let (mut p50, mut p95, mut p99) = ("-", "-", "-");
+        for (val, &lbl) in bvals.iter().zip(BLABELS.iter()) {
+            acc += *val;
+            let pct = 100.0 * acc as f64 / l_tot as f64;
+            if p50 == "-" && pct >= 50.0 { p50 = lbl; }
+            if p95 == "-" && pct >= 95.0 { p95 = lbl; }
+            if p99 == "-" && pct >= 99.0 { p99 = lbl; }
+        }
+        println!("  t0_wakeup_lat          n={l_tot} P50={p50} P95={p95} P99={p99}");
+    }
+    0
+}
+
+fn usage() {
+    let _ = writeln!(
+        io::stderr(),
+        "usage:\n\
+         \x20 chaos start [auto|balanced|performance|powersave] [--legacy]\n\
+         \x20 chaos guard [--daemon] [auto|balanced|performance|powersave]\n\
+         \x20 chaos stop\n\
+         \x20 chaos verify\n\
+         \x20 chaos status | stats\n\
+         \x20 chaos config\n\
+         \x20 chaos profile <auto|balanced|performance|powersave>\n\
+         \x20 chaos tune <key=val> [key2=val2 ...]"
+    );
+}
+
+#[no_mangle]
+pub extern "C" fn chaos_rust_main(argc: i32, argv: *const *const u8) -> i32 {
+    let mut args = Vec::with_capacity(argc.max(0) as usize);
+    for i in 0..argc.max(0) as usize {
+        let ptr = unsafe { *argv.add(i) };
+        if ptr.is_null() {
+            continue;
+        }
+        let s = unsafe { CStr::from_ptr(ptr as *const std::ffi::c_char) };
+        args.push(s.to_string_lossy().into_owned());
+    }
+
+    if args.len() < 2 {
+        usage();
+        return 1;
+    }
+    match args[1].as_str() {
+        "start" => {
+            let mut prof: Option<&str> = None;
+            let mut legacy = false;
+            for a in &args[2..] {
+                if a == "--legacy" {
+                    legacy = true;
+                } else if prof.is_none() {
+                    prof = Some(a.as_str());
+                }
+            }
+            cmd_start(prof, legacy)
+        }
+        "guard" => cmd_guard(&args[2..]),
+        "stop" => cmd_stop(),
+        "verify" => cmd_verify(),
+        "status" | "stats" => cmd_status(),
+        "config" => cmd_config(),
+        "profile" => {
+            if args.len() < 3 {
+                eprintln!("usage: chaos profile <auto|balanced|performance|powersave>");
+                return 1;
+            }
+            cmd_profile(&args[2])
+        }
+        "tune" => cmd_tune(&args[2..]),
+        other => {
+            eprintln!("chaos: unknown command '{other}'");
+            usage();
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_presets_and_tune_validation() {
+        let mut cfg = get_profile_preset("auto").unwrap();
+        assert_eq!(cfg.t3_uclamp_max, 384);
+        assert_eq!(cfg.headroom_pct, 106);
+
+        apply_tune_pairs(&mut cfg, &["headroom_pct=112".into(), "t3_uclamp_max=320".into()]).unwrap();
+        assert_eq!(cfg.profile_id, PROFILE_CUSTOM);
+        assert_eq!(cfg.headroom_pct, 112);
+        assert_eq!(cfg.t3_uclamp_max, 320);
+
+        assert!(apply_tune_pairs(&mut cfg, &["headroom_pct=999".into()]).is_err());
+        assert!(apply_tune_pairs(&mut cfg, &["nonexistent=1".into()]).is_err());
+    }
+
+    #[test]
+    fn test_normalize_and_cpulist() {
+        assert_eq!(sysfs::normalize_knob_val("enabled=3\n"), "3");
+        assert_eq!(sysfs::normalize_knob_val("0\t0  0\n"), "0 0 0");
+        assert!(topo::cpulist_contains("0-5", 3));
+        assert!(!topo::cpulist_contains("0-5", 6));
+        assert!(topo::cpulist_contains("6,7", 7));
+    }
+}

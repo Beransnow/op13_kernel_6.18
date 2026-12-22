@@ -1,0 +1,292 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+use std::sync::OnceLock;
+use std::thread;
+use std::time::Duration;
+
+use crate::abi::kill;
+
+pub const CHAOS_ORIG_DIR: &str = "/data/adb/chaos/orig";
+pub const CHAOS_GUARD_PID: &str = "/data/adb/chaos/guard.pid";
+pub const CHAOS_GUARD_STATUS: &str = "/data/adb/chaos/guard.status";
+pub const CHAOS_WALT_BUG_PATH: &str = "/proc/sys/walt/panic_on_walt_bug";
+pub const CHAOS_GOV_AVAIL_PATH: &str = "/sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors";
+pub const CHAOS_GOV_P0_PATH: &str = "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor";
+pub const CHAOS_GOV_P6_PATH: &str = "/sys/devices/system/cpu/cpufreq/policy6/scaling_governor";
+
+pub struct ConflictKnob {
+    pub tag: &'static str,
+    pub path: &'static str,
+    pub target: Option<&'static str>,
+    pub fallback_orig: &'static str,
+    pub drain_after: bool,
+    pub is_gov: bool,
+}
+
+pub const CONFLICT_KNOBS: &[ConflictKnob] = &[
+    ConflictKnob { tag: "sched_assist", path: "/proc/oplus_scheduler/sched_assist/sched_assist_enabled", target: Some("0"), fallback_orig: "3", drain_after: false, is_gov: false },
+    ConflictKnob { tag: "sched_ddl", path: "/proc/oplus_scheduler/sched_assist/sched_ddl_enabled", target: Some("0"), fallback_orig: "1", drain_after: false, is_gov: false },
+    ConflictKnob { tag: "sched_group", path: "/proc/oplus_scheduler/sched_assist/sched_group_enabled", target: Some("0"), fallback_orig: "3", drain_after: true, is_gov: false },
+    ConflictKnob { tag: "frame_boost", path: "/proc/sys/fbg/frame_boost_enabled", target: Some("0"), fallback_orig: "1", drain_after: false, is_gov: false },
+    ConflictKnob { tag: "frame_boost_stage", path: "/proc/sys/fbg/frame_boost_stage_enabled", target: Some("0"), fallback_orig: "1", drain_after: false, is_gov: false },
+    ConflictKnob { tag: "input_boost_ms", path: "/proc/sys/walt/input_boost/input_boost_ms", target: Some("0"), fallback_orig: "100", drain_after: false, is_gov: false },
+    ConflictKnob { tag: "input_boost_freq", path: "/proc/sys/walt/input_boost/input_boost_freq", target: Some("0 0 0 0 0 0 0 0"), fallback_orig: "748800 0 0 0 0 0 0 0", drain_after: false, is_gov: false },
+    ConflictKnob { tag: "core_ctl0", path: "/sys/devices/system/cpu/cpu0/core_ctl/enable", target: Some("0"), fallback_orig: "1", drain_after: false, is_gov: false },
+    ConflictKnob { tag: "core_ctl6", path: "/sys/devices/system/cpu/cpu6/core_ctl/enable", target: Some("0"), fallback_orig: "1", drain_after: false, is_gov: false },
+    ConflictKnob { tag: "bouncing", path: "/sys/module/cpufreq_bouncing/parameters/enable", target: Some("0"), fallback_orig: "1", drain_after: false, is_gov: false },
+    ConflictKnob { tag: "gov0", path: CHAOS_GOV_P0_PATH, target: None, fallback_orig: "walt", drain_after: false, is_gov: true },
+    ConflictKnob { tag: "gov6", path: CHAOS_GOV_P6_PATH, target: None, fallback_orig: "walt", drain_after: false, is_gov: true },
+    // Asymmetric cpufreq_chaos limits: C0 1000/3000us, C1 1500/0us (no C1 NOHZ latch)
+    ConflictKnob { tag: "chaos_up0", path: "/sys/devices/system/cpu/cpufreq/policy0/chaos/up_rate_limit_us", target: Some("1000"), fallback_orig: "500", drain_after: false, is_gov: true },
+    ConflictKnob { tag: "chaos_dn0", path: "/sys/devices/system/cpu/cpufreq/policy0/chaos/down_rate_limit_us", target: Some("3000"), fallback_orig: "4000", drain_after: false, is_gov: true },
+    ConflictKnob { tag: "chaos_up6", path: "/sys/devices/system/cpu/cpufreq/policy6/chaos/up_rate_limit_us", target: Some("1500"), fallback_orig: "500", drain_after: false, is_gov: true },
+    ConflictKnob { tag: "chaos_dn6", path: "/sys/devices/system/cpu/cpufreq/policy6/chaos/down_rate_limit_us", target: Some("0"), fallback_orig: "4000", drain_after: false, is_gov: true },
+];
+
+pub fn ensure_state_dirs() {
+    let _ = fs::create_dir_all(CHAOS_ORIG_DIR);
+}
+
+pub fn write_sysfs(path: &str, val: &str) -> io::Result<()> {
+    if let Ok(meta) = fs::metadata(path) {
+        let mode = meta.permissions().mode();
+        if (mode & 0o200) == 0 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode((mode & 0o777) | 0o200));
+        }
+    }
+    let f = match OpenOptions::new().write(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+            OpenOptions::new().write(true).open(path)?
+        }
+        Err(e) => return Err(e),
+    };
+    let mut f = f;
+    f.write_all(val.as_bytes())
+}
+
+pub fn read_sysfs(path: &str) -> io::Result<String> {
+    let s = fs::read_to_string(path)?;
+    Ok(s.trim_end_matches(['\n', '\r', ' ', '\t']).to_owned())
+}
+
+pub fn read_u64_sysfs(path: &str) -> Option<u64> {
+    read_sysfs(path).ok()?.trim().parse::<u64>().ok()
+}
+
+pub fn normalize_knob_val(raw: &str) -> String {
+    let s = raw.strip_prefix("enabled=").unwrap_or(raw);
+    let mut out = String::new();
+    for tok in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+pub fn write_text_file(path: &str, val: &str) -> io::Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(val.as_bytes())
+}
+
+pub fn has_word(haystack: &str, word: &str) -> bool {
+    haystack.split_whitespace().any(|w| w == word)
+}
+
+pub fn select_target_governor() -> &'static str {
+    if read_sysfs(CHAOS_GOV_AVAIL_PATH).is_ok_and(|avail| has_word(&avail, "chaos")) {
+        "chaos"
+    } else {
+        "schedutil"
+    }
+}
+
+fn orig_path(tag: &str) -> String {
+    format!("{CHAOS_ORIG_DIR}/{tag}")
+}
+
+pub fn save_walt_bug_original() -> Result<(), String> {
+    let orig = read_sysfs(CHAOS_WALT_BUG_PATH)
+        .map_err(|e| format!("chaos: read {CHAOS_WALT_BUG_PATH} failed: {e}"))?;
+    if orig.is_empty() {
+        return Err(format!("chaos: {CHAOS_WALT_BUG_PATH} is empty; refusing to disarm"));
+    }
+    ensure_state_dirs();
+    let bp = orig_path("panic_on_walt_bug");
+    write_text_file(&bp, &orig).map_err(|e| format!("chaos: write {bp} failed: {e}"))
+}
+
+pub fn restore_walt_bug_original() {
+    let bp = orig_path("panic_on_walt_bug");
+    if let Ok(orig) = read_sysfs(&bp) {
+        if !orig.is_empty() {
+            if let Err(e) = write_sysfs(CHAOS_WALT_BUG_PATH, &orig) {
+                eprintln!("chaos: restore {CHAOS_WALT_BUG_PATH} to '{orig}' failed: {e}");
+            }
+        }
+    }
+    let _ = fs::remove_file(&bp);
+}
+
+pub fn kernel_has_native_chaos_gate() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let Ok(f) = File::open("/proc/kallsyms") else { return false };
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            if line.ends_with(" chaos_vendor_task_hint_fn")
+                || line.contains(" chaos_vendor_task_hint_fn\t")
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn save_conflict_originals(gov_only: bool) {
+    ensure_state_dirs();
+    for k in CONFLICT_KNOBS {
+        if gov_only && !k.is_gov {
+            continue;
+        }
+        let bp = orig_path(k.tag);
+        if Path::new(&bp).exists() {
+            continue;
+        }
+        if let Ok(raw) = read_sysfs(k.path) {
+            let norm = normalize_knob_val(&raw);
+            if !norm.is_empty() {
+                let _ = write_text_file(&bp, &norm);
+            }
+        }
+    }
+}
+
+pub fn isolate_oppo_conflicts(gov_only: bool) -> (&'static str, usize) {
+    let gov = select_target_governor();
+    let mut touched = 0usize;
+    save_conflict_originals(gov_only);
+
+    for k in CONFLICT_KNOBS {
+        if gov_only && !k.is_gov {
+            continue;
+        }
+        let want = k.target.unwrap_or(gov);
+        if k.tag.starts_with("chaos_") {
+            if gov != "chaos" {
+                continue;
+            }
+            let bp = orig_path(k.tag);
+            if !Path::new(&bp).exists() {
+                if let Ok(raw) = read_sysfs(k.path) {
+                    let norm = normalize_knob_val(&raw);
+                    if !norm.is_empty() {
+                        let _ = write_text_file(&bp, &norm);
+                    }
+                }
+            }
+        }
+        let _ = write_sysfs(k.path, want);
+        touched += 1;
+        if k.drain_after {
+            thread::sleep(Duration::from_millis(80));
+        }
+    }
+    (gov, touched)
+}
+
+pub fn restore_oppo_conflicts() -> usize {
+    let gov_only = kernel_has_native_chaos_gate();
+    let mut restored = 0usize;
+
+    for k in CONFLICT_KNOBS.iter().rev() {
+        let bp = orig_path(k.tag);
+        let saved = read_sysfs(&bp).ok().filter(|s| !s.is_empty());
+        if gov_only && !k.is_gov && saved.is_none() {
+            continue;
+        }
+        let val = saved.as_deref().unwrap_or(k.fallback_orig);
+        let _ = write_sysfs(k.path, val);
+        let _ = fs::remove_file(&bp);
+        restored += 1;
+    }
+    restored
+}
+
+pub fn enforce_conflicts_once(gov: &str, gov_only: bool, per_knob: &mut [u64]) -> u64 {
+    let mut fixed = 0u64;
+    for (i, k) in CONFLICT_KNOBS.iter().enumerate() {
+        if gov_only && !k.is_gov {
+            continue;
+        }
+        if k.tag.starts_with("chaos_") && gov != "chaos" {
+            continue;
+        }
+        let want = k.target.unwrap_or(gov);
+        let Ok(raw) = read_sysfs(k.path) else { continue };
+        if normalize_knob_val(&raw) != want && write_sysfs(k.path, want).is_ok() {
+            per_knob[i] += 1;
+            fixed += 1;
+        }
+    }
+    fixed
+}
+
+pub fn write_guard_status(total: u64, per_knob: &[u64]) {
+    let mut buf = format!("pid={} fixes_total={total}", std::process::id());
+    for (i, &cnt) in per_knob.iter().enumerate() {
+        if cnt > 0 {
+            buf.push_str(&format!(" {}={cnt}", CONFLICT_KNOBS[i].tag));
+        }
+    }
+    buf.push('\n');
+    let _ = write_text_file(CHAOS_GUARD_STATUS, &buf);
+}
+
+pub fn read_guard_pid() -> Option<i32> {
+    let s = read_sysfs(CHAOS_GUARD_PID).ok()?;
+    let pid: i32 = s.trim().parse().ok()?;
+    if pid <= 1 {
+        return None;
+    }
+    if unsafe { kill(pid, 0) } != 0 {
+        let _ = fs::remove_file(CHAOS_GUARD_PID);
+        return None;
+    }
+    Some(pid)
+}
+
+pub fn wait_sched_ext_disabled() -> bool {
+    let mut last_state = String::from("unknown");
+    let mut last_err: Option<io::Error> = None;
+
+    for _ in 0..250 {
+        match read_sysfs("/sys/kernel/sched_ext/state") {
+            Ok(st) => {
+                if st == "disabled" {
+                    return true;
+                }
+                last_state = st;
+                last_err = None;
+            }
+            Err(e) => last_err = Some(e),
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    if let Some(e) = last_err {
+        eprintln!("chaos: timeout waiting for sched_ext disabled (state read: {e})");
+    } else {
+        eprintln!("chaos: timeout waiting for sched_ext disabled (state={last_state} after 5000 ms)");
+    }
+    false
+}

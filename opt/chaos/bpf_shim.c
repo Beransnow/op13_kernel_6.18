@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Thin C FFI bridge for bpftool-generated chaos.skel.h and libbpf helpers. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <bpf/bpf.h>
+#include <bpf/libbpf.h>
+#include <scx/common.h>
+#include "chaos.h"
+#include "chaos.skel.h"
+
+struct chaos_topo_ffi {
+	__u32 c0_mask;
+	__u32 c1_mask;
+	__u32 pack_mask;
+	__u32 c0_cap;
+	__u32 c1_cap;
+	__u32 c0_scale;
+	__u32 c0_fmin_perf;
+	__u32 c1_fmin_perf;
+	__u32 c0_rep_cpu;
+	__u32 c1_rep_cpu;
+};
+
+_Static_assert(sizeof(struct chaos_cfg) == 100, "chaos_cfg ABI");
+_Static_assert(sizeof(struct chaos_gpu_state) == 64, "chaos_gpu_state ABI");
+_Static_assert(sizeof(struct chaos_pmu_state) == 40, "chaos_pmu_state ABI");
+_Static_assert(sizeof(struct chaos_binder_state) == 40, "chaos_binder_state ABI");
+_Static_assert(STAT_NR == 49, "STAT_NR ABI");
+_Static_assert(sizeof(struct chaos_stats) == 392, "chaos_stats ABI");
+_Static_assert(sizeof(struct chaos_topo_ffi) == 40, "chaos_topo ABI");
+
+extern int chaos_rust_main(int argc, char **argv);
+
+int main(int argc, char **argv)
+{
+	return chaos_rust_main(argc, argv);
+}
+
+static void disable_tp_autoattach(struct chaos_bpf *skel)
+{
+	struct bpf_program *progs[11] = {
+		skel->progs.tp_kgsl_gpubusy_prog,
+		skel->progs.tp_kgsl_pwrlevel_prog,
+		skel->progs.tp_kgsl_issueibcmds_prog,
+		skel->progs.tp_kgsl_waittimestamp_entry_prog,
+		skel->progs.tp_kgsl_waittimestamp_exit_prog,
+		skel->progs.tp_kgsl_thermal_constraint_prog,
+		skel->progs.tp_pmu_sched_switch,
+		skel->progs.tp_binder_transaction_prog,
+		skel->progs.tp_binder_thread_selected_prog,
+		skel->progs.tp_binder_transaction_received_prog,
+		skel->progs.tp_binder_wait_for_work_prog,
+	};
+
+	for (int i = 0; i < 11; i++)
+		if (progs[i])
+			bpf_program__set_autoattach(progs[i], false);
+}
+
+struct chaos_bpf *chaos_ffi_open_load(const struct chaos_topo_ffi *topo, int *err_out)
+{
+	libbpf_set_strict_mode(LIBBPF_STRICT_ALL);
+	struct chaos_bpf *skel = SCX_OPS_OPEN(chaos_ops, chaos_bpf);
+	if (!skel) {
+		if (err_out)
+			*err_out = errno ? errno : EIO;
+		return NULL;
+	}
+	disable_tp_autoattach(skel);
+	skel->rodata->topo_c0_mask      = topo->c0_mask;
+	skel->rodata->topo_c1_mask      = topo->c1_mask;
+	skel->rodata->topo_pack_mask    = topo->pack_mask;
+	skel->rodata->topo_c0_cap       = topo->c0_cap;
+	skel->rodata->topo_c1_cap       = topo->c1_cap;
+	skel->rodata->topo_c0_scale     = topo->c0_scale;
+	skel->rodata->topo_c0_fmin_perf = topo->c0_fmin_perf;
+	skel->rodata->topo_c1_fmin_perf = topo->c1_fmin_perf;
+	skel->rodata->topo_c0_rep_cpu   = topo->c0_rep_cpu;
+	skel->rodata->topo_c1_rep_cpu   = topo->c1_rep_cpu;
+
+	UEI_SET_SIZE(skel, chaos_ops, uei);
+	if (chaos_bpf__load(skel)) {
+		if (err_out)
+			*err_out = errno ? errno : EIO;
+		chaos_bpf__destroy(skel);
+		return NULL;
+	}
+	if (err_out)
+		*err_out = 0;
+	return skel;
+}
+
+void chaos_ffi_destroy(struct chaos_bpf *skel)
+{
+	chaos_bpf__destroy(skel);
+}
+
+int chaos_ffi_seed_cfg(struct chaos_bpf *skel, const struct chaos_cfg *cfg)
+{
+	__u32 zero = 0;
+	return bpf_map__update_elem(skel->maps.cfg, &zero, sizeof(zero),
+				    cfg, sizeof(*cfg), BPF_ANY);
+}
+
+struct bpf_link *chaos_ffi_attach_ops(struct chaos_bpf *skel)
+{
+	return SCX_OPS_ATTACH(skel, chaos_ops, chaos_bpf);
+}
+
+int chaos_ffi_link_pin(struct bpf_link *link, const char *path)
+{
+	return bpf_link__pin(link, path);
+}
+
+void chaos_ffi_link_destroy(struct bpf_link *link)
+{
+	bpf_link__destroy(link);
+}
+
+void chaos_ffi_pin_core_maps(struct chaos_bpf *skel)
+{
+	unlink(CHAOS_PIN_STATS);
+	bpf_map__pin(skel->maps.stats, CHAOS_PIN_STATS);
+	unlink(CHAOS_PIN_CFG);
+	bpf_map__pin(skel->maps.cfg, CHAOS_PIN_CFG);
+	unlink(CHAOS_PIN_GPU);
+	bpf_map__pin(skel->maps.gpu_state, CHAOS_PIN_GPU);
+	unlink(CHAOS_PIN_BINDER);
+	bpf_map__pin(skel->maps.binder_state, CHAOS_PIN_BINDER);
+}
+
+int chaos_ffi_attach_gpu(struct chaos_bpf *skel, struct bpf_link **links, bool pin)
+{
+	struct bpf_program *progs[6] = {
+		skel->progs.tp_kgsl_gpubusy_prog,
+		skel->progs.tp_kgsl_pwrlevel_prog,
+		skel->progs.tp_kgsl_issueibcmds_prog,
+		skel->progs.tp_kgsl_waittimestamp_entry_prog,
+		skel->progs.tp_kgsl_waittimestamp_exit_prog,
+		skel->progs.tp_kgsl_thermal_constraint_prog,
+	};
+	static const char *const pins[6] = {
+		CHAOS_PIN_TP_BUSY, CHAOS_PIN_TP_PWR, CHAOS_PIN_TP_ISSUE,
+		CHAOS_PIN_TP_WENT, CHAOS_PIN_TP_WEXIT, CHAOS_PIN_TP_THERM,
+	};
+	int attached = 0;
+
+	for (int i = 0; i < 6; i++) {
+		links[i] = NULL;
+		if (!progs[i])
+			continue;
+		links[i] = bpf_program__attach(progs[i]);
+		if (!links[i])
+			continue;
+		if (pin) {
+			unlink(pins[i]);
+			if (bpf_link__pin(links[i], pins[i]) != 0)
+				fprintf(stderr, "chaos: warn: pin %s failed: %s\n",
+					pins[i], strerror(errno));
+		}
+		attached++;
+	}
+	return attached;
+}
+
+int chaos_ffi_attach_binder(struct chaos_bpf *skel, struct bpf_link **links, bool pin)
+{
+	struct bpf_program *progs[4] = {
+		skel->progs.tp_binder_transaction_prog,
+		skel->progs.tp_binder_thread_selected_prog,
+		skel->progs.tp_binder_transaction_received_prog,
+		skel->progs.tp_binder_wait_for_work_prog,
+	};
+	static const char *const pins[4] = {
+		CHAOS_PIN_TP_BTRANS, CHAOS_PIN_TP_BSEL,
+		CHAOS_PIN_TP_BRECV, CHAOS_PIN_TP_BWAIT,
+	};
+	int attached = 0;
+
+	for (int i = 0; i < 4; i++) {
+		links[i] = NULL;
+		if (!progs[i])
+			continue;
+		links[i] = bpf_program__attach(progs[i]);
+		if (!links[i])
+			continue;
+		if (pin) {
+			unlink(pins[i]);
+			if (bpf_link__pin(links[i], pins[i]) != 0)
+				fprintf(stderr, "chaos: warn: pin %s failed: %s\n",
+					pins[i], strerror(errno));
+		}
+		attached++;
+	}
+	return attached;
+}
+
+int chaos_ffi_update_pmu_cpu(struct chaos_bpf *skel, __u32 cpu, int fd_c, int fd_i, int fd_s)
+{
+	if (bpf_map__update_elem(skel->maps.pmu_cyc, &cpu, sizeof(cpu), &fd_c, sizeof(fd_c), BPF_ANY) == 0 &&
+	    bpf_map__update_elem(skel->maps.pmu_inst, &cpu, sizeof(cpu), &fd_i, sizeof(fd_i), BPF_ANY) == 0 &&
+	    bpf_map__update_elem(skel->maps.pmu_stall, &cpu, sizeof(cpu), &fd_s, sizeof(fd_s), BPF_ANY) == 0)
+		return 0;
+	return -1;
+}
+
+struct bpf_link *chaos_ffi_attach_pmu(struct chaos_bpf *skel, bool pin)
+{
+	struct bpf_link *plink = bpf_program__attach(skel->progs.tp_pmu_sched_switch);
+	if (pin) {
+		if (plink) {
+			unlink(CHAOS_PIN_TP_PMU);
+			bpf_link__pin(plink, CHAOS_PIN_TP_PMU);
+		}
+		unlink(CHAOS_PIN_PMU);
+		bpf_map__pin(skel->maps.pmu_state, CHAOS_PIN_PMU);
+		unlink(CHAOS_PIN_PMU_CYC);
+		bpf_map__pin(skel->maps.pmu_cyc, CHAOS_PIN_PMU_CYC);
+		unlink(CHAOS_PIN_PMU_INST);
+		bpf_map__pin(skel->maps.pmu_inst, CHAOS_PIN_PMU_INST);
+		unlink(CHAOS_PIN_PMU_STALL);
+		bpf_map__pin(skel->maps.pmu_stall, CHAOS_PIN_PMU_STALL);
+	}
+	return plink;
+}
+
+void chaos_ffi_read_states(struct chaos_bpf *skel,
+			   struct chaos_gpu_state *gs,
+			   struct chaos_pmu_state *ps,
+			   struct chaos_binder_state *bs)
+{
+	__u32 zero = 0;
+	bpf_map__lookup_elem(skel->maps.gpu_state, &zero, sizeof(zero), gs, sizeof(*gs), 0);
+	bpf_map__lookup_elem(skel->maps.pmu_state, &zero, sizeof(zero), ps, sizeof(*ps), 0);
+	bpf_map__lookup_elem(skel->maps.binder_state, &zero, sizeof(zero), bs, sizeof(*bs), 0);
+}
+
+int chaos_ffi_obj_get(const char *path)
+{
+	return bpf_obj_get(path);
+}
+
+int chaos_ffi_map_lookup(int fd, const void *key, void *val)
+{
+	return bpf_map_lookup_elem(fd, key, val);
+}
+
+int chaos_ffi_map_update(int fd, const void *key, const void *val)
+{
+	return bpf_map_update_elem(fd, key, val, BPF_ANY);
+}
+
+int chaos_ffi_num_possible_cpus(void)
+{
+	return libbpf_num_possible_cpus();
+}

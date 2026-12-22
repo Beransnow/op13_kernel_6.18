@@ -1,0 +1,8 @@
+[target.aarch64-unknown-linux-musl]
+linker = "clang-22"
+rustflags = [
+    "-C", "link-arg=--target=aarch64-linux-musl",
+    "-C", "link-arg=-fuse-ld=lld",
+    "-C", "target-cpu=oryon-1",
+    "-C", "target-feature=+crt-static",
+]

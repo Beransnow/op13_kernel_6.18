@@ -1,12 +1,21 @@
-# io_prefetch v2
+# io_prefetch v2 (Rust)
 
-冷启动 I/O 纯 eBPF 自学习录制 + io_uring 并发预读引擎。单文件静态 C，仅依赖 libc 与 Linux UAPI，零 libbpf 依赖。
+冷启动 I/O 纯 eBPF 自学习录制 + io_uring 并发预读引擎。零外部 crate、静态链接 `aarch64-unknown-linux-musl`（`-C target-cpu=oryon-1`），仅调用 Linux UAPI，零 libbpf 依赖。
 
 ## 编译
 
+```bash
+BUILD_OUT=/home/lily/k618/chaos_build bash opt/io_prefetch/build.sh
 ```
-clang-22 --target=aarch64-linux-gnu -static -O3 -Wall -Wextra -o io_prefetch io_prefetch.c
-```
+
+## 源码布局
+
+- `src/sys.rs`：Linux UAPI 结构体、syscall 封装与信号处理
+- `src/ebpf.rs`：`task_rename` 64 KiB + `filemap` 256 KiB eBPF ringbuf 引擎（RAII）
+- `src/uring.rs`：`io_uring` `IORING_OP_FADVISE` 并发预读环（RAII）
+- `src/profile.rs`：`/proc` 映射扫描、PSI 预算、v1/v2 profile 融合/去噪/LRU/原子写盘
+- `src/daemon.rs`：8 槽预录状态机、`logcat` 前台确认/rekey/late-start 与冷却管理
+- `src/main.rs`：`record` / `replay` / `daemon` / `confirm` 入口与日志轮转
 
 ## 子命令
 

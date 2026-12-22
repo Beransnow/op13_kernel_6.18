@@ -1,13 +1,2 @@
-# PGO/LTO 构建里不能加载的 OOT 模块（opt/apply_inject.py 的 mods_drop() 合并）。
-#
-# oplus_btuart_ux（OPPO 蓝牙 UART UX 模块，非蓝牙核心驱动）：它用
-# kprobe 挂在 __tty_insert_flip_string_flags 上取寄存器里的 tty_port 去做工作队列
-# 优先级提升。offset 先试 0x8c、再在 ±16 字节里搜“能注册”的偏移，但 kprobe 能注册
-# 只说明那条指令可探，不说明寄存器语义没变。PGO + ThinLTO +
-# -fsplit-machine-functions 重建把这段代码挪位后，handler 从错误的寄存器取到
-# 0x1 这样的野值，传给 tty_port_tty_get() 后在 msm_geni_serial 的 RX 中断里
-# NULL 解引用 panic（c7cda6c pgo=use 镜像 boot 到约 42 s 时实崩）。
-#
-# 只在 OP13_PGO=gen/use 时裁掉；非 PGO 构建保持原样。mm 与内核镜像、PGO profile
-# 都不受影响，/home/dev/k618/pgo/vmlinux.profdata 可直接复用（OOT 模块本来不插桩）。
+# PGO 下硬编码偏移 kprobe 会在函数分裂重排后触发 NULL 解引用 panic
 oplus_btuart_ux

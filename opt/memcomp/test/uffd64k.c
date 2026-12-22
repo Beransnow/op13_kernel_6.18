@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * uffd64k: the 6.6 phone test (other_patch/memcomp/bench/uffd-large-folio-phone.md) on 6.18.
- * 1 MB anon, MADV_HUGEPAGE (64K mTHP), pattern, MADV_PAGEOUT into memcomp tokens, then
- * UFFDIO_MOVE in 64 KB chunks, each retried on EAGAIN; then every destination byte is read back.
- * Reading a destination page that was never filled would block in the userfault: the reader is
- * a child with a timeout, so a hang is reported, not suffered.
- * Layouts: "adjacent" maps src and dst next to each other and writes src before registering dst
- * (the 6.6 test's order); "apart" puts a guard page between them and registers dst first.
- */
+/* uffd64k: 64K mTHP MADV_PAGEOUT + UFFDIO_MOVE round-trip test ("adjacent" vs "apart"). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

@@ -1781,11 +1781,7 @@ static int read_tp_id(const char *path)
 	return (id > 0 && id < INT_MAX) ? (int)id : -1;
 }
 
-/*
- * Attach a read-only eBPF tracepoint program to task:task_rename backed by a
- * private 64 KiB BPF_MAP_TYPE_RINGBUF. Multi-attach safe: coexists cleanly
- * with any other eBPF hooks (netd, tc, kprobes, etc.) on the device.
- */
+/* Attach read-only eBPF task:task_rename -> 64 KiB ringbuf. */
 static int ebpf_setup(struct ebpf_trigger *eb, char *errbuf, size_t errsz)
 {
 	memset(eb, 0, sizeof *eb);
@@ -1833,13 +1829,7 @@ static int ebpf_setup(struct ebpf_trigger *eb, char *errbuf, size_t errsz)
 	eb->prod_pos = (unsigned long *)eb->prod_map;
 	eb->data = (const uint8_t *)eb->prod_map + eb->page_sz;
 
-	/*
-	 * Tracepoint ABI (verified on Linux 6.18 arm64):
-	 *   offset 12: char oldcomm[16]
-	 *   offset 28: char newcomm[16]
-	 * Filters uid >= LEARN_UID_MIN, main thread (tgid == pid), oldcomm
-	 * prefix in {"zygo", "usap", "main", "<pre"}, newcomm != "<pre".
-	 */
+	/* Linux 6.18 arm64 task_rename ABI: oldcomm@12, newcomm@28 */
 	struct bpf_insn prog[] = {
 		/*  0 */ BPF_MOV64_REG(BPF_REG_6, BPF_REG_1),
 		/*  1 */ BPF_EMIT_CALL(BPF_FUNC_get_current_uid_gid),
@@ -1899,10 +1889,7 @@ static int ebpf_setup(struct ebpf_trigger *eb, char *errbuf, size_t errsz)
 		return -1;
 	}
 
-	/*
-	 * perf_event_attach_bpf_prog() attaches to tp_event->prog_array globally
-	 * across all CPUs, so a single tracepoint perf_event fd suffices.
-	 */
+	/* Single tracepoint perf_event fd attaches globally across all CPUs. */
 	long ncpus = sysconf(_SC_NPROCESSORS_CONF);
 	if (ncpus <= 0)
 		ncpus = 8;
@@ -1937,11 +1924,7 @@ static int ebpf_setup(struct ebpf_trigger *eb, char *errbuf, size_t errsz)
 	return 0;
 }
 
-/*
- * v2 record engine: filemap:mm_filemap_add_to_page_cache -> 256 KiB ringbuf.
- * Program: tgid = current_pid_tgid >> 32; lookup watch_tgid; reserve 32 B;
- * write {tgid,s_dev,ino,index,order,pad[7]}; submit(flags=0).
- */
+/* v2 record engine: filemap:mm_filemap_add_to_page_cache -> 256 KiB ringbuf. */
 static void ebpf_rec_close(struct ebpf_rec *er)
 {
 	if (!er)
@@ -2163,10 +2146,7 @@ static void ebpf_rec_drain(struct ebpf_rec *er,
 	}
 }
 
-/*
- * Read the full argv[0] installed by Android's setArgV0() in
- * /proc/<pid>/cmdline. Ignore transient zygote/usap names.
- */
+/* Read argv[0] from /proc/<pid>/cmdline, ignoring transient zygote/usap names. */
 static int read_proc_cmdline(uint32_t pid, char *buf, size_t bufsz)
 {
 	char path[64];
@@ -2187,12 +2167,7 @@ static int read_proc_cmdline(uint32_t pid, char *buf, size_t bufsz)
 	return 0;
 }
 
-/*
- * Match an eBPF task_rename event to an existing profile in @dir.
- * Prefers /proc/<pid>/cmdline (full package name); if setArgV0 hasn't run yet,
- * falls back to matching the 15-char comm against .prof files in @dir (exact,
- * or suffix/prefix match).
- */
+/* Match task_rename event to profile (prefer cmdline, fallback to 15-char comm). */
 static int ebpf_match_profile(const char *dir, const struct ebpf_ev *ev,
 			      char *base_out, size_t base_sz,
 			      char *proc_out, size_t proc_sz)
@@ -2744,11 +2719,7 @@ static void maybe_start_learn(struct recslot *slots, struct ebpf_rec *er,
 		return;
 	if (slot_find_tgid(slots, ev->pid))
 		return;
-	/*
-	 * comm is limited to 15 bytes and long package names arrive truncated
-	 * (com.twitter.android -> "twitter.android"). Resolve full argv[0] now;
-	 * am_proc_start can still overwrite it with the authoritative proc name.
-	 */
+	/* Resolve full argv[0] since comm is 15-byte truncated. */
 	char proc[PATH_MAX];
 	if (read_proc_cmdline(ev->pid, proc, sizeof proc) != 0)
 		snprintf(proc, sizeof proc, "%s", comm);
@@ -2904,11 +2875,7 @@ static void handle_logcat_line(char *line, const char *self, const char *pdir,
 					slots_clear_if_idle(slots);
 					return;
 				}
-				/*
-				 * A suffix-matched slot belongs to an older tgid; its events and
-				 * timestamps are not valid for this pid. Drop it and start a fresh
-				 * confirmed capture (slot_start also registers ts_add/scan/watcher).
-				 */
+				/* Suffix-matched slot belongs to an older tgid: rekey cleanly. */
 				slot_drop(slots, s, er, "rekey");
 				s = slot_start(slots, er, (uint32_t)pid, proc, proc, 0, 1, now_ms());
 				if (!s) {

@@ -1,27 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * mctest: memcomp no-swap checks, run as /init in a QEMU guest without swap.
- * Every case writes a pattern that can be regenerated, pushes the pages out
- * (MADV_PAGEOUT or memory pressure), reads them back and compares every byte:
- * 4K and 64K mTHP anon pageout, UFFDIO_MOVE of memcomp tokens (4K, 64K),
- * memfd (shmem), fork/COW, and 1400 MB written in a 1 GB guest. It ends with
- * "== mctest: N failures ==" and powers the guest off.
- *
- * Build (static, arm64) and run against an Image built with memcomp
- * (CONFIG_MEMCOMP=y, no zram; the GKI .config of a memcomp=true build will do):
- *
- *   aarch64-linux-gnu-gcc -O2 -static -o mctest mctest.c
- *   mkdir -p rd/proc rd/sys rd/dev && cp mctest rd/init
- *   (cd rd && find . | cpio -o -H newc | gzip) > rd.cpio.gz
- *   qemu-system-aarch64 -M virt -cpu max -m 1024 -smp 4 -nographic -no-reboot \
- *     -kernel Image -initrd rd.cpio.gz \
- *     -append "console=ttyAMA0 loglevel=4 rdinit=/init transparent_hugepage=always"
- *
- * UFFDIO_MOVE's destination is registered before the source is written: two
- * adjacent anonymous mappings merge into one VMA, and a large folio faulted in
- * across their boundary would already occupy the destination (EEXIST, as
- * UFFDIO_MOVE must answer), which says nothing about memcomp.
- */
+/* mctest: memcomp no-swap QEMU /init test suite (4K/64K pageout, UFFDIO_MOVE, memfd, COW, pressure). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

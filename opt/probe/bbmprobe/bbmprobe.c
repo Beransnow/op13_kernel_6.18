@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * bbmprobe: read-only probe of each CPU's break-before-make support level.
- * Prints MIDR, REVIDR and ID_AA64MMFR2_EL1 (BBM = bits [55:52]) for every online CPU, then
- * its init returns -EAGAIN so the module never stays loaded.
- *
- * The evidence for opt/common_fix.py's BBML2 experiment: on the OnePlus 13 all 8 Oryon cores
- * (MIDR 0x514f0014 x6, 0x513f0014 x2) report BBM = 2. Build it against the build's kernel and
- * load it once (insmod fails with -EAGAIN by design; the lines are in dmesg):
- *
- *   . scripts/env.sh && "${KMAKE[@]}" M=$PWD/opt/probe/bbmprobe modules
- *   adb push opt/probe/bbmprobe/bbmprobe.ko /data/local/tmp/ && adb shell su -c insmod /data/local/tmp/bbmprobe.ko
- */
+/* bbmprobe: read-only MIDR/REVIDR/BBM probe (returns -EAGAIN so it never stays loaded). */
 #include <linux/module.h>
 #include <linux/smp.h>
 #include <linux/cpumask.h>

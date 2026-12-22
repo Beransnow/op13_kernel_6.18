@@ -1,17 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * mc64k: does a 64K mTHP folio survive memcomp whole?
- * 4 MB anon, 64K aligned, written; folio sizes read from /proc/kpageflags (root).
- * Then MADV_PAGEOUT into memcomp tokens and one byte read per 64K chunk:
- * if memcomp stored the folio as one 16-page object and restored it as one,
- * every chunk comes back as a single 64K folio (16 pages, 1 head).
- *
- * The chunk counts are the verdict, not the data alone: exit 0 needs every chunk
- * paged out as memcomp tokens and every chunk that was a 64K folio read back as
- * one. A chunk that was not a 64K folio after the write (64K mTHP off, fragmented
- * memory) is not judged; when none was, there was nothing to test and that is a
- * failure. Exit: 1 not root, 2 wrong data, 3 round trip incomplete.
- */
+/* mc64k: verifies 64K mTHP folios round-trip intact through memcomp (exit: 1 !root, 2 data, 3 split). */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdint.h>

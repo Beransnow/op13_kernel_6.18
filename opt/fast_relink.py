@@ -1,18 +1,5 @@
 #!/usr/bin/env python3
-"""opt/fast_relink.py — build-time kbuild patches for a final-link-only initramfs relink.
-
-Called by opt/apply_inject.py (opt/apply.sh, every build).  It makes three
-build-system changes and rewrites the injected scripts/build_bootimg.sh relink():
-
-1. usr/Makefile: usr/initramfs_data.o is extra-y (built, but not archived into
-   usr/built-in.a -> built-in.a -> vmlinux.a, so it is absent from vmlinux.o).
-2. scripts/link-vmlinux.sh: add usr/initramfs_data.o to every vmlinux_link()
-   invocation (the kallsyms/BTF passes and vmlinux.unstripped all match).
-3. scripts/Makefile.vmlinux: make vmlinux.unstripped depend on it, and
-   build_bootimg.sh's relink() recompress/reassemble it, then run Image only.
-
-All edits are idempotent; the CI always() step restores scripts/ and tools/.
-"""
+"""Final-link-only initramfs relink (avoids second Full LTO in build_bootimg.sh)."""
 
 import os
 import pathlib
@@ -34,8 +21,7 @@ FAST_RELINK_FUNC = r'''relink() {	# relink <initramfs> <image> — op13 fast fin
 	local _obj_stat_before _obj_stat_after
 	local size
 
-	# config_gki.sh fixed these before the main build; relink() must not run
-	# scripts/config or olddefconfig.  INITRAMFS_SOURCE stays empty.
+	# Must not rewrite .config or re-run LTO
 	grep -qxF "CONFIG_CMDLINE=\"$GKI_CMDLINE $CMDLINE\"" "$O/.config" \
 		|| { echo "build_bootimg: the command line did not go into the kernel"; exit 1; }
 	grep -q '^CONFIG_RD_ZSTD=y' "$O/.config" \
@@ -51,22 +37,17 @@ FAST_RELINK_FUNC = r'''relink() {	# relink <initramfs> <image> — op13 fast fin
 	_vmlinux_a_sha_before=$(sha256sum "$_vmlinux_a" | cut -d' ' -f1)
 	_obj_stat_before=$(stat -c '%i %y %s' "$_obj")
 
-	# Exact scripts/Makefile.lib cmd_zstd for initramfs: cat | zstd -19, no
-	# size_append (the stream decompressor gets its window from the frame).
 	cat "$1" | zstd -19 > "$O/usr/initramfs_inc_data" \
 		|| { echo "build_bootimg: zstd -19 initramfs compression failed"; exit 1; }
 	zstd -dc "$O/usr/initramfs_inc_data" | cmp -s - "$1" \
 		|| { echo "build_bootimg: zstd round trip of the initramfs failed"; exit 1; }
 
-	# Only the assembler object is rebuilt; it is extra-y now, not in vmlinux.a.
 	"${KMAKE[@]}" "${AFDO[@]}" -j"$J" usr/initramfs_data.o > "$B/relink.log" 2>&1 \
 		|| { tail -30 "$B/relink.log"; exit 1; }
 	_obj_stat_after=$(stat -c '%i %y %s' "$_obj")
 	[ "$_obj_stat_before" != "$_obj_stat_after" ] \
 		|| { echo "build_bootimg: usr/initramfs_data.o was not rebuilt"; exit 1; }
 
-	# Final native link and Image only.  The new object is a prerequisite of
-	# vmlinux.unstripped, not of vmlinux.a/vmlinux.o.
 	"${KMAKE[@]}" "${AFDO[@]}" -j"$J" Image >> "$B/relink.log" 2>&1 \
 		|| { tail -30 "$B/relink.log"; exit 1; }
 
@@ -127,8 +108,6 @@ def patch_usr_makefile(root):
         return
     old = "obj-$(CONFIG_BLK_DEV_INITRD) := initramfs_data.o\n"
     new = ("# op13 fork: initramfs_data.o final-link only (opt/fast_relink.py)\n"
-           "# extra-y builds it in the main pass but keeps it out of usr/built-in.a,\n"
-           "# vmlinux.a and therefore vmlinux.o.\n"
            "extra-$(CONFIG_BLK_DEV_INITRD) := initramfs_data.o\n")
     s = _replace_once(s, old, new, rel)
     write(root, rel, s)
@@ -196,13 +175,7 @@ def patch_build_bootimg(root):
 
 
 def seed_build_timestamp(root):
-    """Seed out/.build_timestamp from the existing UTS_VERSION for repack_only.
-
-    A repack_only run has no build_gki.sh to refresh it.  When one is missing
-    after an older build, reuse the timestamp compiled into the current
-    vmlinux so init/version.o does not become newer and drag vmlinux.o into
-    the fast relink.  build_gki.sh always refreshes this file for new builds.
-    """
+    """Seed out/.build_timestamp from UTS_VERSION for repack_only."""
     if os.environ.get("KBUILD_BUILD_TIMESTAMP"):
         return
     dst = root / "out" / ".build_timestamp"

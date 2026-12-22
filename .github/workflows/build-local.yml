@@ -1,7 +1,4 @@
-# OnePlus 13 · Linux 6.18 · kbuild-618 本地专属编译（手动触发；自托管 runner）
-# 以上游 palazik/op13_kernel_6.18 为基础：性能层 perf/（OP13_PERF=1）、zstd 驱动层、op13 驱动修复都来自上游。
-# fork 专属部分（内置 KernelSU、NoMount、模块裁剪、kernel_suffix、构建提速、修复落地检查）由 opt/apply.sh
-# 在构建期注入，上游 scripts/ tools/ 在 if: always() 步骤还原；仅通过 opt/pack_ak3.sh 产出 AnyKernel3 卡刷包（保留手机当前 OTA 的 AVB/安全补丁属性）。
+# OnePlus 13 · Linux 6.18 · kbuild-618 本地编译（AK3-only；构建期注入 opt/apply.sh，结束还原 scripts/ tools/）
 name: OnePlus 13 6.18 本地编译
 
 on:
@@ -84,21 +81,15 @@ jobs:
       JOBS: ${{ inputs.jobs }}
       LC_ALL: C.UTF-8
       DAILY_MODE: ${{ inputs.daily_mode }}
-      # 上游开关：性能层常开；daily_mode=false 等于上游的 bring-up logger（挂起重启、开机期限、panic=0）
       OP13_PERF: '1'
       OP13_LOGGER: ${{ inputs.daily_mode && '0' || '1' }}
-      # ThinLTO 后端并发上限（opt/thinlto.py；上游已去掉 ThinLTO，本 fork 保留）。24 核 48 GB 下 12 线程，run #50 验证过
       OP13_LTO_JOBS: '12'
       KERNEL_SUFFIX: ${{ inputs.kernel_suffix || 'oneplus13-4k-aosp17' }}
-      # memcomp（opt/memcomp）：opt/apply.sh 打补丁、并入 opt/memcomp/gki.conf 与 opt/memcomp/mods-drop.txt
       OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
-      # 插桩 PGO（opt/pgo.py，tools/config_gki.sh 注入开关）：gen 收集、use 反馈
       OP13_PGO: ${{ inputs.pgo }}
       OP13_PGO_PROFILE: ${{ inputs.pgo_profile }}
-      # LTO 模式（thin / full / none）：由 opt/apply_inject.py 注入 lto-gki.conf 并门控 opt/thinlto.py
       OP13_LTO: ${{ inputs.lto }}
     steps:
-      # clean: false —— 保留热工作区里的 src/、ref_8550/ 与 out/
       - uses: actions/checkout@v4
         with:
           clean: false
@@ -113,7 +104,6 @@ jobs:
             exit 1
           fi
           echo "kernel_suffix=${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
-          # 上游 scripts/ tools/ 一律先还原（上一次 opt/apply.sh 的注入不得残留）
           git checkout -- scripts/ tools/ 2>/dev/null || true
 
           SEED=/home/dev/k618/op13_kernel_6.18
@@ -142,25 +132,17 @@ jobs:
           echo "=== 磁盘 ==="
           df -h /home/dev/k618
 
-      # gki_only（~3 分钟通道）：不拉源码，只做 5 行快速预检，确认热工作区可复用
       - name: gki_only 快速预检（复用热工作区）
         if: inputs.mode == 'gki_only'
         run: |
           set -euo pipefail
           [ -d src/common/.git ] || { echo "::error::gki_only 需要先跑一次 full：缺少 src/common/.git"; exit 1; }
           [ -d src/nomount/.git ] || { echo "::error::gki_only 需要先跑一次 full：缺少 src/nomount/.git"; exit 1; }
-          # 模块只复用本机上一次 full 全绿留下的 out/（out/full-abi.stamp 为证）。不再从
-          # /home/dev/k618/frozen-mods-61832 恢复：那是 6.18.32 的模块，内核早已是 6.18.67，vermagic 不符会被内核拒载，
-          # 而且快照不带 full-abi.stamp，ABI 护栏只会跳过——构建全绿、镜像却起不来
           [ -d out/vendormods ] || { echo "::error::gki_only 需要先跑一次 full：缺少 out/vendormods"; exit 1; }
           [ -f src/KernelSU-LKM/kernel/Kbuild ] \
             || { echo "::error::gki_only 需要先跑一次 full：缺少 src/KernelSU-LKM（scripts/fetch.sh）"; exit 1; }
           echo "gki_only 预检通过：src/common、src/nomount、out/vendormods、src/KernelSU-LKM 均在位"
 
-      # repack_only / gki_only 复用上次 full 留下的内核与模块，只重新打包。memcomp 一次换两样：
-      # 内核（opt/memcomp 补丁 + gki.conf）和模块集（opt/memcomp/mods-drop.txt）。输入与已有内核不一致时，
-      # 内核没有 memcomp 而 zram 模块却被剔除（或反过来），镜像能开机却没有交换后端，构建却全绿。
-      # 已有内核的配置就是 out/gki/.config（gki_only 此时还没重编）
       - name: memcomp 输入与已有内核一致性预检
         if: inputs.mode == 'repack_only' || inputs.mode == 'gki_only'
         run: |
@@ -176,11 +158,8 @@ jobs:
         if: inputs.mode == 'full'
         run: |
           set -euo pipefail
-          # 外部源码跟随（opt/pins.conf）：构建期改写 scripts/fetch.sh 的锁定值，下面的对齐、check_pins、fetch 都按它走
-          # 新增 pin（src/fgetpriority）由 opt 注入；opt/apply.sh 在本步之后才跑，先单独注入 fetch.sh 条目供 pins.py 解析
           python3 -I opt/apply_inject.py --fetch-only .
           python3 -I opt/pins.py --mode "${{ inputs.pins }}" .
-          # 跨分支/跨版本对齐：把 src/common 精确对到 scripts/fetch.sh 锁定的 SHA（内核版本随 fetch.sh 的锁定值变化）
           WANT_COMMON=$(sed -nE 's@.*"src/common\|[^|]+\|([0-9a-f]{40})".*@\1@p' scripts/fetch.sh | head -n 1)
           if [ -z "$WANT_COMMON" ]; then
             echo "::error::无法从 scripts/fetch.sh 解析 src/common 目标 SHA"
@@ -197,17 +176,14 @@ jobs:
             rm -rf out dist
             git -C src/soc clean -fdq 2>/dev/null || true
           fi
-          # 已有源码目录与 fetch.sh 锁定版本不符时删掉重拉（fetch.sh 只看目录在不在，不核对版本）
           bash opt/check_pins.sh
           [ -d src/KernelSU-LKM/.git ] && git -C src/KernelSU-LKM checkout -q -- kernel/runtime/ksud_integration.c 2>/dev/null || true
           bash scripts/fetch.sh
 
-          # NoMount 由上游 scripts/fetch.sh 拉取（完整历史：它的版本号是 git rev-list --count）、tools/prep_common.sh 内置
           echo "src/nomount: $(git -C src/nomount rev-parse --short HEAD)"
           PATH="/usr/lib/llvm-22/bin:$PATH" LIBCLANG_PATH=/usr/lib/llvm-22/lib \
             make -C src/common ARCH=arm64 LLVM=1 LLVM_IAS=1 rustavailable
 
-      # 内置 KernelSU：源码是 tiann/KernelSU（src/KernelSU-LKM；pins=follow 时跟 main 最新，见 opt/pins.conf），opt/apply.sh 接入 drivers/kernelsu
       - name: 内置 KernelSU 版本记录
         if: inputs.mode == 'full' || inputs.mode == 'gki_only'
         run: |
@@ -232,8 +208,6 @@ jobs:
             git -C src/common clean -fdq
           fi
 
-      # fork 专属的构建期注入集中在这里（opt/apply.sh → opt/apply_inject.py）：config_gki.sh（opt/gki.conf：KSU、NOMOUNT）、
-      # build_bootimg.sh（daily CMDLINE / 死模块裁剪 / ZSTD / AK3 输入裸包）。always() 步骤 git checkout -- scripts/ tools/ 还原。
       - name: 构建期注入 opt/apply.sh
         run: |
           set -euo pipefail
@@ -251,18 +225,13 @@ jobs:
         run: |
           set -euo pipefail
           COMMON_HEAD=$(git -C src/common rev-parse HEAD)
-          # 头文件指纹（HDR_SCHEME=3）：已跟踪文件的改动 + 未跟踪的新头文件（prep_common/补丁新建的，
-          # 如 include/trace/hooks/creds.h）——git diff 看不到后者，MODVERSIONS=n 时它们同样影响模块 ABI。
-          # 排除纯链接脚本头 include/asm-generic/vmlinux.lds.h（TEXT_HOT 对齐等不影响任何 .ko 的 ABI）
+          # HDR_SCHEME=3：跟踪+未跟踪头文件指纹（排除 vmlinux.lds.h）
           HDR_HASH=$( {
             git -C src/common diff -- include/ arch/arm64/include/ ':(exclude)include/asm-generic/vmlinux.lds.h'
             ( cd src/common && git ls-files --others --exclude-standard -z -- include/ arch/arm64/include/ \
                 ':(exclude)include/asm-generic/vmlinux.lds.h' \
                 | sort -z | xargs -0 -r sha256sum -- )
           } | sha256sum | awk '{print $1}')
-          # FGETPRIORITY 是纯内置驱动，无结构体/模块 ABI 影响；ANDROID_BINDER_IPC / ANDROID_BINDERFS /
-          # ANDROID_BINDER_IPC_RUST 同属纯内置 Binder 切换（关闭 C Binder 时 BINDERFS 子项同步关闭，
-          # 已验证 include/ 与 619 个模块零 ABI 依赖），放行以免已有 full-abi.autoconf 误拦 gki_only
           CFG_WHITELIST='^#define CONFIG_(INITRAMFS_|RD_ZSTD|RD_LZ4|CMDLINE|AUTOFDO_CLANG|CLANG_AUTOFDO|PROPELLER|PGO_CLANG|LTO$|LTO_NONE$|LTO_CLANG|FRAME_WARN|FGETPRIORITY|ANDROID_BINDER_IPC|ANDROID_BINDERFS|ANDROID_BINDER_IPC_RUST|BUILD_SALT)'
           grep -vE "$CFG_WHITELIST" out/gki/include/generated/autoconf.h | sort > out/cur-abi.autoconf
           CFG_HASH=$(sha256sum out/cur-abi.autoconf | awk '{print $1}')
@@ -276,7 +245,6 @@ jobs:
             exit 0
           fi
           if [ ! -f out/full-abi.stamp ]; then
-            # 没有指纹就无从证明 out/ 里的模块与这次的内核同源（例如 src/common 换版本后 full 没跑完）：不放行
             echo "::error::MODVERSIONS=n 且缺少 out/full-abi.stamp（上一次 full 没有全绿），无法确认 out/ 里的模块与本次内核一致，请改跑 mode=full"
             exit 1
           fi
@@ -335,7 +303,6 @@ jobs:
         continue-on-error: true
         run: bash scripts/build_vendor.sh
 
-      # pass 1 里 op13 版编译失败、被 pass 2 静默换成 op15 版的模块：未核对的回退在 Result 里判失败
       - name: op13 → op15 回退检查
         id: fallback
         if: inputs.mode == 'full'
@@ -348,7 +315,7 @@ jobs:
         continue-on-error: true
         run: bash scripts/build_display.sh
 
-      # 两种模式都执行：构造中间输入 out/boot/boot-full.img（仅供 opt/pack_ak3.sh 提取 Image 与 cmdline，不作为最终镜像产出）
+      # 中间输入：仅供 opt/pack_ak3.sh 提取 Image 与 cmdline
       - name: Boot image
         id: bootimg
         run: |
@@ -356,7 +323,6 @@ jobs:
           bash scripts/build_bootimg.sh
           ls -l out/boot/boot-full.img
 
-      # QEMU 12 秒虚拟开机预检：只校对极早期崩溃与 initramfs 挂根，不依赖真机
       - name: QEMU 虚拟开机预检
         id: qemu
         run: |
@@ -425,18 +391,15 @@ jobs:
         id: collect
         if: always()
         run: |
-          # artifact 名取实际构建出的 kernel.release（随 src/common 版本与 kernel_suffix 变化）
           REL=$(cat out/gki/include/config/kernel.release 2>/dev/null || true)
           printf '%s' "$REL" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._+-]{0,80}$' || REL="6.18-unknown-${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
           echo "rel=$REL" >> "$GITHUB_OUTPUT"
           ccache -s || true
-          # dist/ 每次从空开始：否则复制失败（|| true）时上一次的镜像会留在 artifact 里
           rm -rf dist
           mkdir -p dist/gki dist/logs
           cp out/gki/arch/arm64/boot/Image out/gki/.config out/gki/Module.symvers \
             out/gki/include/config/kernel.release dist/gki/ 2>/dev/null || true
           [ -d out/gki-staging ] && cp -r out/gki-staging dist/gki/ || true
-          # out/ 在编译机上跨 run 保留：仅在本次对应步骤成功时才收集 AK3 卡刷包（不再产出/存档静态 full 镜像，防安全补丁降级导致 /data 无法解密）
           if [ "${{ steps.bootimg.outcome }}" = success ] && [ "${{ steps.ak3.outcome }}" = success ]; then
             cp -f out/boot/op13-6.18-ak3.zip dist/ 2>/dev/null || true
           else

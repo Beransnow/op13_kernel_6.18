@@ -1,27 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * chaos.c - Zero-overhead bpffs-pinned loader, conflict-surface isolator,
- * native C drift-guard daemon, and live hot-tuner for chaos (v3.0) on
- * OnePlus 13 (SM8750 / ColorOS 17 / Linux 6.18).
- *
- * Subcommands:
- *   chaos start [balanced|performance|powersave]
- *       Isolate conflicting ColorOS/WALT knobs (saving originals), switch
- *       policy0/6 to built-in chaos governor (fallback schedutil), attach &
- *       pin /sys/fs/bpf/chaos/{link,stats,cfg}. Leaves lb_enable untouched at 1.
- *   chaos guard [--daemon] [balanced|performance|powersave]
- *       Attach chaos and run a tiny, adaptive C drift-guard that silently
- *       re-enforces any conflict knob overwritten by oiface/horae/urcc/perf2
- *       or CPU hotplug. Restores all saved originals cleanly on SIGTERM/SIGINT
- *       or if sched_ext unexpectedly transitions to disabled.
- *   chaos stop
- *       Stop guard daemon (if running), unpin/detach chaos, poll state=disabled
- *       (20ms x 250) + 50ms settle, and restore all saved original knobs.
- *   chaos status | stats
- *   chaos config
- *   chaos profile <balanced|performance|powersave>
- *   chaos tune <key=val> [key2=val2 ...]
- */
+/* chaos.c - bpffs-pinned loader, conflict isolator, and hot-tuner for chaos. */
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dirent.h>
@@ -73,10 +51,7 @@ struct conflict_knob {
 	bool        is_gov;
 };
 
-/*
- * Declarative conflict surface (lb_enable, audio/enable, scmi thermal limits,
- * and ufs_qcom cpufreq work are intentionally excluded).
- */
+/* Conflict surface (excludes lb_enable, audio/enable, thermal limits). */
 static const struct conflict_knob conflict_knobs[] = {
 	{
 		"sched_assist",
@@ -138,14 +113,7 @@ static const struct conflict_knob conflict_knobs[] = {
 		CHAOS_GOV_P6_PATH,
 		NULL, "walt", false, true,
 	},
-	/*
-	 * Asymmetric SCMI rate-limiting on cpufreq_chaos:
-	 *  - policy0 (C0): up=1000us, down=3000us eliminates 2,040 Hz micro-idle
-	 *    SCMI sawtooth during 120Hz scrolling while ~350/s idle wakeups prevent
-	 *    any high-freq latch;
-	 *  - policy6 (C1): up=1500us, down=0us guarantees instant idle drops to
-	 *    1017 MHz across 100-250 ms Prime idle gaps (zero NOHZ Fmax latch).
-	 */
+	/* Asymmetric cpufreq_chaos limits: C0 1000/3000us, C1 1500/0us (no C1 NOHZ latch). */
 	{
 		"chaos_up0",
 		"/sys/devices/system/cpu/cpufreq/policy0/chaos/up_rate_limit_us",

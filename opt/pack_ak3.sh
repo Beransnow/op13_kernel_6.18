@@ -1,9 +1,5 @@
 #!/usr/bin/env bash
-# opt/pack_ak3.sh —— OnePlus 13 (SM8750, arm64-only) AnyKernel3 卡刷包封装
-# 目的：跨 ColorOS OTA 升级直接保留手机当前 boot 分区的 AVB VBMeta 属性
-#       （com.android.build.boot.{os_version,security_patch,fingerprint}），只替换内核 Image 与 header cmdline。
-# 输入：out/boot/boot-full.img（scripts/build_bootimg.sh 产物：Image 内已含 zstd 驱动层 + CONFIG_CMDLINE）
-# 输出：out/boot/op13-6.18-ak3.zip + out/boot/op13-6.18-ak3.zip.sha256
+# OnePlus 13 (SM8750, arm64-only) AnyKernel3 打包（保留手机当前 OTA 的 AVB/安全补丁属性）
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
@@ -22,10 +18,7 @@ UNPACK=$ROOT/src/mkbootimg/unpack_bootimg.py
 REL=$(cat out/gki/include/config/kernel.release 2>/dev/null || true)
 [ -n "$REL" ] || REL="6.18-oneplus13-4k-aosp17"
 
-# ---- 锁定上游 osm0sis/AnyKernel3 缓存（脚本 master + 纯 64 位 arm64-tools）----
-# SM8750 (Oryon) 不支持 32 位 ARM EL0，master 分支自带的 32 位 tools/* 会报 Exec format error；
-# 必须用官方 arm64-tools 分支的 64 位 aarch64 二进制（且 magiskboot v31.1 实机已验证不误拆 75 MiB 内核、
-# 正确平移 96 MiB boot 分区 AVB footer 并原样保留 OTA VBMeta 属性）。
+# SM8750 无 32 位 EL0，必须使用官方 arm64-tools
 AK3_CACHE=${AK3_CACHE:-/home/dev/k618/ak3_cache}
 AK3_REPO="https://github.com/osm0sis/AnyKernel3.git"
 AK3_BASE_REV=41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1

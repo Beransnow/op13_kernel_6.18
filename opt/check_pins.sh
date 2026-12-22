@@ -1,9 +1,5 @@
 #!/usr/bin/env bash
-# opt/check_pins.sh —— 在 scripts/fetch.sh 之前运行：已存在的源码目录必须正好在 fetch.sh 锁定的提交上。
-#
-# fetch.sh 发现目录已有 git 仓库就直接跳过，不核对版本。编译机的 src/、ref_8550/ 跨 run 保留，上游一旦
-# 改了某个锁定版本，这里会一直用旧源码、不报错。版本不符的目录在这里删掉，由 fetch.sh 按锁定版本重新拉取。
-# src/common 不在此处理（workflow 上一段已按锁定 SHA 重置，且整棵树约 2 GB）；KernelSU 由 fetch.sh 自己核对。
+# 核对已有源码目录与 scripts/fetch.sh 锁定 SHA，不符则删除重拉（src/common 由 workflow 单独处理）
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
@@ -20,8 +16,7 @@ PY
 	[ "$path" = src/common ] && continue
 	[ -d "$path/.git" ] || { echo "check_pins: $path: absent (fetch.sh fetches it)"; continue; }
 	cur=$(git -C "$path" rev-parse -q --verify HEAD 2>/dev/null || true)
-	# src/soc：fetch.sh 在锁定提交上再提交一次参考移植的 6.18 集成（"Apply reference 6.18 SoC integration"），
-	# HEAD 永远不是锁定提交；它的父提交才是。不认这一层会每次 full 都删掉 src/soc 重拉、SoC 模块从头编
+	# src/soc 顶层为 6.18 集成提交，基线在 HEAD~1
 	if [ "$cur" != "$rev" ] && [ "$path" = src/soc ] \
 		&& [ "$(git -C "$path" log -1 --format=%s 2>/dev/null)" = "Apply reference 6.18 SoC integration" ]; then
 		cur=$(git -C "$path" rev-parse -q --verify 'HEAD~1' 2>/dev/null || true)
@@ -33,15 +28,12 @@ PY
 		rm -rf "$path"
 	fi
 done
-# src/nomount：本 fork 以前自己浅克隆（--depth 1），上游 fetch.sh 现在要完整历史（NoMount 的版本号是提交数），
-# 而它见到 HEAD 对得上就跳过：浅克隆的删掉，由 fetch.sh 重新拉取
+# nomount 需完整历史计算版本号
 if [ "$(git -C src/nomount rev-parse --is-shallow-repository 2>/dev/null || true)" = true ]; then
 	echo "::warning::check_pins: src/nomount 是浅克隆（版本号会算成 1）：删除，由 fetch.sh 带完整历史重新拉取"
 	rm -rf src/nomount
 fi
-# src/soc 上的集成提交来自参考移植（ref_8550/patches/soc-sm8550.patch）：参考移植换了版本（上面删掉重拉），
-# 它的补丁可能变了而 SoC 基线没变，fetch.sh 只看顶上那个提交的标题、不会重打。随它一起重拉（opt/pins.conf 跟随
-# 参考移植时会发生）
+# ref_8550 变更时联带重拉 src/soc 重新集成
 if [ ! -d ref_8550/.git ] && [ -d src/soc/.git ]; then
 	echo "::warning::check_pins: ref_8550 要重新拉取：src/soc 一起删除，由 fetch.sh 按新的参考移植重新集成"
 	rm -rf src/soc

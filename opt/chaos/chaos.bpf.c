@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * chaos.bpf.c - General-purpose, multi-scenario sched_ext BPF scheduler (v5.8)
- * for Snapdragon 8 Elite (SM8750 Oryon 2+6: C0=cpu0..5 cap=836 max=3532 MHz,
- * C1=cpu6..7 cap=1024 max=4089 MHz, dual 12 MiB L2 clusters) paired with
- * built-in cpufreq_chaos + ColorOS semantic sensor bridge (Run #130+).
- */
+/* chaos.bpf.c - Multi-scenario sched_ext BPF scheduler for SM8750 (Oryon 2+6). */
 #include <scx/common.bpf.h>
 #include "chaos.h"
 
@@ -112,10 +107,7 @@ static const struct chaos_cfg default_cfg = {
 
 UEI_DEFINE(uei);
 
-/*
- * Auto-discovered SoC topology & EM constants (.rodata, patched by chaos.c
- * before BPF load; defaults mirror SM8750 Oryon 2+6).
- */
+/* Topology & EM constants (.rodata, patched by chaos.c before load). */
 const volatile u32 topo_c0_mask      = CHAOS_C0_MASK;
 const volatile u32 topo_c1_mask      = CHAOS_C1_MASK;
 const volatile u32 topo_pack_mask    = CHAOS_PACK_MASK;
@@ -127,9 +119,7 @@ const volatile u32 topo_c1_fmin_perf = CHAOS_C1_FMIN_PERF;
 const volatile u32 topo_c0_rep_cpu   = CHAOS_C0_START;
 const volatile u32 topo_c1_rep_cpu   = CHAOS_C1_START;
 
-/*
- * Cacheline-isolated globals to prevent cross-cluster MESI ping-pong.
- */
+/* Cacheline-isolated globals. */
 static u32 online_mask __attribute__((aligned(64))) = 0xffU;
 static u32 hotplug_gen = 1U;		/* Shares read-mostly line with online_mask */
 
@@ -988,10 +978,7 @@ static __always_inline u32 get_allowed_mask(struct task_struct *p, struct task_c
 	if (p->nr_cpus_allowed >= CHAOS_NR_CPUS)
 		return CHAOS_READ_ONCE(online_mask);
 
-	/*
-	 * Always read live p->cpus_ptr when narrowed (< 8 CPUs) so transient
-	 * migrate_disable() or racing cpuset updates can never serve a stale mask.
-	 */
+	/* Always read live p->cpus_ptr when narrowed to avoid stale cpuset/migrate_disable masks. */
 	return update_cpumask_cache(p, p->cpus_ptr, tctx, false);
 }
 
@@ -1090,10 +1077,6 @@ static __always_inline void record_t0_latency(struct chaos_stats *st, u64 lat_ns
 		stat_inc(st, STAT_LAT_GE8M);
 }
 
-/*
- * Current frequency-scaled capacity of @cpu in system-normalized units:
- * C0 ranges [~104..836], C1 ranges [~128..1024].
- */
 static __always_inline u32 cpu_cap_cur(s32 cpu)
 {
 	u32 cluster_cap = is_c1_cpu(cpu) ? topo_c1_cap : topo_c0_cap;
@@ -1107,10 +1090,6 @@ static __always_inline u32 cpu_cap_cur(s32 cpu)
 	return (cluster_cap * fscale) >> 10;
 }
 
-/*
- * Read effective uclamp_min, uclamp_max (0..1024), and Android task_group
- * latency_sensitive flag.
- */
 static __always_inline void read_task_hints(struct task_struct *p,
 					    struct task_ctx *tctx, u64 now,
 					    u32 *out_umin, u32 *out_umax,
@@ -1212,9 +1191,6 @@ static __always_inline void cctx_rollover_slow(s32 cpu, u64 now, u64 elapsed, u3
 	cctx->busy_ns = 0;
 }
 
-/*
- * Account busy time into per-CPU aggregated cctx->util_ewma (Track B).
- */
 static __always_inline void cctx_account_busy(struct cpu_ctx *cctx, s32 cpu,
 					      u64 now, bool is_stop, bool force_sat)
 {
@@ -1240,9 +1216,7 @@ static __always_inline void cctx_account_busy(struct cpu_ctx *cctx, s32 cpu,
 		cctx_rollover_slow(cpu, now, elapsed, force_sat ? 1U : 0U);
 }
 
-/*
- * Single-layer DVFS update driving built-in cpufreq_chaos (exact 1:1 mapping).
- */
+/* Single-layer DVFS driving cpufreq_chaos (1:1). */
 static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 					   struct cpu_ctx *cctx,
 					   struct chaos_stats *st, u64 now,
@@ -1265,11 +1239,6 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 
 		if ((factive & CHAOS_FBG_GRP_CRIT_MASK) && fputil >= 120) {
 			if (factive & CHAOS_FBG_GRP_GAME) {
-				/*
-				 * Sustained game synergy: tighter 110% thermal headroom
-				 * (avoids over-volting above SM8750 EM knee) + 1152 MHz
-				 * (+0.15% EM cost) floor for frame-eligible game threads.
-				 */
 				if (headroom < 110)
 					headroom = 110;
 				if (tier == TIER_INTERACTIVE && frame_elig && c0_floor < 330U)
@@ -1279,11 +1248,6 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 				if (headroom < 110)
 					headroom = 110;
 				if (tier == TIER_INTERACTIVE && frame_elig && fputil >= 180) {
-					/*
-					 * Proportional SM8750 EM golden sweet-spot floor from fputil:
-					 * 960 MHz (perf~280) for light scroll up to 1555 MHz (perf~450)
-					 * for heavy 120Hz feeds; higher demand scales naturally via 110%.
-					 */
 					u32 f_floor = 220U + (fputil >> 2);
 
 					if (f_floor < 280U)
@@ -1418,9 +1382,7 @@ static __always_inline void drop_cpuperf_idle(s32 cpu, struct cpu_ctx *cctx,
 	scx_bpf_cpuperf_set(cpu, 0);
 }
 
-/*
- * 4-Tier autonomous classification + EM-aligned C1 Prime promotion logic.
- */
+/* 4-Tier task classification + C1 promotion. */
 static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tctx,
 				      const struct chaos_cfg *c,
 				      struct chaos_stats *st,
@@ -1469,12 +1431,7 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 	*out_umin = umin;
 	*out_umax = umax;
 
-	/*
-	 * Instant launch boost for newly spawned foreground/UI/display threads
-	 * (lat_sens=1, e.g. WeChat/Bilibili/Chrome main & RenderThread): seed
-	 * util_ewma=384 once on first wakeup so cold start hits ~1.8 GHz at t=0
-	 * instead of crawling from 556 MHz over 16 ms. Zero cost for idle/BG tasks.
-	 */
+	/* Seed util_ewma once on first wakeup for new latency-sensitive UI threads. */
 	if (tctx && tctx->last_run_ts == 0 && tctx->util_ewma == 0 &&
 	    lat_sens && !is_kthread)
 		tctx->util_ewma = 260;
@@ -1760,10 +1717,7 @@ s32 BPF_STRUCT_OPS(chaos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wa
 		}
 		if (cpu < 0)
 			cpu = claim_idle_mask(idle_avail & topo_c0_mask);
-		/*
-		 * Synchronous wakeup on C1 when both Prime & Perf cores are busy.
-		 * Bounded sync_streak (<3) when dhint!=0 guarantees <2 ms global drain.
-		 */
+		/* Bounded SCX_WAKE_SYNC handoff on C1 when all cores busy. */
 		{
 			u32 dhint1 = CHAOS_READ_ONCE(dsq_hint_mask);
 
@@ -1855,14 +1809,7 @@ s32 BPF_STRUCT_OPS(chaos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wa
 			}
 		}
 
-		/*
-		 * All 6 C0 cores are busy.
-		 * 1) Synchronous Binder/UI/Pipe IPC (SCX_WAKE_SYNC): direct hot-L1d
-		 *    local handoff on waker CPU. Unlimited when dhint==0; bounded by
-		 *    per-CPU sync_streak < 3 when any global DSQ is non-empty (and
-		 *    never bypasses waiting DSQ_C0_CRIT), guaranteeing <2 ms drain
-		 *    and zero watchdog starvation while preserving full pipe throughput.
-		 */
+		/* C0 busy: bounded SCX_WAKE_SYNC local handoff on waker CPU. */
 		if (cpu < 0 && (wake_flags & SCX_WAKE_SYNC) && tier != TIER_BACKGROUND &&
 		    !(dhint & (1U << DSQ_C0_CRIT))) {
 			s32 wcpu = (s32)bpf_get_smp_processor_id();
@@ -1887,14 +1834,7 @@ s32 BPF_STRUCT_OPS(chaos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wa
 			}
 		}
 
-		/*
-		 * 2) Overflow to idle Prime C1 only if:
-		 *    - Not Tier 3 background;
-		 *    - For direct Tier 0: DO NOT wake C1 when a Tier 3 background
-		 *      victim on C0 can be preempted instead (stay in C0 12 MiB L2!);
-		 *    - For Tier 1/2: require real C0 backlog (>=2 queued or util>=250)
-		 *      so transient 100 us micro-bursts never wake Prime C1.
-		 */
+		/* Overflow to idle C1 only on real C0 backlog (prefer C0 T3 preemption for T0). */
 		if (cpu < 0 && tier != TIER_BACKGROUND && c->c1_overflow_t0 &&
 		    (idle_avail & topo_c1_mask)) {
 			u32 t3_c0 = CHAOS_READ_ONCE(cpu_t3_mask) & topo_c0_mask &
@@ -1978,22 +1918,14 @@ static __always_inline bool preempt_t3_mask(u32 allowed, u32 range_mask)
 	return false;
 }
 
-/*
- * Deferred-enqueue-safe DSQ bitmark: scx_bpf_dsq_insert*() inside ops.enqueue()
- * only commits to the kernel DSQ in direct_dispatch() AFTER enqueue() returns.
- * Recording dsq_enq_ts[id] before setting dsq_hint_mask prevents a concurrent
- * ops.dispatch() on another CPU from clearing the hint bit during that ~1 us gap.
- */
+/* Record dsq_enq_ts before hint bit to cover deferred direct_dispatch(). */
 static __always_inline void dsq_mark_nonempty(u32 id, u64 now)
 {
 	CHAOS_WRITE_ONCE(dsq_enq_ts[id & 7U], now ? now : 1ULL);
 	__sync_fetch_and_or(&dsq_hint_mask, 1U << id);
 }
 
-/*
- * O(1) empty-skipping DSQ consumer with 500 us direct_dispatch grace +
- * Dekker timestamp/count re-check (mathematically zero false negatives).
- */
+/* Empty-skipping DSQ consumer with 500 us direct_dispatch grace + Dekker re-check. */
 static __always_inline bool dsq_try_consume(u32 id, u64 now)
 {
 	u32 idx = id & 7U;
@@ -2003,11 +1935,6 @@ static __always_inline bool dsq_try_consume(u32 id, u64 now)
 		return false;
 	if (scx_bpf_dsq_move_to_local(id))
 		return true;
-	/*
-	 * Only clear hint bit when queue is truly empty AND >= 500 us has elapsed
-	 * since the last enqueue (guaranteeing any IRQ-disabled direct_dispatch()
-	 * has already committed), then re-check both nr_queued and dsq_enq_ts.
-	 */
 	if (scx_bpf_dsq_nr_queued(id) == 0) {
 		u64 lts = CHAOS_READ_ONCE(dsq_enq_ts[idx]);
 
@@ -2051,11 +1978,7 @@ void BPF_STRUCT_OPS(chaos_enqueue, struct task_struct *p, u64 enq_flags)
 
 	bool heavy_game = tctx && tctx->vendor_heavy && is_game_active(now);
 
-	/*
-	 * Zero-contention fast path for per-CPU pinned tasks (ksoftirqd/N,
-	 * kworker/N:*, erofs_worker/N): dispatch straight to their sole CPU's
-	 * SCX_DSQ_LOCAL instead of bouncing through global DSQ_FALLBACK.
-	 */
+	/* Per-CPU pinned task fast path -> SCX_DSQ_LOCAL. */
 	if (p->nr_cpus_allowed == 1 && !(enq_flags & SCX_ENQ_REENQ)) {
 		s32 tcpu = scx_bpf_task_cpu(p);
 
@@ -2087,11 +2010,7 @@ void BPF_STRUCT_OPS(chaos_enqueue, struct task_struct *p, u64 enq_flags)
 		return;
 	}
 
-	/*
-	 * Anti-C1-pileup: when both Prime cores are busy and DSQ_C1_CRIT already
-	 * has waiting threads (>=1 in active game, >=2 for general UI/launch bursts),
-	 * steer excess heavy threads onto C0 Perf (3.53 GHz, 6 cores, 12 MiB L2).
-	 */
+	/* Anti-C1-pileup: steer excess heavy threads to C0 when DSQ_C1_CRIT is queued. */
 	if (want_c1 && mask_allows_all_c1(allowed)) {
 		if (CHAOS_READ_ONCE(dsq_hint_mask) & (1U << DSQ_C1_CRIT)) {
 			s32 c1_q = scx_bpf_dsq_nr_queued(DSQ_C1_CRIT);
@@ -2582,12 +2501,7 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 		}
 	}
 
-	/*
-	 * One-shot post-attach 8-CPU sweep (zero bpf_timer, 100% deadlock-free):
-	 * scx_enable() initializes every CPU's rq->scx.cpuperf_target to 1024.
-	 * Kick any unvisited CPU once 5 ms after attach so drop_cpuperf_idle()
-	 * zeroes its target without ever calling bpf_timer_start() under rq->lock.
-	 */
+	/* One-shot post-attach kick to clear initial cpuperf_target=1024 without bpf_timer. */
 	{
 		u64 its = CHAOS_READ_ONCE(init_flush_ts);
 

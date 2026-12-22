@@ -1,25 +1,5 @@
 #!/usr/bin/env python3
-"""opt/pgo.py <src/common> -- Clang instrumented PGO: profile-use and CS-PGO generation.
-
-Runs from tools/prep_common.sh after tools/perf_tune.py and opt/thinlto.py when
-OP13_PGO=use or csgen (the workflow's pgo input). The use side adds the
--fprofile-use flags to the kernel's own KBUILD_CFLAGS/KBUILD_LDFLAGS only: the
-block sits inside "ifndef KBUILD_EXTMOD", so vendor modules never see them.
-
-The csgen side converts scripts/Makefile.pgo from -fprofile-generate to
--fprofile-use=<PROFILE> -fcs-profile-generate, mirrors gen's value-profiling
-CFLAGS, marks the exported raw header as IR|CSIR, and excludes the PGO runtime
-and the existing early-boot PGO opt-outs from Full LTO (ld.lld would otherwise
-insert CS instrumentation at LTO link time). Its LTO link options go only into
-vmlinux-o-ld-args-y in scripts/Makefile.vmlinux_o (LD vmlinux.o), never into
-KBUILD_LDFLAGS, because in-tree .ko module prelinks must not be instrumented.
-The use path follows the same vmlinux.o-only link-flag rule.
-
-The profile is checked up front (-fprofile-use= on a missing file is a build
-error much later) and each extra flag is probed with the compiler/linker that
-is actually on PATH, so an option the toolchain does not know is left out
-instead of failing the build with -Werror=unused-command-line-argument.
-"""
+"""Clang IR-PGO / CS-PGO 注入（OP13_PGO=use|csgen；仅作用于内核，LTO 链接参数仅挂 vmlinux.o）。"""
 import os
 import re
 import shutil
@@ -42,14 +22,7 @@ def clang_ok(*flags):
 
 
 def lld_lto_flag_ok(flag_args):
-    """Probe an LTO backend option by doing the real thing.
-
-    Compile a tiny ThinLTO bitcode object with clang and relink it with
-    "ld.lld -r <flag_args>". "ld.lld --help" only lists driver options, never
-    the LLVM backend options forwarded through -mllvm/-plugin-opt, so grepping
-    it always reported "no" for -split-machine-functions and the kernel link
-    silently lost the cold block splitting.
-    """
+    """Probe an ld.lld LTO backend flag via a tiny ThinLTO relink."""
     with tempfile.TemporaryDirectory(prefix="pgo-probe-") as tmp:
         c_src = os.path.join(tmp, "probe.c")
         obj = os.path.join(tmp, "probe.o")
@@ -163,12 +136,7 @@ def _wire_use_cs_profile_lto():
         print("pgo: ld.lld --no-lto-pgo-warn-mismatch: accepted")
     else:
         print("pgo: ld.lld --no-lto-pgo-warn-mismatch: not accepted, left out")
-    # LLVM 22 PGOUseFunc::populateCounters unconditionally warns "Profile in <fn>
-    # partially ignored" for functions with no return path.  Under CONFIG_WERROR=y
-    # --fatal-warnings turns that benign warning into an LD vmlinux.o failure.
-    # Cancel only fatal warnings for the vmlinux.o link (the warning still prints;
-    # real linker errors still fail); .ko prelinks and final vmlinux keep
-    # --fatal-warnings.
+    # 避免 LLVM 22 PGOUseFunc 良性警告在 --fatal-warnings 下中断 LD vmlinux.o
     if lld_lto_flag_ok(["--no-fatal-warnings"]):
         flags.append("--no-fatal-warnings")
         print("pgo: ld.lld --no-fatal-warnings: accepted")
@@ -184,10 +152,6 @@ def _wire_use_cs_profile_lto():
     if addition in t:
         print("pgo: CS-PGO LTO profile already wired for vmlinux.o: %s" % PROFILE)
         return
-    # A dirty tree may still carry the old CS-PGO line (without --no-fatal-warnings)
-    # under this marker.  Replace that whole block in place so an upgrade can
-    # never leave two vmlinux-o-ld-args-y lines behind.  gki_only/full builds
-    # reset src/common every time, so a clean tree simply falls through to anchor.
     if csmark in t:
         t, n = re.subn(re.escape(csmark) + r"vmlinux-o-ld-args-y \+= [^\n]*\n", addition, t)
         if n != 1:
@@ -205,14 +169,8 @@ def csgen():
     if not PROFILE or not os.path.isfile(PROFILE) or os.path.getsize(PROFILE) == 0:
         sys.exit("pgo: OP13_PGO=csgen but OP13_PGO_PROFILE '%s' is missing or empty" % PROFILE)
 
-    # The normal instrumented build's Makefile.pgo line is the exact anchor
-    # expected here. Replace its whole CFLAGS_PGO_CLANG assignment only; the
-    # surrounding rules and CONFIG_PGO_CLANG guard stay untouched.
     mk_path = os.path.join(C, "scripts/Makefile.pgo")
     t = _read(mk_path)
-    # Mirror gen's value-profiling flags in CFLAGS_PGO_CLANG as well. The CS
-    # instrumentation itself is emitted by the LTO backend below, but keeping
-    # the same front-end/flags avoids non-LTO and front-end-only differences.
     new_line = ("CFLAGS_PGO_CLANG := -fprofile-use=%s -fcs-profile-generate "
                 "-fprofile-update=atomic -mllvm -vp-static-alloc=true "
                 "-mllvm -vp-counters-per-site=0 -mllvm -no-pgo-warn-mismatch "
@@ -231,18 +189,13 @@ def csgen():
     else:
         print("pgo: csgen: scripts/Makefile.pgo already carries CS-PGO flags")
 
-    # LLVM 22 InstrProfData.inc: VARIANT_MASK_IR_PROF=1<<56 and
-    # VARIANT_MASK_CSIR_PROF=1<<57.  fs.c exports PGO_RAW_VERSION_IR in the raw
-    # profile header; include both bits so llvm-profdata recognizes CS records.
+    # IR|CSIR 掩码（1<<56 | 1<<57）
     _patch_csgen("kernel/pgo/pgo.h",
                  "#define PGO_RAW_VERSION_IR\t(PGO_RAW_VERSION | (1ULL << 56))",
                  "#define PGO_RAW_VERSION_IR\t(PGO_RAW_VERSION | (1ULL << 56) | (1ULL << 57))",
                  "kernel/pgo/pgo.h raw version IR|CSIR mask")
 
-    # PGO_PROFILE := n only removes CFLAGS_PGO_CLANG; ld.lld inserts the CS
-    # instrumentation at the Full LTO link and would instrument these LTO
-    # bitcode objects anyway. Keep the runtime and the pre-existing early-boot
-    # PGO opt-outs out of LTO on the csgen path.
+    # 运行时及早期启动目标排除 LTO，防 ld.lld 在链接期插桩
     _patch_csgen("kernel/pgo/Makefile",
                  "PGO_PROFILE := n\n\nobj-y += instrument.o",
                  "PGO_PROFILE := n\n"
@@ -287,9 +240,7 @@ def csgen():
         else:
             print("pgo: csgen: LTO option not accepted, left out: %s" % " ".join(flag_args))
 
-    # Only the LD vmlinux.o recipe consumes vmlinux-o-ld-args-y. Keeping these
-    # flags there (not in global KBUILD_LDFLAGS) stops LD -r .ko prelinks from
-    # receiving CS instrumentation and the runtime symbols they cannot resolve.
+    # 仅挂 vmlinux-o-ld-args-y，避免对 .ko 预链接插桩
     anchor = "vmlinux-o-ld-args-$(CONFIG_BUILTIN_MODULE_RANGES)\t+= -Map=$@.map\n"
     addition = ("# op13 fork: csgen Full LTO flags only for the vmlinux.o link (opt/pgo.py)\n"
                 "vmlinux-o-ld-args-y += " + " ".join(ldflags) + "\n")
@@ -308,15 +259,6 @@ def main():
     if not PROFILE or not os.path.isfile(PROFILE) or os.path.getsize(PROFILE) == 0:
         sys.exit("pgo: OP13_PGO=use but OP13_PGO_PROFILE '%s' is missing or empty" % PROFILE)
 
-    # Value profiling (indirect call targets + memop sizes) is enabled by
-    # default to match scripts/Makefile.pgo; set OP13_PGO_DISABLE_VP=1 only
-    # when reusing an older pre-VP profdata built with -disable-vp=true.
-    # -no-pgo-warn-mismatch: a handful of functions (arch_bpf_stack_walk,
-    # __efi_soft_reserve_enabled here) have a CFG hash different from the
-    # instrumented image, which the backend turns into a hard error through
-    # -Werror,-Wbackend-plugin "function control flow change detected". Their
-    # profile counts are zero anyway, so discarding them costs nothing; the
-    # rest of the profile still applies.
     cflags = ["-mllvm", "-no-pgo-warn-mismatch",
               "-fprofile-use=" + PROFILE,
               "-Wno-profile-instr-out-of-date",
@@ -334,17 +276,11 @@ def main():
     else:
         print("pgo: -fsplit-machine-functions: not accepted by clang, left out")
 
-    # The mismatch check runs again in the ThinLTO backend, so silence it there
-    # too, where the code is actually generated.
     ldflags = ["-mllvm -no-pgo-warn-mismatch"]
-    # Explicit call-graph function ordering (cdsort) from PGO edge weights.
     r_help = subprocess.run(["ld.lld", "--help"], capture_output=True, text=True)
     if r_help.returncode == 0 and "--call-graph-profile-sort" in r_help.stdout:
         ldflags.append("--call-graph-profile-sort=cdsort")
         print("pgo: ld.lld --call-graph-profile-sort=cdsort: enabled")
-    # The split itself happens in the LTO backend, so the option has to reach
-    # ld.lld; both spellings are equivalent in LLVM 22, prefer the -mllvm one
-    # the rest of the fork's LTO flags use.
     for flag_args in (["-mllvm", "-split-machine-functions"],
                       ["-plugin-opt=-split-machine-functions"]):
         if lld_lto_flag_ok(flag_args):
@@ -359,10 +295,6 @@ def main():
         ldflags.append("-mllvm -enable-ext-tsp-block-placement=true")
         print("pgo: LTO backend ExtTSP block placement: enabled")
 
-    # The merged profile can carry both B1 IR/VP and the second-level CSIR
-    # records. LLVM only consumes CS records in the LTO backend when the CS
-    # profile is passed to ld.lld, so add that flag to vmlinux.o's link args
-    # (never the global KBUILD_LDFLAGS/.ko prelinks) when CS data is present.
     _wire_use_cs_profile_lto()
 
     rel = "Makefile"

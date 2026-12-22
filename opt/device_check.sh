@@ -1,10 +1,5 @@
 #!/system/bin/sh
-# opt/device_check.sh —— 刷机后的实机验收 + 性能基线（在手机上以 root 运行，toybox sh）
-#
-#   adb push opt/device_check.sh /data/local/tmp/ && adb shell su -c 'sh /data/local/tmp/device_check.sh'
-#
-# 每行 "key: value"，键名固定，前后两次的输出可以直接 diff。检查项不通过的行以 "FAIL " 开头，有 FAIL 时
-# 退出码为 1。开机后尽早跑一次（dmesg 从 0 秒起），用上几小时后再跑一次（qdss 警告等只在久用后出现）。
+# 刷机后实机验收与基线输出（root，每行 key: value 便于 diff）
 
 fails=0
 say() { echo "$1: $2"; }
@@ -58,8 +53,7 @@ sp=$(pidof shsusrd); sr=$(cnt "Service 'vendor.shsusrd'.*exited" "$DM")
 check rmnet_shs "$([ "$shs" = 6 ] && [ -n "$sp" ] && [ "$sr" = 0 ] && echo 0 || echo 1)" "nodes=$shs shsusrd=${sp:-none} restarts=$sr"
 wf=$(cmd wifi status 2>/dev/null | head -1)
 say wifi "$wf"
-# 蜂窝数据：Wi-Fi 是默认网络、且没开"移动数据始终开启"时，系统会主动断开蜂窝数据（不算故障）；
-# 这时只要求蜂窝在网（数据注册 IN_SERVICE）。要实测蜂窝上网，关掉 Wi-Fi 再跑
+# Wi-Fi 为默认网络时蜂窝待机属正常，仅检查 IN_SERVICE
 ds=$(dumpsys telephony.registry 2>/dev/null | grep -oE 'mDataConnectionState=[0-9]+' | cut -d= -f2 | tr '\n' ',')
 reg=$(dumpsys telephony.registry 2>/dev/null | grep 'mServiceState=' | grep -c 'mDataRegState=0(IN_SERVICE)')
 dflt=$(dumpsys connectivity 2>/dev/null | grep -A0 -m1 'Active default network' | grep -oE '[0-9]+$')
@@ -96,13 +90,11 @@ for p in /sys/devices/system/cpu/cpufreq/policy*; do
 	say "cpufreq_$(basename $p)" "cpus=$(cat $p/related_cpus | tr ' ' ',') gov=$(cat $p/scaling_governor) cur=$(( $(cat $p/scaling_cur_freq) / 1000 ))MHz range=$(( $(cat $p/scaling_min_freq) / 1000 ))-$(( $(cat $p/scaling_max_freq) / 1000 ))MHz"
 done
 say mem "$(awk '/^MemTotal|^MemAvailable|^SwapTotal|^SwapFree/ {printf "%s=%dMB ", $1, $2/1024}' /proc/meminfo)"
-# （sh 的整数是 32 位：字节数用 awk 算）
 if [ -d /sys/block/zram0 ]; then
 	say zram "$(cat /sys/block/zram0/comp_algorithm 2>/dev/null | grep -oE '\[[a-z0-9-]+\]') disksize=$(awk '{printf "%dMB", $1/1048576}' /sys/block/zram0/disksize 2>/dev/null)"
 else
 	say zram "absent"
 fi
-# memcomp（CONFIG_MEMCOMP=y）：zram 关闭时的内存压缩。stat 的三列是字节数，同样用 awk 算
 if [ -r /sys/kernel/mm/memcomp/stat ]; then
 	say memcomp "$(awk -v comp="$(cat /sys/kernel/mm/memcomp/compressor 2>/dev/null || echo unknown)" '{r=$2>0?$1/$2:0; printf "comp=%s stored=%dMB compr=%dMB pool=%dMB ratio=%.2fx", comp, $1/1048576, $2/1048576, $3/1048576, r}' /sys/kernel/mm/memcomp/stat)"
 else

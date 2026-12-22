@@ -1,11 +1,9 @@
-# 一加 13 实测加载 qca_cld3_peach_v2，以下两份 WiFi 驱动合计 47.74 MiB 永不加载
+# 冗余 WiFi / 调试 / 平板模块
 qca_cld3_peach
 qca_cld3_kiwi_v2
-# 内核锁压测调试模块
 oplus_lock_torture
-# 一加平板磁吸键盘驱动（一加 13 无 pogo 硬件；ThinLTO 下 test_mode_store 栈帧 2544 > 2048 B）
 oplus_bsp_pogo_keyboard
-# Phase B: 异平台高通芯片驱动（一加 13 为 sun；原厂 modules.load 会误加载进常驻内存）
+# 非 sun 异平台模块
 cambistmclkcc-tuna
 camcc-kera
 camcc-tuna
@@ -23,12 +21,9 @@ pinctrl-tuna
 qnoc-kera
 qnoc-tuna
 videocc-tuna
-# tuna 的 TCSR 时钟（原厂 first_stage.load 里有，一加 13 是 sun，用 tcsrcc-sun）；op13 源码在 6.18 上
-# 每次都编不过（TCSR_PCIE_1_CLKREF_EN 未定义），只留下一条 FAILED
 tcsrcc-tuna
-# Phase B: 集成 WiFi 驱动（一加 13 用 PCIe cnss2 + qca_cld3_peach_v2，实机未加载）
 icnss2
-# Phase B-1: 主动禁用的 GKI 模块（避免 build_vendor.sh 报 not built 假红）
+# 禁用 GKI 模块
 kheaders
 macsec
 can_dev
@@ -50,11 +45,6 @@ ieee802154_6lowpan
 ieee802154
 ieee802154_socket
 mac802154
-# 内存泄漏调试模块：op13 版在 6.18 编不过（引用 mm/slab.h 内部结构），op15 版自带一份 6.12 的
-# slub 内部结构副本（enum stat_item、kmem_cache_cpu、kmem_cache_node），与 6.18 的 sheaves/barn
-# 布局不符；默认 kmalloc_debug=1 加载即挂 kmalloc_slab 钩子，一旦被写 proc 打开就按 6.12 语义操作
-# 6.18 的 slab。纯调试功能，不加载以排除内存损坏风险。
+# 6.12 slab 结构不兼容调试模块 & OP13 无插件的 HMBird 模块
 oplus_bsp_memleak_detect
-# HMBird（一加 15 的 sched_ext 调度）内核侧：只建 /proc/hmbird_sched 参数节点，无导出、无模块依赖；一加 13 的 ROM
-# 没有它的用户态插件与 HAL，实机 scx_enable=0、无进程读写。用户态管理器由内置 KernelSU 的 init.rc 片段关掉（opt/ksu_rc.py）
 oplus_bsp_sched_ext

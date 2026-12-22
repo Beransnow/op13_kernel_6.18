@@ -1,30 +1,5 @@
 #!/usr/bin/env python3
-"""opt/apply_inject.py —— fork 专属的构建期注入（opt/apply.sh 调用；幂等）。
-
-上游 palazik/op13_kernel_6.18 已包含性能层（perf/、tools/perf_tune.py，OP13_PERF=1）、zstd 驱动层和
-op13 驱动修复（rmnet_shs/perf、mm_osvelte、shutdown_detect、io_metrics、GSI）。这里只放上游没有、
-本 fork 要保留的部分：
-- 内置 KernelSU（tiann/KernelSU，src/KernelSU-LKM；版本见 opt/pins.conf）：tools/prep_common.sh 接入源码，
-  tools/config_gki.sh 打开 opt/gki.conf 的开关并逐条核对（NoMount 自上游 3b496e4 起由上游内置）
-- fgetpriority（aerath-stuff/fgetpriority，GPL-2.0）：scripts/fetch.sh 注入 src/fgetpriority；tools/prep_common.sh
-  接 drivers/fgetpriority（gki_only 首次自动浅克隆）；opt/gki.conf 打开开关，opt/pins.conf 跟 master
-- 内核名后缀 kernel_suffix 与构建标识：scripts/env.sh、tools/config_gki.sh、scripts/build_gki.sh
-- 模块裁剪 opt/mods-drop.txt：scripts/build_vendor.sh 不编，scripts/build_bootimg.sh 不进镜像
-- 构建提速：vendor-prep-cache、pass 1 跳过必败的 peach、strip+sign 并行、不再链接用不上的 boot.img
-- 修复落地检查：上游 oplus_fix.py 对 op13 树的修复必须真的落地（它找不到原文时静默跳过）
-- fork 自己的 vendor 源码修复 opt/vendor_fix.py（只放上游 scripts/vendor_fix.py 没有的）：scripts/build_vendor.sh
-  在 op13 树上、上游的修复之后、存缓存之前调用（显示驱动由 build_display.sh 从这棵树拷，一并生效）
-- memcomp（OP13_MEMCOMP=1）：tools/prep_common.sh 打 opt/memcomp/*.patch，tools/config_gki.sh 并入
-  opt/memcomp/gki.conf、perf/gki.conf 去掉 zram 开关，模块裁剪并入 opt/memcomp/mods-drop.txt
-- opt/patches/*.patch：Linux 7.0 folio_zero_user 连续页清零的反移植（arm64 clear_pages()），
-  OP13_PERF=1 时由 tools/prep_common.sh 按序 git apply（memcomp 之后、common_fix.py 之前）
-- LTO（上游 093bbed 去掉了 ThinLTO）：tools/prep_common.sh 调用 opt/thinlto.py，opt/gki.conf 打开
-  LTO_CLANG_FULL（THIN 仍可用，改回即回退）、关闭 MODVERSIONS/GENDWARFKSYMS，tools/config_gki.sh
-  的必开检查随之去掉 GENDWARFKSYMS
-CI 的 if: always() 步骤用 git checkout -- scripts/ tools/ 还原。
---fetch-only <root>：只注入 scripts/fetch.sh 的 fgetpriority 输入，供 workflow 在 opt/pins.py 之前调用；
-  opt/apply.sh 完整注入也会执行同一函数（幂等）。
-"""
+"""Fork 构建期注入（opt/apply.sh 调用，幂等；--fetch-only 仅注入 fetch.sh）。"""
 import os
 import pathlib
 import subprocess
@@ -54,10 +29,7 @@ PARALLEL_STRIP_BLOCK = r'''# op13: parallel strip+sign（xargs -P，任一失败
 
 '''
 
-KSU_BLOCK = r'''# ---- op13 fork: KernelSU 内置（opt/apply.sh 注入；上游改成了可加载模块 scripts/build_ksu_lkm.sh）----
-# 源码用上游 scripts/fetch.sh 锁定的 tiann/KernelSU（src/KernelSU-LKM），按其 kernel/setup.sh 的方式
-# 接入 drivers/kernelsu（链接、Makefile 一行、drivers 菜单里的 Kconfig）；链接保留 KernelSU 自己的
-# git 树，其 Kbuild 从中算版本号。CONFIG_KSU 由 opt/gki.conf 打开（tools/config_gki.sh 注入）
+KSU_BLOCK = r'''# ---- op13 fork: KernelSU 内置 ----
 KSU_SRC=$ROOT/src/KernelSU-LKM/kernel
 [ -f "$KSU_SRC/Kbuild" ] || { echo "KernelSU: $KSU_SRC missing (scripts/fetch.sh)"; exit 1; }
 ln -sfn ../../KernelSU-LKM/kernel "$C/drivers/kernelsu"
@@ -67,8 +39,6 @@ grep -q 'source "drivers/kernelsu/Kconfig"' "$C/drivers/Kconfig" \
 	|| sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' "$C/drivers/Kconfig"
 [ "$(grep -c 'source "drivers/kernelsu/Kconfig"' "$C/drivers/Kconfig")" = 1 ] \
 	|| { echo "KernelSU: Kconfig edit failed"; exit 1; }
-# 它注入 init.rc 的片段里加上 HMBird 管理器关闭（opt/ksu_rc.py：一加 13 的 ROM 没有其插件，6.18 上崩溃循环）。
-# 先还原这个文件：src/KernelSU-LKM 跨 run 保留，上次的改动不能叠加
 git -C "$ROOT/src/KernelSU-LKM" checkout -q -- kernel/runtime/ksud_integration.c
 python3 -I "$ROOT/opt/ksu_rc.py" "$ROOT/src/KernelSU-LKM"
 echo "KernelSU: tiann $(git -C "$ROOT/src/KernelSU-LKM" rev-parse --short HEAD) built in as drivers/kernelsu"
@@ -76,13 +46,9 @@ echo "KernelSU: tiann $(git -C "$ROOT/src/KernelSU-LKM" rev-parse --short HEAD) 
 '''
 
 FGETPRIORITY_URL = "https://github.com/aerath-stuff/fgetpriority.git"
-# master at audit time (2026-12-18); opt/pins.conf follows master at build time, this is the upstream pin
 FGETPRIORITY_SHA = "a02e9b38495a9e6fddc6452e6ea7fc273e871c67"
 
-FGETPRIORITY_BLOCK = r'''# ---- op13 fork: fgetpriority 内置（opt/apply.sh 注入；aerath-stuff/fgetpriority, GPL-2.0）----
-# 上游 51a4f68 的接入点改由 opt 注入：drivers/fgetpriority 软链、Makefile 一行、Kconfig source；
-# CONFIG_FGETPRIORITY 由 opt/gki.conf 打开并逐条核对。gki_only 不走 scripts/fetch.sh，首次在这里
-# 浅克隆（只写 src/fgetpriority；下一次复用；full 时由 fetch.sh/opt/pins.conf 管）。
+FGETPRIORITY_BLOCK = r'''# ---- op13 fork: fgetpriority 内置 ----
 FGP_URL=https://github.com/aerath-stuff/fgetpriority.git
 FGP_SRC=$ROOT/src/fgetpriority/kernel
 if [ ! -f "$FGP_SRC/Kconfig" ]; then
@@ -109,16 +75,10 @@ echo "fgetpriority: $(git -C "$ROOT/src/fgetpriority" rev-parse --short HEAD) as
 
 '''
 
-CONFIG_FORK = r'''# ---- op13 fork: opt/gki.conf 开关（opt/apply.sh 注入；olddefconfig 之后在文件末尾逐条核对）----
+CONFIG_FORK = r'''# ---- op13 fork: opt/gki.conf 开关 ----
 OP13_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-# memcomp（workflow 的 memcomp 输入）：opt/memcomp/gki.conf 一起生效、一起核对
 OP13_FORK_CONF=("$OP13_ROOT/opt/gki.conf")
 [ "${OP13_MEMCOMP:-0}" = 1 ] && OP13_FORK_CONF+=("$OP13_ROOT/opt/memcomp/gki.conf")
-# LTO 模式（workflow 的 lto 输入：thin / full / none，默认 thin）
-# full 模式下全程序跨文件内联（叠加 PGO）会让个别独立 kthread（如 f2fs issue_checkpoint_thread，
-# 栈帧 2128 B）略超默认 2048 B；arm64 内核栈为 16 KB，与上游 perf_tune.py 对外置模块一致放宽到 3072 B。
-# csgen 插桩期 issue_checkpoint_thread 栈帧增至 3232 B，仅在 csgen 临时采集包放宽至 4096 B，
-# 日用 use/off 保持 3072 B。
 _OP13_FW=3072
 [ "${OP13_PGO:-off}" = csgen ] && _OP13_FW=4096
 case "${OP13_LTO:-thin}" in
@@ -127,9 +87,6 @@ full) printf -- "-d LTO_NONE\n-d LTO_CLANG_THIN\n-e LTO_CLANG_FULL\n--set-val FR
 none) printf -- '-e LTO_NONE\n-d LTO_CLANG_THIN\n-d LTO_CLANG_FULL\n' > "$O/../lto-gki.conf"; OP13_FORK_CONF+=("$O/../lto-gki.conf") ;;
 *) echo "config_gki: invalid OP13_LTO=${OP13_LTO}"; exit 1 ;;
 esac
-# 插桩 PGO（workflow 的 pgo 输入）：gen 打开 CONFIG_PGO_CLANG（-fprofile-generate 收集计数），
-# csgen 同样打开 CONFIG_PGO_CLANG（opt/pgo.py 在 Full LTO 注入 CS-PGO 收集），use 关掉插桩、
-# 由 opt/pgo.py 注入 -fprofile-use；三种模式都关 AutoFDO，避免两套 profile 打架
 case "${OP13_PGO:-off}" in
 gen|csgen) printf -- '-e PGO_CLANG\n-d AUTOFDO_CLANG\n' > "$O/../pgo-gki.conf"; OP13_FORK_CONF+=("$O/../pgo-gki.conf") ;;
 use) printf -- '-d PGO_CLANG\n-d AUTOFDO_CLANG\n' > "$O/../pgo-gki.conf"; OP13_FORK_CONF+=("$O/../pgo-gki.conf") ;;
@@ -138,16 +95,7 @@ OP13_FORK_SW=$(cat "${OP13_FORK_CONF[@]}" | grep -vE '^[[:space:]]*(#|$)' | tr '
 [ -n "$OP13_FORK_SW" ] && $C/scripts/config --file "$O/.config" $OP13_FORK_SW
 '''
 
-# memcomp 没有 zram：perf/gki.conf 里的 zram 开关（后端、默认算法）不可能生效，上游的逐条核对会中止构建。
-# OP13_MEMCOMP=1 时 perf 开关取自去掉 ZRAM_* 行的副本，设置和核对都用它（run #57）
-PERF_MEMCOMP = r'''# ---- op13 fork: memcomp / 插桩 PGO 时 perf/gki.conf 用过滤副本（opt/apply.sh 注入）----
-# memcomp 没有 zram（ZRAM_* 开关不可能生效）；插桩 PGO（OP13_PGO=gen/csgen/use）必定关掉 AutoFDO
-# （PGO_CLANG 与 AUTOFDO_CLANG 互斥）；DAMON 被 opt/gki.conf 的 -d DAMON 关掉时，它下面的
-# DAMON_RECLAIM / DAMON_LRU_SORT 也起不来；KFENCE 被 -d KFENCE 关掉时，其子开关
-# KFENCE_SAMPLE_INTERVAL / KFENCE_STATIC_KEYS 也同步过滤。设置和末尾逐条核对都必须读同一份
-# 过滤后的文件，否则这些被反设的开关会被判成 "did not take"。
-# opt/gki.conf 启用内置 Rust Binder 时，perf/gki.conf 的 -d ANDROID_BINDER_IPC_RUST 也同步过滤，
-# 避免设置与末尾逐条核对读到互相矛盾的两份配置。
+PERF_MEMCOMP = r'''# ---- op13 fork: 过滤与 fork 互斥的 perf/gki.conf 开关 ----
 OP13_PERF_CONF=$ROOT/perf/gki.conf
 OP13_DAMON_OFF=0
 OP13_KFENCE_OFF=0
@@ -190,12 +138,10 @@ CONFIG_FORK_CHECK = r'''# ---- op13 fork: opt/gki.conf 关掉了 GENDWARFKSYMS�
 grep -qx -- '-d GENDWARFKSYMS' "$OP13_ROOT/opt/gki.conf" && CHECK=$(echo " $CHECK " | sed -e 's/ GENDWARFKSYMS / /')
 '''
 
-THINLTO_BLOCK = r'''# ---- op13 fork: LTO 链接参数（opt/apply.sh 注入；OP13_LTO=thin/full 时调用 opt/thinlto.py，none 跳过）----
+THINLTO_BLOCK = r'''# ---- op13 fork: LTO 链接参数 ----
 if [ "${OP13_LTO:-thin}" != none ]; then
 	python3 -I "$ROOT/opt/thinlto.py" "$C"
 fi
-# ---- op13 fork: memcomp（workflow 的 memcomp 输入，OP13_MEMCOMP=1；opt/memcomp/*.patch，不含写回 swap）----
-# src/common 每次构建前都还原成干净的工作树，这里按序打一遍；有一个打不上就中止
 if [ "${OP13_MEMCOMP:-0}" = 1 ]; then
 	for p in "$ROOT"/opt/memcomp/*.patch; do
 		git -C "$C" apply "$p" || { echo "memcomp: $(basename "$p") does not apply"; exit 1; }
@@ -203,20 +149,15 @@ if [ "${OP13_MEMCOMP:-0}" = 1 ]; then
 	grep -q '^config MEMCOMP$' "$C/mm/Kconfig" || { echo "memcomp: mm/Kconfig has no MEMCOMP"; exit 1; }
 	echo "memcomp: $(ls "$ROOT"/opt/memcomp/*.patch | wc -l) patches applied to src/common"
 fi
-# ---- op13 fork: opt/patches/*.patch（Linux 7.0 folio_zero_user 连续页清零的反移植）----
-# memcomp 之后、common_fix.py 之前；PERF=0（perf_tune.py 没跑）时不打。有一个打不上就中止
 if [ "${PERF:-1}" = 1 ] && ls "$ROOT"/opt/patches/*.patch >/dev/null 2>&1; then
 	for p in "$ROOT"/opt/patches/*.patch; do
 		git -C "$C" apply "$p" || { echo "patches: $(basename "$p") does not apply"; exit 1; }
 	done
 	echo "patches: $(ls "$ROOT"/opt/patches/*.patch | wc -l) patches applied to src/common"
 fi
-# ---- op13 fork: 插桩 PGO 的 use/csgen 侧（opt/pgo.py：-fprofile-use 与函数分裂 / CS-PGO 计数，仅内核本身）----
-# 必须在 thinlto.py 之后：两者都改顶层 Makefile，pgo.py 追加在文件末尾的 ifndef KBUILD_EXTMOD 里
 if [ "${OP13_PGO:-off}" = use ] || [ "${OP13_PGO:-off}" = csgen ]; then
 	python3 -I "$ROOT/opt/pgo.py" "$C" || exit 1
 fi
-# ---- op13 fork: 对 GKI 源码的小修改（opt/common_fix.py）----
 python3 -I "$ROOT/opt/common_fix.py" "$C"
 
 '''
@@ -245,15 +186,12 @@ done
 
 '''
 
-# 上游在末尾把"调度组里 pass 2 没编、也没编成"的成员记为失败；被 opt/mods-drop.txt 去掉的成员（memcomp 时的
-# oplus_bsp_hybridswap_zram）是故意不编的，从 held 名单里去掉（run #58）
-SG_DROP_BLOCK = r'''# ---- op13 fork: opt/mods-drop.txt 去掉的调度组成员不算失败（opt/apply.sh 注入）----
-for d in $OP13_VENDOR_DROP; do
+SG_DROP_BLOCK = r'''for d in $OP13_VENDOR_DROP; do
 	sed -i "/^$d\$/d" "$W/sg-held.txt"
 done
 '''
 
-VENDOR_CACHE_HEAD = r'''# ---- op13: vendor-prep-cache（opt/apply.sh 注入）----
+VENDOR_CACHE_HEAD = r'''# ---- op13: vendor-prep-cache ----
 VPCACHE=/home/dev/k618/vendor-prep-cache
 if [ "${OP13_NO_VENDOR_CACHE:-0}" = "1" ]; then
 	echo "[opt] vendor-prep-cache 已禁用（OP13_NO_VENDOR_CACHE=1）"
@@ -261,10 +199,6 @@ else
 	mkdir -p "$VPCACHE"
 fi
 vp_key() {
-	# v3: 键版本号——v1 缓存保存时 Kbuild 与工作树共享 inode，已被 vendor_kbuild.py 原地改写，换键作废；
-	# v2 缓存保存时 src/soc 没进键（prepare 的 oplus_overlay 扫 src/soc/include 并链接 pinctrl-msm.h，
-	# ref_8550 换了它而 out/soc-kconfig/.config 没变时缓存不失效），且 op15 缓存存的是 vendor_fix.py
-	# --only qcacld 之前的树（它 open(p,"w") 原地写 .c，经硬链接改写了缓存）。两者都已修，换键作废
 	local h="v3" r rev f
 	for r in "$ROOT/src/mods8750" "$ROOT/src/mods8850" "$ROOT/src/touch-drivers" "$ROOT/src/msm8750" "$ROOT/src/soc"; do
 		rev=$(git -C "$r" rev-parse HEAD 2>/dev/null) || return 1
@@ -290,8 +224,6 @@ vp_restore() {
 	vp_unlink_kbuild "$P"
 	echo "[opt] vendor-prep-cache HIT $name ($(du -sh "$c" 2>/dev/null | cut -f1))"
 }
-# 硬链接解链：vendor_kbuild.py 会 open("Kbuild","w") 原地改写（同一 inode），
-# 与缓存共享的 Kbuild 必须先换成独立副本，否则缓存被一起改写
 vp_unlink_kbuild() {
 	find "$1/tree" -type f -name 'Kbuild' -links +1 -exec sh -c 'for kf; do cp -p "$kf" "$kf.op13tmp" && mv -f "$kf.op13tmp" "$kf"; done' _ {} +
 }
@@ -303,7 +235,6 @@ vp_save() {
 	touch "$c.tmp.$$/.ready"
 	rm -rf "$c"
 	mv "$c.tmp.$$" "$c"
-	# 保存后紧接着 build 会原地改写工作树的 Kbuild：这次 MISS 运行同样要先解链
 	vp_unlink_kbuild "$P"
 	for old in "$VPCACHE"/"${name%%-*}"-*; do
 		if [ -d "$old" ] && [ "$old" != "$c" ]; then
@@ -319,17 +250,11 @@ else
 	rm -rf "$P1"
 '''
 
-VENDOR_CACHE_TAIL = r'''	# fork 自己的 vendor 源码修复（opt/vendor_fix.py）：prepare 之后、存缓存之前，缓存里的树已带上
-	python3 -I "$ROOT/opt/vendor_fix.py" "$P1/tree"
+VENDOR_CACHE_TAIL = r'''	python3 -I "$ROOT/opt/vendor_fix.py" "$P1/tree"
 	if [ -n "$VK1" ]; then
 		vp_save "$P1" "op13-$VK1"
 	fi
 fi
-# ---- op13: opt 修复检查（opt/apply.sh 注入）----
-# 上游 scripts/oplus_fix.py 对 op13 树的修复，oplus_fix.py 找不到原文时会静默跳过：
-# 模块要么悄悄回退成 op15 版，要么（GSI）照样编过但少了修复。prepare（或缓存恢复）之后逐条核对，
-# 没落到 op13 树里就中止。每行：<树内路径>|<必须包含的文本>，文本以 ! 开头表示必须不包含。
-# 面板命令跟踪两条日志的限频由上游 scripts/vendor_fix.py 施加（上游 53b58f4），标记是它的 "op13: rate-limited"
 op13_fix_ok=1
 while IFS='|' read -r _rel _want; do
 	[ -n "$_rel" ] || continue
@@ -385,9 +310,6 @@ if [ -n "$VK2" ] && vp_restore "$P2" "op15-$VK2"; then
 else
 	rm -rf "$P2"
 	prepare "$P2" "$ROOT/src/mods8850" 6.12
-	# Wi-Fi comes from this tree (check_op15_fallback.sh): its log floods too (scripts/vendor_fix.py)。
-	# 它 open(p,"w") 原地写 .c，而 vp_save 用 cp -al 硬链接：必须先打完补丁再存缓存，
-	# 否则补丁经硬链接改写缓存里的 .c（缓存命中时又打一遍）。缓存里的树已带上这个修复
 	python3 -I "$ROOT/scripts/vendor_fix.py" --only qcacld "$P2/tree"
 	if [ -n "$VK2" ]; then
 		vp_save "$P2" "op15-$VK2"
@@ -408,9 +330,7 @@ echo "build_bootimg: opt 裁剪合计 ${_op13_saved} B"
 DROP="$DROP $OP13_MODS_DROP"
 '''
 
-TS_ENV_BLOCK = r'''# op13 fork: freeze KBUILD_BUILD_TIMESTAMP across scripts in one build (opt/apply_inject.py)
-# An explicit caller value is kept.  Otherwise reuse out/.build_timestamp (one file shared
-# by build_gki.sh and build_bootimg.sh); a fresh timestamp is written only if none exists.
+TS_ENV_BLOCK = r'''# op13 fork: freeze KBUILD_BUILD_TIMESTAMP
 if [ -z "${KBUILD_BUILD_TIMESTAMP:-}" ]; then
 	_OP13_TS_FILE="$O/../.build_timestamp"
 	if [ -s "$_OP13_TS_FILE" ]; then
@@ -435,9 +355,7 @@ printf '%s\n' "$KBUILD_BUILD_TIMESTAMP" > "$O/../.build_timestamp"
 '''
 
 CONFIG_CMDLINE_FREEZE = r'''
-# ---- op13 fork: final CMDLINE and RD_ZSTD frozen before the build (opt/apply_inject.py) ----
-# Same CMDLINE that build_bootimg.sh's FULL computes.  Workflow daily_mode=true sets
-# OP13_LOGGER=0 (BASE); daily_mode=false sets OP13_LOGGER=1 (FULL plus logger flags).
+# ---- op13 fork: final CMDLINE and RD_ZSTD frozen ----
 _OP13_RAMOOPS="op13_ramoops=0x240000@0x880000000 ramoops.mem_address=0x880000000 ramoops.mem_size=0x240000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x200000 ramoops.record_size=0 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.ecc=0"
 _OP13_RAMOOPS="$_OP13_RAMOOPS loglevel=7"
 _OP13_RAMOOPS="$_OP13_RAMOOPS ramoops.console_pin=98304"
@@ -473,15 +391,8 @@ def write(rel, text):
 
 def mods_drop():
     files = [root / "opt" / "mods-drop.txt"]
-    # memcomp（OP13_MEMCOMP=1）：一加的 zram 与依赖它的模块一起去掉（opt/memcomp/mods-drop.txt）
     if os.environ.get("OP13_MEMCOMP", "0") == "1":
         files.append(root / "opt" / "memcomp" / "mods-drop.txt")
-    # 插桩 PGO（OP13_PGO=gen/use）：oplus_btuart_ux 把 kprobe 钉在
-    # __tty_insert_flip_string_flags 里的固定偏移（0x8c）上，靠那里的寄存器布局取
-    # tty_port；PGO + ThinLTO + -fsplit-machine-functions 重建后指令挪位，handler 把
-    # 野值当 tty_port 传给 tty_port_tty_get()，在 msm_geni_serial 的 RX 中断里 NULL
-    # 解引用 panic（c7cda6c 上机实崩）。只裁这个可选 UX 模块，蓝牙核心
-    # msm_geni_serial / btpower / bluetooth 不受影响（opt/pgo/mods-drop.txt）。
     if os.environ.get("OP13_PGO", "off") != "off":
         files.append(root / "opt" / "pgo" / "mods-drop.txt")
     return [ln.strip() for f in files for ln in f.read_text(encoding="utf-8").split("\n")
@@ -720,9 +631,7 @@ def patch_build_bootimg():
     if old_relink in s:
         s = s.replace(old_relink, "# [opt] skipped unused boot.img relink", 1)
         print("[opt] build_bootimg.sh: 跳过 boot.img 的二次 relink")
-    # 上游 9080d0e 起，build_bootimg.sh 会下载 avbtool/测试密钥并写入静态 AVB footer。
-    # 本 fork 仅走 AK3 线路（opt/pack_ak3.sh，保留手机当前 OTA 的 AVB/安全补丁属性，避免降级导致 /data 无法解密），
-    # 因此跳过上游 4 行 AVB 调用，只产裸 boot-full.img 供 pack_ak3.sh 提取 Image 与 cmdline。
+    # 跳过上游静态 AVB 封装（本 fork 仅走 AK3 线路）
     avb_prefix = "# [opt] skipped: AK3-only pipeline (opt/pack_ak3.sh): "
     avb_skipped = 0
     for line in (
@@ -763,9 +672,7 @@ def patch_build_bootimg():
 
 
 def patch_perf_tune():
-    """Allow perf/patches/*.patch to fall back to git apply -C1 on minor LTS context drift
-    (e.g. 6.18.68 inet_connection_sock.h trailing context in upstream 0002-bbr3.patch)
-    without modifying upstream perf/."""
+    """Allow perf/patches/*.patch -C1 fallback on minor LTS context drift."""
     rel = "tools/perf_tune.py"
     s = read(rel)
     if "op13 fork: -C1 fallback" in s:

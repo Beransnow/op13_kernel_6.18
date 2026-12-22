@@ -1,20 +1,5 @@
 #!/usr/bin/env python3
-"""opt/walt_chaos_gate.py [--penalty] <dir> —— sched-walt / sched-penalty 原生 chaos 所有权门控（幂等）。
-
-由 opt/apply_inject.py 注入 scripts/build_walt.sh：
-- 默认模式（$W/walt，在 scripts/walt_fix.py 之后调用）：
-  统一采用 scx_enabled() 覆盖 enabling+all / enabled / disabling 全过渡窗口：
-  1) input-boost.c: do_input_boost() 取消待处理 boost 并清 sched_boost_active 后直接返回；
-     inputboost_input_event() 在 scx_enabled() 时直接返回。
-  2) walt_lb.c: walt_lb_tick() 与 walt_newidle_balance() 在 scx_enabled() 时直接返回。
-  3) walt.c: walt_do_sched_yield() 与 walt_update_task_ravg() 在 scx_enabled() 时直接返回（根治 walt.c:2968 卸载竞态）。
-  4) core_ctl.c: sbt_ctl_check() 在 scx_enabled() 时退出 pause。
-- --penalty 模式（$P，在 scripts/vendor_fix618.py 之后调用）：
-  1) penalty.c: 声明 __scx_enabled（保留原 CRLF/LF 行尾），android_rvh_before_do_sched_yield()
-     在 scx_enabled() 时跳过 yield 睡眠惩罚。
-
-所有锚点必须正好命中一处，否则中止构建。
-"""
+"""sched-walt / sched-penalty 原生 scx_enabled() 所有权门控（幂等）。"""
 import pathlib
 import sys
 

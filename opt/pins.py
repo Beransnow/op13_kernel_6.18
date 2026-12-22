@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""opt/pins.py [--mode follow|upstream] <repo root> —— 按 opt/pins.conf 解析外部源码的最新提交，改写构建期的
-scripts/fetch.sh 锁定值（workflow 在拉源码之前调用；scripts/ 在构建结束时还原）。
-
-输出：src/pins.lock（路径、方式、解析结果、上游锁定、实际使用，制表符分隔；放在 src/ 下，因为 src/common
-换版本时 workflow 会清掉 out/），以及 run 摘要里的一张表（$GITHUB_STEP_SUMMARY）。
---mode upstream：不改写，只记录上游锁定值并报告各仓库有没有更新。解析失败的一项沿用上游锁定值，打警告。
-"""
+"""按 opt/pins.conf 解析外部源码最新提交并临时改写 scripts/fetch.sh。"""
 import fnmatch
 import json
 import os

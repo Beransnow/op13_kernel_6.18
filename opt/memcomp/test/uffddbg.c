@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * uffddbg: where UFFDIO_MOVE over memcomp tokens stops, and what the PTEs are there (pagemap:
- * present, none, or swap type/offset -- memcomp tokens are swap type 30). Run as /init in QEMU
- * as mctest.c is. Its CONTROL case writes the source before registering the destination: the two
- * adjacent mappings are one VMA then, a 16K mTHP straddles their boundary and 2 destination pages
- * are populated before the move, which UFFDIO_MOVE rightly answers with EEXIST. That was the
- * "EAGAIN then EEXIST" seen with memcomp on 6.6 and 6.18 at first: the test's, not memcomp's.
- */
+/* uffddbg: pagemap/PTE diagnostic for UFFDIO_MOVE over memcomp tokens (QEMU /init). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

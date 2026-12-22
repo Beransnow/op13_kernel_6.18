@@ -377,4 +377,50 @@ edit("drivers/android/binder_alloc.c",
      "\t\t\tpr_info_ratelimited(x); \\\n"
      "\t} while (0)\n")
 
+# ARM64 Rust Oryon 代码生成与热路径 -Copt-level=3
+edit("arch/arm64/Makefile",
+     "ifeq ($(call rustc-min-version, 108500),y)\n"
+     "KBUILD_RUSTFLAGS += --target=aarch64-unknown-none-softfloat\n"
+     "else\n"
+     "KBUILD_RUSTFLAGS += --target=aarch64-unknown-none -Ctarget-feature=\"-neon\"\n"
+     "endif\n",
+     "ifeq ($(call rustc-min-version, 108500),y)\n"
+     "KBUILD_RUSTFLAGS += --target=aarch64-unknown-none-softfloat\n"
+     "else\n"
+     "KBUILD_RUSTFLAGS += --target=aarch64-unknown-none -Ctarget-feature=\"-neon\"\n"
+     "endif\n"
+     "# op13 fork: Oryon Rust codegen (opt/common_fix.py)\n"
+     "KBUILD_RUSTFLAGS += -Ctarget-cpu=oryon-1 "
+     "-Cllvm-args=-enable-ext-tsp-block-placement=1 "
+     "-Cllvm-args=-partial-unrolling-threshold=16 "
+     "-Cllvm-args=-enable-load-pre -Cllvm-args=-enable-constraint-elimination "
+     "-Cllvm-args=-enable-misched=true -Cllvm-args=-misched-postra=true "
+     "-Cllvm-args=-enable-aarch64-lsr-cost-opt -Cllvm-args=-enable-aarch64-or-like-select "
+     "-Cllvm-args=-enable-loop-distribute -Cllvm-args=-vectorizer-min-trip-count=2\n",
+     done="# op13 fork: Oryon Rust codegen (opt/common_fix.py)")
+
+for _rmk, _rmark, _rlines in (
+    ("drivers/android/binder/Makefile",
+     "# op13 fork: rust_binder -O3 (opt/common_fix.py)",
+     ["RUSTFLAGS_rust_binder_main.o += -Copt-level=3",
+      "CFLAGS_rust_binderfs.o += -O3 -mno-global-merge",
+      "CFLAGS_rust_binder_events.o += -O3 -mno-global-merge",
+      "CFLAGS_rust_binder_hooks.o += -O3 -mno-global-merge"]),
+    ("rust/Makefile",
+     "# op13 fork: rust kernel/pin_init -O3 (opt/common_fix.py)",
+     ["RUSTFLAGS_kernel.o += -Copt-level=3",
+      "RUSTFLAGS_pin_init.o += -Copt-level=3"]),
+):
+    _rp = os.path.join(C, _rmk)
+    if os.path.exists(_rp):
+        with open(_rp, encoding="utf-8", errors="surrogateescape", newline="") as _f:
+            _rt = _f.read()
+        if _rmark not in _rt:
+            if not _rt.endswith("\n"):
+                _rt += "\n"
+            _rt += "\n" + _rmark + "\n" + "\n".join(_rlines) + "\n"
+            with open(_rp, "w", encoding="utf-8", errors="surrogateescape", newline="") as _f:
+                _f.write(_rt)
+            changed.append(_rmk)
+
 print(f"common_fix: {len(changed)} changes" + (f" ({', '.join(changed)})" if changed else ""))

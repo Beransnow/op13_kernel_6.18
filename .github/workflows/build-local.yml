@@ -128,6 +128,7 @@ jobs:
           /usr/lib/llvm-22/bin/ld.lld --version
           pahole --version
           rustc --version
+          rustc -vV | grep -E '^(release|LLVM version):'
           bindgen --version
           echo "=== 磁盘 ==="
           df -h /home/dev/k618
@@ -232,7 +233,7 @@ jobs:
                 ':(exclude)include/asm-generic/vmlinux.lds.h' \
                 | sort -z | xargs -0 -r sha256sum -- )
           } | sha256sum | awk '{print $1}')
-          CFG_WHITELIST='^#define CONFIG_(INITRAMFS_|RD_ZSTD|RD_LZ4|CMDLINE|AUTOFDO_CLANG|CLANG_AUTOFDO|PROPELLER|PGO_CLANG|LTO$|LTO_NONE$|LTO_CLANG|FRAME_WARN|FGETPRIORITY|ANDROID_BINDER_IPC|ANDROID_BINDERFS|ANDROID_BINDER_IPC_RUST|BUILD_SALT)'
+          CFG_WHITELIST='^#define CONFIG_(INITRAMFS_|RD_ZSTD|RD_LZ4|CMDLINE|AUTOFDO_CLANG|CLANG_AUTOFDO|PROPELLER|PGO_CLANG|LTO$|LTO_NONE$|LTO_CLANG|FRAME_WARN|FGETPRIORITY|ANDROID_BINDER_IPC|ANDROID_BINDERFS|ANDROID_BINDER_IPC_RUST|RUST_INLINE_HELPERS|RUST_OVERFLOW_CHECKS|RUSTC_|BUILD_SALT)'
           grep -vE "$CFG_WHITELIST" out/gki/include/generated/autoconf.h | sort > out/cur-abi.autoconf
           CFG_HASH=$(sha256sum out/cur-abi.autoconf | awk '{print $1}')
           printf 'COMMON_HEAD=%s\nHDR_SCHEME=3\nHDR_HASH=%s\nCFG_HASH=%s\n' "$COMMON_HEAD" "$HDR_HASH" "$CFG_HASH" > out/full-abi.stamp.pending

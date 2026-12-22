@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Unified zero-daemon SM8750 runtime tuner (chaos_runtime v2.1).
+# Unified zero-daemon SM8750 runtime tuner (chaos_runtime v2.2).
 
 MODDIR=${0%/*}
 STATE_DIR="/data/adb/chaos_runtime"
@@ -93,6 +93,8 @@ apply_sched() {
   w /proc/sys/kernel/sched_schedstats 0
   w /proc/oplus_lpm/oplus_irq_hook_on 0
   w /proc/oplus_lpm/oplus_alarmtimer_hook_on 0
+  w /proc/oplus_freqreq_monitor/fqm_enable 0
+  w /proc/oplus_freqreq_monitor/fqm_dump_enable 0
   for dev in /sys/block/sd[a-f]/queue/rq_affinity; do
     [ -e "$dev" ] && w "$dev" 2
   done

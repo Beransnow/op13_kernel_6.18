@@ -233,7 +233,7 @@ static const struct chaos_cfg preset_auto = {
 	.c1_stay_ms        = 20,
 	.t0_uclamp_min     = 128,
 	.t1_burst_us       = 1500,
-	.t3_uclamp_max     = 512,
+	.t3_uclamp_max     = 384,
 	.t3_perf_cap       = 520,
 	.slice_t0_us       = 3000,
 	.slice_t2_us       = 5000,
@@ -261,7 +261,7 @@ static const struct chaos_cfg preset_balanced = {
 	.c1_stay_ms        = 32,
 	.t0_uclamp_min     = 128,
 	.t1_burst_us       = 1500,
-	.t3_uclamp_max     = 512,
+	.t3_uclamp_max     = 384,
 	.t3_perf_cap       = 580,	/* ~1996 MHz C0 cap for background */
 	.slice_t0_us       = 3000,
 	.slice_t2_us       = 5000,
@@ -317,7 +317,7 @@ static const struct chaos_cfg preset_powersave = {
 	.c1_stay_ms        = 24,
 	.t0_uclamp_min     = 192,
 	.t1_burst_us       = 1200,
-	.t3_uclamp_max     = 512,
+	.t3_uclamp_max     = 384,
 	.t3_perf_cap       = 450,	/* ~1555 MHz */
 	.slice_t0_us       = 3500,
 	.slice_t2_us       = 5000,
@@ -1382,7 +1382,7 @@ static int cmd_verify(void)
 		bpf_link__destroy(gpu_links[i]);
 	chaos_bpf__destroy(skel);
 
-	printf("chaos verify: OK (bpf_load=0 kgsl_tp=%d/6 binder_tp=%d/4 binder_sync=%llu binder_hops=%llu binder_bg=%llu binder_sel=%llu binder_recv=%llu pmu_cpus=%d/8 pmu_samples=%llu avg_ipc=%.2f avg_mem=%u%% gpu_busy=%u%% gpu_samples=%llu)\n",
+	printf("chaos verify: OK (bpf_load=0 kgsl_tp=%d/6 binder_tp=%d/4 binder_sync=%llu binder_hops=%llu binder_bg=%llu binder_sel=%llu binder_recv=%llu pmu_cpus=%d/8 pmu_samples=%llu avg_ipc=%.2f avg_mem=%u%% gpu_busy=%u%% gpu_submits=%llu gpu_samples=%llu)\n",
 	       kgsl_tp, binder_tp,
 	       (unsigned long long)bs.sync_txns,
 	       (unsigned long long)bs.chain_hops,
@@ -1394,6 +1394,7 @@ static int cmd_verify(void)
 	       (double)ps.avg_ipc_x100 / 100.0,
 	       ps.avg_mem_pct,
 	       gs.busy_pct,
+	       (unsigned long long)gs.submit_cnt,
 	       (unsigned long long)gs.busy_samples);
 	return (kgsl_tp == 6 && binder_tp == 4 && pmu_cpus == 8 && ps.samples > 0) ? 0 : 1;
 }

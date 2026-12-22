@@ -93,7 +93,7 @@ static const struct chaos_cfg default_cfg = {
 	.c1_stay_ms        = 20,
 	.t0_uclamp_min     = 128,
 	.t1_burst_us       = 1500,
-	.t3_uclamp_max     = 512,
+	.t3_uclamp_max     = 384,
 	.t3_perf_cap       = 520,
 	.slice_t0_us       = 3000,
 	.slice_t2_us       = 5000,
@@ -464,14 +464,13 @@ struct tp_kgsl_pwrlevel {
 	u32 freq;
 };
 
-struct tp_kgsl_issueibcmds {
+struct tp_adreno_cmdbatch_queued {
 	u64 pad0;
-	u32 pad1;
-	u32 drawctxt_id;
-	u32 numibs;
+	u32 id;
 	u32 timestamp;
+	u32 queued;
 	u32 flags;
-	s32 result;
+	u32 prio;
 };
 
 struct tp_kgsl_waittimestamp_entry {
@@ -553,23 +552,21 @@ int tp_kgsl_pwrlevel_prog(struct tp_kgsl_pwrlevel *ctx)
 	return 0;
 }
 
-SEC("tp/kgsl/kgsl_issueibcmds")
-int tp_kgsl_issueibcmds_prog(struct tp_kgsl_issueibcmds *ctx)
+SEC("tp/kgsl/adreno_cmdbatch_queued")
+int tp_kgsl_issueibcmds_prog(struct tp_adreno_cmdbatch_queued *ctx)
 {
-	if (ctx->result == 0 && ctx->numibs > 0) {
-		u64 now = bpf_ktime_get_ns();
-		struct task_struct *cur = bpf_get_current_task_btf();
-		struct task_ctx *tctx = cur ? bpf_task_storage_get(&task_stor, cur, NULL, 0) : NULL;
+	u64 now = bpf_ktime_get_ns();
+	struct task_struct *cur = bpf_get_current_task_btf();
+	struct task_ctx *tctx = cur ? bpf_task_storage_get(&task_stor, cur, NULL, 0) : NULL;
 
-		g_gpu.last_submit_ts = now;
-		g_gpu.submit_cnt++;
-		if (tctx) {
-			if (tctx->gpu_wait_ewma_us && tctx->gpu_fence_wake_ts &&
-			    now > tctx->gpu_fence_wake_ts &&
-			    (now - tctx->gpu_fence_wake_ts) > 50000000ULL)
-				tctx->gpu_wait_ewma_us >>= 3;
-			tctx->gpu_submit_ts = now;
-		}
+	g_gpu.last_submit_ts = now;
+	g_gpu.submit_cnt++;
+	if (tctx) {
+		if (tctx->gpu_wait_ewma_us && tctx->gpu_fence_wake_ts &&
+		    now > tctx->gpu_fence_wake_ts &&
+		    (now - tctx->gpu_fence_wake_ts) > 50000000ULL)
+			tctx->gpu_wait_ewma_us >>= 3;
+		tctx->gpu_submit_ts = now;
 	}
 	return 0;
 }

@@ -20,7 +20,7 @@
 | 驱动修复 | 日志限频（含面板命令跟踪的日志）都已合入上游 `scripts/vendor_fix.py`。`opt/vendor_fix.py` 目前没有条目，框架留给本 fork 以后独有的驱动修复 | `opt/vendor_fix.py` |
 | 网络 | TTL/HL 改写、IPv6 NAT、ipset 等 netfilter 开关已进上游 `tools/config_gki.sh`，由上游打开并核对 | 无（上游 `tools/config_gki.sh`） |
 | 模块裁剪 | 用不到的模块不编、不进镜像 | `opt/mods-drop.txt` |
-| AVB | 96 MiB 直刷镜像，AVB 属性取自原厂 vbmeta | `opt/pack_avb.sh`、`opt/avb-props.conf` |
+| 刷机包（AK3） | 仅产出纯 ARM64 AnyKernel3 卡刷包（`op13-6.18-ak3.zip`），保留手机当前 OTA 的 AVB/安全补丁属性，彻底移除静态 full 镜像防止安全补丁降级导致 `/data` 拒绝解密 | `opt/pack_ak3.sh`、`opt/ak3/anykernel.sh` |
 | memcomp（实验，默认关） | 匿名页和 shmem 压缩后存内存、不经过 swap，代替 zram | `opt/memcomp/` |
 
 ## 构建（workflow 输入）
@@ -30,7 +30,7 @@
 | `mode` | `full` 完整编译；`gki_only` 只重编 GKI（约 3 分钟，模块复用上一次 full）；`repack_only` 只重新打包 |
 | `pins` | `follow`（默认）：按 `opt/pins.conf` 跟随各外部仓库的最新提交；`upstream`：用上游 `scripts/fetch.sh` 的锁定值，新版本编不过时用它退回 |
 | `memcomp` | 打开 memcomp（见下文）；切换后必须跑 `full` |
-| `upload_image` | 把 96 MiB 镜像也传进 artifact。编译机到 GitHub 的上行只有约 85 KB/s，默认不传 |
+| `upload_image` | 把 AK3 卡刷包（`op13-6.18-ak3.zip`）也传进 artifact。编译机到 GitHub 的上行只有约 85 KB/s，默认不传 |
 | `daily_mode`、`clean_build`、`jobs`、`kernel_suffix` | 同上游 |
 
 ### 取镜像
@@ -43,7 +43,7 @@
 
 - 跟最新：KernelSU（main）、NoMount（master）、ACK（android17-6.18-lts）、一加 13 的源码（sm8750 分支）、参考移植 ref_8550（main）、touch-drivers（最新的 SM8750 发布 tag）、mkbootimg。
 - 跟参考移植：一加 15 的 SoC 和模块源码取 ref_8550 provenance 里记录的提交，因为参考移植的 6.18 修复是对着这两棵树写的。
-- 不跟：clang 工具链（换编译器会改变代码生成，AutoFDO 采样也是对着它做的）、avbtool（按提交 + SHA256 锁定，属于供应链保护）。
+- 不跟：clang 工具链（换编译器会改变代码生成，AutoFDO 采样也是对着它做的）、AnyKernel3（在 `opt/pack_ak3.sh` 按提交锁定）。
 - 只报告：打成补丁移植进来的 memcomp，以及上游 fork 本身。它们有新提交时，run 摘要里会标出来，需要手工合并或重新移植。
 
 解析失败（网络不通）时沿用上游锁定值并给出警告，不会让构建失败。

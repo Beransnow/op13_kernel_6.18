@@ -720,13 +720,10 @@ def patch_build_bootimg():
     if old_relink in s:
         s = s.replace(old_relink, "# [opt] skipped unused boot.img relink", 1)
         print("[opt] build_bootimg.sh: 跳过 boot.img 的二次 relink")
-    # 上游 9080d0e 起，build_bootimg.sh 自己给 boot-full.img 和 boot.img 加 AVB hash footer：下载 avbtool 和测试
-    # 密钥，按 device/op13/stock/avb-boot.txt 的属性封装。本 fork 保留自己的封装链路：这里产出不带 footer 的
-    # 裸包，CI 里由 opt/pack_avb.sh 封装成可直刷的镜像，裸包和封装包分开存。所以把上游的 4 行调用逐行注释掉
-    # （下载 2 行、封装 2 行）；avb_get / avb_footer 的函数定义、avb-boot.txt 的属性读取和校验不下载、不写
-    # 文件、保持不动。CONFIG_CMDLINE 的编入与还原也原样保留。每行必须正好一处，否则中止。
-    # 匹配按整行进行（前面是换行）：已注释的行以原行为结尾，不按行首匹配的话会被再注释一遍
-    avb_prefix = "# [opt] skipped: opt/pack_avb.sh packs the flashable image: "
+    # 上游 9080d0e 起，build_bootimg.sh 会下载 avbtool/测试密钥并写入静态 AVB footer。
+    # 本 fork 仅走 AK3 线路（opt/pack_ak3.sh，保留手机当前 OTA 的 AVB/安全补丁属性，避免降级导致 /data 无法解密），
+    # 因此跳过上游 4 行 AVB 调用，只产裸 boot-full.img 供 pack_ak3.sh 提取 Image 与 cmdline。
+    avb_prefix = "# [opt] skipped: AK3-only pipeline (opt/pack_ak3.sh): "
     avb_skipped = 0
     for line in (
         'avb_get avbtool.py e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b "$AVB/avbtool.py"',
@@ -746,7 +743,7 @@ def patch_build_bootimg():
         if ln.startswith(("avb_get ", "avb_footer ")):
             raise SystemExit(f"[opt] build_bootimg.sh: 仍有未注释的 AVB 调用: {ln}")
     if avb_skipped:
-        print(f"[opt] build_bootimg.sh: 跳过上游的 AVB 调用 {avb_skipped} 行（avb_get ×2、avb_footer ×2；封装由 opt/pack_avb.sh 完成）")
+        print(f"[opt] build_bootimg.sh: 跳过上游的 AVB 调用 {avb_skipped} 行（avb_get ×2、avb_footer ×2；仅走 AK3 线路）")
     old_report = ('ls -la "$B/boot.img" | awk \'{print "build_bootimg: boot.img", $5, "bytes"}\'\n'
                   'sha256sum "$B/boot.img" | cut -c1-16\n')
     if old_report in s:

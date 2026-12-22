@@ -1,7 +1,7 @@
 # OnePlus 13 · Linux 6.18 · kbuild-618 本地专属编译（手动触发；自托管 runner）
 # 以上游 palazik/op13_kernel_6.18 为基础：性能层 perf/（OP13_PERF=1）、zstd 驱动层、op13 驱动修复都来自上游。
 # fork 专属部分（内置 KernelSU、NoMount、模块裁剪、kernel_suffix、构建提速、修复落地检查）由 opt/apply.sh
-# 在构建期注入，上游 scripts/ tools/ 在 if: always() 步骤还原；96 MiB AVB 直刷镜像由 opt/pack_avb.sh 产出。
+# 在构建期注入，上游 scripts/ tools/ 在 if: always() 步骤还原；仅通过 opt/pack_ak3.sh 产出 AnyKernel3 卡刷包（保留手机当前 OTA 的 AVB/安全补丁属性）。
 name: OnePlus 13 6.18 本地编译
 
 on:
@@ -43,7 +43,7 @@ on:
         type: boolean
         default: false
       upload_image:
-        description: '把 96 MiB 直刷镜像也传进 artifact（上行约 85 KB/s，多 5~10 分钟）；不勾时镜像在编译机 out-runs/，scp 取'
+        description: '把 AK3 卡刷包（op13-6.18-ak3.zip）也传进 artifact（上行约 85 KB/s，多 5~10 分钟）；不勾时卡刷包在编译机 out-runs/，直接取'
         type: boolean
         default: false
       pgo:
@@ -233,7 +233,7 @@ jobs:
           fi
 
       # fork 专属的构建期注入集中在这里（opt/apply.sh → opt/apply_inject.py）：config_gki.sh（opt/gki.conf：KSU、NOMOUNT）、
-      # build_bootimg.sh（daily CMDLINE / 死模块裁剪 / ZSTD / 直刷裸包）。always() 步骤 git checkout -- scripts/ tools/ 还原。
+      # build_bootimg.sh（daily CMDLINE / 死模块裁剪 / ZSTD / AK3 输入裸包）。always() 步骤 git checkout -- scripts/ tools/ 还原。
       - name: 构建期注入 opt/apply.sh
         run: |
           set -euo pipefail
@@ -348,7 +348,7 @@ jobs:
         continue-on-error: true
         run: bash scripts/build_display.sh
 
-      # 两种模式都执行：Boot image（boot-full.img：zstd 驱动层，header 带 cmdline；AVB 直刷包以它为输入）
+      # 两种模式都执行：构造中间输入 out/boot/boot-full.img（仅供 opt/pack_ak3.sh 提取 Image 与 cmdline，不作为最终镜像产出）
       - name: Boot image
         id: bootimg
         run: |
@@ -407,13 +407,12 @@ jobs:
           fi
           echo "QEMU 预检通过：无早期崩溃与 BTF/BPF 报错，已走到挂根，NOMOUNT 就绪"
 
-      - name: AVB 96 MiB 直刷封装 (opt/pack_avb.sh)
-        id: avb
-        run: bash opt/pack_avb.sh
-
       - name: AnyKernel3 卡刷封装 (opt/pack_ak3.sh)
         id: ak3
-        run: bash opt/pack_ak3.sh
+        run: |
+          set -euo pipefail
+          bash opt/pack_ak3.sh
+          rm -f out/boot/boot-full.img out/boot/boot-full-flash-avb.img*
 
       - name: 还原上游 scripts/ tools/（保持与 upstream/dev 零差异）
         if: always()
@@ -437,21 +436,13 @@ jobs:
           cp out/gki/arch/arm64/boot/Image out/gki/.config out/gki/Module.symvers \
             out/gki/include/config/kernel.release dist/gki/ 2>/dev/null || true
           [ -d out/gki-staging ] && cp -r out/gki-staging dist/gki/ || true
-          # out/ 在编译机上跨 run 保留：镜像只在本次对应步骤成功时才收集，免得把上一次的当成这一次的
-          if [ "${{ steps.bootimg.outcome }}" = success ]; then
-            cp -f out/boot/boot-full.img dist/ 2>/dev/null || true
-          else
-            echo "::warning::本次 Boot image 未成功（${{ steps.bootimg.outcome }}），不收集 out/boot 里的旧镜像"
-          fi
-          # HMBird 管理器（ColorOS 在 6.18 上启动、一加 13 的 ROM 缺插件而崩溃循环）由内置 KernelSU 的 init.rc 片段关掉
-          # （opt/ksu_rc.py），不再需要单独的 KernelSU 模块
-          if [ "${{ steps.bootimg.outcome }}" = success ] && [ "${{ steps.avb.outcome }}" = success ]; then
-            cp -f out/boot/boot-full-flash-avb.img dist/ 2>/dev/null || true
-          fi
+          # out/ 在编译机上跨 run 保留：仅在本次对应步骤成功时才收集 AK3 卡刷包（不再产出/存档静态 full 镜像，防安全补丁降级导致 /data 无法解密）
           if [ "${{ steps.bootimg.outcome }}" = success ] && [ "${{ steps.ak3.outcome }}" = success ]; then
             cp -f out/boot/op13-6.18-ak3.zip dist/ 2>/dev/null || true
+          else
+            echo "::warning::本次 AK3 打包未成功（bootimg=${{ steps.bootimg.outcome }}, ak3=${{ steps.ak3.outcome }}），不收集旧产物"
           fi
-          cp -f out/boot/*.txt out/boot/*.log out/boot/*.info out/boot/*.sha256 dist/logs/ 2>/dev/null || true
+          cp -f out/boot/*.txt out/boot/*.log out/boot/*.sha256 dist/logs/ 2>/dev/null || true
           cp -r out/boot/full dist/logs/full-lists 2>/dev/null || true
           cp out/*.log out/*.txt src/pins.lock dist/logs/ 2>/dev/null || true
           echo "=== dist ==="
@@ -460,7 +451,6 @@ jobs:
           OUTLATEST_OK=1
           [ "${{ steps.bootimg.outcome }}" = success ] || OUTLATEST_OK=
           [ "${{ steps.qemu.outcome }}" = success ] || OUTLATEST_OK=
-          [ "${{ steps.avb.outcome }}" = success ] || OUTLATEST_OK=
           [ "${{ steps.ak3.outcome }}" = success ] || OUTLATEST_OK=
           if [ "${{ inputs.mode }}" = "full" ]; then
             for o in "${{ steps.gki.outcome }}" "${{ steps.soc.outcome }}" "${{ steps.tp.outcome }}" "${{ steps.oplus.outcome }}" "${{ steps.extra.outcome }}" "${{ steps.vendor.outcome }}" "${{ steps.fallback.outcome }}" "${{ steps.display.outcome }}"; do
@@ -473,8 +463,7 @@ jobs:
             echo "本次 run 未全绿：跳过 out-latest/ 覆盖，避免污染基线"
           else
             mkdir -p /home/dev/k618/out-latest
-            cp -f out/boot/boot-full.img /home/dev/k618/out-latest/ 2>/dev/null || true
-            cp -f out/boot/boot-full-flash-avb.img /home/dev/k618/out-latest/ 2>/dev/null || true
+            rm -f /home/dev/k618/out-latest/boot-full*.img*
             cp -f out/boot/op13-6.18-ak3.zip out/boot/op13-6.18-ak3.zip.sha256 /home/dev/k618/out-latest/ 2>/dev/null || true
             cp -f out/gki/.config /home/dev/k618/out-latest/gki.config 2>/dev/null || true
             if [ "${{ inputs.mode }}" = "full" ] && [ -f out/full-abi.stamp.pending ]; then
@@ -484,11 +473,11 @@ jobs:
               echo "full-abi.stamp 已落盘（full 全绿）"
             fi
             echo "out-latest/ 已更新（全绿）"
-            # 每个全绿 run 的直刷镜像与 AK3 卡刷包另存一份（artifact 默认不再带镜像，旧版本从这里取），只留最近 10 个
+            # 每个全绿 run 仅存档 AK3 卡刷包（保留最近 10 个）
             RUNDIR=/home/dev/k618/out-runs/${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}
             mkdir -p "$RUNDIR"
-            cp -f out/boot/boot-full-flash-avb.img out/boot/op13-6.18-ak3.zip "$RUNDIR/" && cp -f out/gki/.config "$RUNDIR/gki.config" 2>/dev/null || true
-            (cd "$RUNDIR" && sha256sum boot-full-flash-avb.img > boot-full-flash-avb.img.sha256 && sha256sum op13-6.18-ak3.zip > op13-6.18-ak3.zip.sha256) || true
+            cp -f out/boot/op13-6.18-ak3.zip "$RUNDIR/" && cp -f out/gki/.config "$RUNDIR/gki.config" 2>/dev/null || true
+            (cd "$RUNDIR" && sha256sum op13-6.18-ak3.zip > op13-6.18-ak3.zip.sha256) || true
             cp -f src/pins.lock "$RUNDIR/" 2>/dev/null || true
             ls -1dt /home/dev/k618/out-runs/*/ | tail -n +11 | xargs -r rm -rf --
             echo "out-runs/ 已存档：$RUNDIR"
@@ -503,27 +492,18 @@ jobs:
             echo "memcomp: ${{ inputs.memcomp && 'on（代替 zram，opt/memcomp）' || 'off' }}"
             echo "kernel_suffix: ${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
             echo '### 体积与 SHA256'
-            for f in out/boot/boot-full.img out/boot/boot-full-flash-avb.img out/boot/op13-6.18-ak3.zip; do
-              [ -f "$f" ] && awk -v f="$f" -v s="$(stat -c %s "$f")" 'BEGIN{printf "%s: %d B (%.2f MiB)\n", f, s, s/1048576}'
-            done
-            sha256sum out/boot/boot-full-flash-avb.img out/boot/op13-6.18-ak3.zip 2>/dev/null || true
-            if [ -f "/home/dev/k618/out-runs/${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}/boot-full-flash-avb.img" ]; then
-              echo '### 取镜像（编译机在本机 Hyper-V 里，局域网 1 秒内）'
-              echo '资源管理器（"此电脑"里的网络位置"g615lm (VM 根目录)"）：'
-              echo '```'
-              echo "\\\\g615lm.local\\root\\home\\dev\\k618\\out-runs\\${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}"
-              echo '```'
-              echo '或 scp：'
-              echo '```'
-              echo "scp -i ~/.ssh/dsh_kbuild dev@g615lm.local:/home/dev/k618/out-runs/${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}/boot-full-flash-avb.img ."
-              echo '```'
+            if [ -f out/boot/op13-6.18-ak3.zip ]; then
+              awk -v s="$(stat -c %s out/boot/op13-6.18-ak3.zip)" 'BEGIN{printf "out/boot/op13-6.18-ak3.zip: %d B (%.2f MiB)\n", s, s/1048576}'
+              sha256sum out/boot/op13-6.18-ak3.zip || true
+            fi
+            if [ -f "/home/dev/k618/out-runs/${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}/op13-6.18-ak3.zip" ]; then
+              echo '### 取 AK3 卡刷包'
+              echo "- WSL: \`/home/lily/k618/out-runs/${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}/op13-6.18-ak3.zip\`"
+              echo "- Windows UNC: \`\\\\wsl.localhost\\Ubuntu-k618\\home\\lily\\k618\\out-runs\\${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}\\op13-6.18-ak3.zip\`"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # artifact 默认只放日志和配置（几百 KB）：直刷镜像压缩后仍有 47 MB，编译机到 GitHub 的上行只有约 85 KB/s
-      # （run #55 上传 552 s；run #56 第一次传了 319 s 卡住失败，重传又 9 分钟以上）。镜像在编译机
-      # out-latest/ 和 out-runs/<run>-<sha>/，scp 取（见 run 摘要）；要镜像进 artifact 就勾 upload_image。
-      # （upload_image 关时第一行换成一个本来就在列表里的小文件，列表里不留空行）
+      # artifact 默认只放日志和配置；要带 AK3 卡刷包就勾 upload_image
       - name: Upload artifact
         id: upload
         if: always()
@@ -532,7 +512,6 @@ jobs:
         with:
           name: android17-${{ steps.collect.outputs.rel }}
           path: |
-            ${{ inputs.upload_image && 'dist/boot-full-flash-avb.img' || 'dist/gki/kernel.release' }}
             ${{ inputs.upload_image && 'dist/op13-6.18-ak3.zip' || 'dist/gki/kernel.release' }}
             dist/logs/
             dist/gki/.config
@@ -550,7 +529,6 @@ jobs:
           name: android17-${{ steps.collect.outputs.rel }}
           overwrite: true
           path: |
-            ${{ inputs.upload_image && 'dist/boot-full-flash-avb.img' || 'dist/gki/kernel.release' }}
             ${{ inputs.upload_image && 'dist/op13-6.18-ak3.zip' || 'dist/gki/kernel.release' }}
             dist/logs/
             dist/gki/.config
@@ -558,7 +536,7 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
-      # 严格门禁：full 模式要求 gki..display 全部 success；两种模式都要求 96 MiB AVB 产物精确存在
+      # 严格门禁：full 模式要求 gki..display 全部 success；所有模式均要求 AK3 产物就绪
       - name: Result
         if: always()
         run: |
@@ -577,24 +555,19 @@ jobs:
             *)
               echo "::error::未知 mode: ${{ inputs.mode }}"; fail=1 ;;
           esac
-          # 3 种模式统一强制：bootimg / qemu / avb / ak3 必须 success，且 96 MiB AVB 与 AK3 产物均就绪
-          for s in "boot image=${{ steps.bootimg.outcome }}" "QEMU smoke=${{ steps.qemu.outcome }}" "AVB pack=${{ steps.avb.outcome }}" "AK3 pack=${{ steps.ak3.outcome }}"; do
+          # 3 种模式统一强制：bootimg / qemu / ak3 必须 success，且 AK3 产物就绪
+          for s in "boot image=${{ steps.bootimg.outcome }}" "QEMU smoke=${{ steps.qemu.outcome }}" "AK3 pack=${{ steps.ak3.outcome }}"; do
             [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
           done
-          SZ=$(stat -c %s out/boot/boot-full-flash-avb.img 2>/dev/null || echo 0)
-          if [ "$SZ" != "100663296" ]; then
-            echo "::error::boot-full-flash-avb.img 大小 $SZ != 100663296"
-            fail=1
-          fi
           AK3_SZ=$(stat -c %s out/boot/op13-6.18-ak3.zip 2>/dev/null || echo 0)
           if [ "$AK3_SZ" -le 1048576 ]; then
             echo "::error::op13-6.18-ak3.zip 异常或缺失 (size=$AK3_SZ)"
             fail=1
           fi
-          grep -qE 'VBMeta size:[[:space:]]+[1-9][0-9]* bytes' out/boot/boot-full-flash-avb.info 2>/dev/null \
-            || { echo "::error::AVB info 缺少合法的 VBMeta size"; fail=1; }
+          [ -s out/boot/op13-6.18-ak3.zip.sha256 ] \
+            || { echo "::error::缺少 op13-6.18-ak3.zip.sha256"; fail=1; }
           if [ "${{ steps.upload.outcome }}" = failure ] && [ "${{ steps.upload_retry.outcome }}" != success ]; then
-            echo "::warning::artifact 两次上传都失败（构建本身不受影响）：镜像在编译机 /home/dev/k618/out-latest/"
+            echo "::warning::artifact 两次上传都失败（构建本身不受影响）：AK3 卡刷包在编译机 /home/dev/k618/out-latest/"
           fi
-          [ -z "$fail" ] && echo "every step built; 96 MiB AVB 直刷镜像与 AK3 卡刷包均就绪"
+          [ -z "$fail" ] && echo "every step built; AK3 卡刷包已就绪"
           [ -z "$fail" ]

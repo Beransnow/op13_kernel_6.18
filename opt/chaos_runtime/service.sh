@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Unified zero-daemon SM8750 runtime tuner (chaos_runtime v2.2).
+# Unified zero-daemon SM8750 runtime tuner (chaos_runtime v2.3).
 
 MODDIR=${0%/*}
 STATE_DIR="/data/adb/chaos_runtime"
@@ -159,11 +159,9 @@ apply_runtime() {
   fi
 
   if command -v cmd >/dev/null 2>&1; then
-    cmd device_config put runtime_native usap_pool_enabled true >/dev/null 2>&1 || true
-    cmd device_config put runtime_native usap_pool_size_max 3 >/dev/null 2>&1 || true
-    cmd device_config put runtime_native usap_pool_size_min 1 >/dev/null 2>&1 || true
-    cmd device_config put runtime_native usap_refill_threshold 1 >/dev/null 2>&1 || true
     cmd device_config put runtime_native metrics.write-to-statsd false >/dev/null 2>&1 || true
+    cmd device_config put runtime_native metrics.reporting-mods 0 >/dev/null 2>&1 || true
+    cmd device_config put runtime_native metrics.reporting-mods-server 0 >/dev/null 2>&1 || true
     cmd device_config put runtime_native_boot disable_lock_profiling true >/dev/null 2>&1 || true
     cmd device_config put interaction_jank_monitor enabled false >/dev/null 2>&1 || true
     cmd device_config put activity_manager bg_current_drain_auto_restrict_abusive_apps_enabled true >/dev/null 2>&1 || true
@@ -196,7 +194,7 @@ apply_runtime() {
 
 snapshot() {
   {
-    echo "=== v2.1 $(date '+%F %T') mode=$MODE fails=$FAILS ==="
+    echo "=== v2.3 $(date '+%F %T') mode=$MODE fails=$FAILS ==="
     echo "  thp=$(cat $THP/enabled 2>/dev/null) 16k=$(cat $THP/hugepages-16kB/enabled 2>/dev/null) 64k=$(cat $THP/hugepages-64kB/enabled 2>/dev/null) 2m=$(cat $THP/hugepages-2048kB/enabled 2>/dev/null)"
     echo "  mglru=$(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null) minfree=$(cat /proc/sys/vm/min_free_kbytes 2>/dev/null) wm=$(cat /proc/sys/vm/watermark_scale_factor 2>/dev/null) dirty=$(cat /proc/sys/vm/dirty_ratio 2>/dev/null)/$(cat /proc/sys/vm/dirty_background_ratio 2>/dev/null) memcomp_dedup=$(cat /sys/kernel/mm/memcomp/dedup_enable 2>/dev/null)"
     echo "  gpu min_mhz=$(cat /sys/class/kgsl/kgsl-3d0/min_clock_mhz 2>/dev/null) clk=$(cat /sys/class/kgsl/kgsl-3d0/clock_mhz 2>/dev/null) idle=$(cat /sys/class/kgsl/kgsl-3d0/idle_timer 2>/dev/null) busmon_min=$(cat /sys/class/devfreq/kgsl-busmon/min_freq 2>/dev/null)"

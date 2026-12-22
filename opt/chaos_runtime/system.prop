@@ -1,26 +1,27 @@
-# ART & USAP
+# ART
 dalvik.vm.isa.arm64.features=lse,crc,fp16,dotprod
-dalvik.vm.usap_pool_enabled=true
-persist.sys.usap_pool_enabled=true
-sys.usap.enable=true
-dalvik.vm.usap_pool_size_max=3
-dalvik.vm.usap_pool_size_min=1
 dalvik.vm.heapstartsize=24m
-dalvik.vm.heapminfree=8m
-dalvik.vm.heapmaxfree=48m
+dalvik.vm.heapminfree=12m
+dalvik.vm.heapmaxfree=64m
+dalvik.vm.heapgrowthlimit=384m
+dalvik.vm.heaptargetutilization=0.5
 vendor.oplus.dalvik.vm.heapstartsize=24m
-vendor.oplus.dalvik.vm.heapminfree=8m
-vendor.oplus.dalvik.vm.heapmaxfree=48m
+vendor.oplus.dalvik.vm.heapminfree=12m
+vendor.oplus.dalvik.vm.heapmaxfree=64m
+vendor.oplus.dalvik.vm.heapgrowthlimit=384m
+vendor.oplus.dalvik.vm.heaptargetutilization=0.5
+dalvik.vm.madvise.artfile.size=67108864
+dalvik.vm.minidebuginfo=false
+dalvik.vm.dex2oat-minidebuginfo=false
 pm.dexopt.downgrade_after_inactive_days=60
-persist.device_config.runtime_native.usap_pool_enabled=true
-persist.device_config.runtime_native.usap_pool_size_max=3
-persist.device_config.runtime_native.usap_pool_size_min=1
-persist.device_config.runtime_native.usap_refill_threshold=1
 persist.device_config.runtime_native_boot.disable_lock_profiling=true
 persist.device_config.runtime_native.metrics.write-to-statsd=false
+persist.device_config.runtime_native.metrics.reporting-mods=0
+persist.device_config.runtime_native.metrics.reporting-mods-server=0
 
 # Render & HWUI
 debug.renderengine.backend=skiavkthreaded
+debug.hwui.skip_empty_damage=true
 ro.hwui.texture_cache_size=128
 ro.hwui.layer_cache_size=64
 ro.hwui.path_cache_size=48

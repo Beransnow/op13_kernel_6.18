@@ -1,6 +1,0 @@
-id=chaos_runtime
-name=Chaos Runtime Tuner
-version=v2.3
-versionCode=230
-author=whats_up
-description=Zero-daemon SM8750 unified runtime tuner for chaos (v2.3): mTHP/MGLRU/memcomp/VM, fq+RPS net, KGSL 160MHz floor, LPM/fqm/iostats/BT-HCI/ostats_tpd trim, uclamp/cpuctl, game-safe ART heap/madvise/minidebuginfo/metrics/HWUI, GMS/Hans & NoMount XML overlays.

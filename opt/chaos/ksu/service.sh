@@ -1,6 +1,5 @@
 #!/system/bin/sh
-# Boot-time one-shot launcher for Chaos sched_ext (v5.8, zero-daemon native-gated)
-# with 2-fail bootloop protection back to stock walt.
+# Unified zero-daemon boot launcher: runtime tuner + sched_ext one-shot attach with 2-fail bootloop guard.
 MODDIR=${0%/*}
 BIN="$MODDIR/bin/chaos"
 STATE_DIR="/data/adb/chaos"
@@ -13,10 +12,11 @@ log() {
   echo "$(date '+%Y-%m-%d %H:%M:%S') [chaos-svc] $1" >> "$LOG_FILE"
 }
 
+[ -x "$MODDIR/runtime.sh" ] && sh "$MODDIR/runtime.sh" &
+
 [ -x "$BIN" ] || { log "ERROR: $BIN missing"; exit 1; }
 [ -r /sys/kernel/sched_ext/state ] || { log "ERROR: sched_ext unavailable"; exit 1; }
 
-# Wait for Android boot completion and early init settle.
 i=0
 while [ "$(getprop sys.boot_completed)" != "1" ] && [ "$i" -lt 120 ]; do
   sleep 1
@@ -24,7 +24,6 @@ while [ "$(getprop sys.boot_completed)" != "1" ] && [ "$i" -lt 120 ]; do
 done
 sleep 10
 
-# Bootloop protection: refuse auto-attach after 2 consecutive failed boots.
 FAILS=0
 if [ -r "$FAIL_FILE" ]; then
   FAILS=$(cat "$FAIL_FILE" 2>/dev/null | tr -dc '0-9')
@@ -57,7 +56,6 @@ log "Starting chaos one-shot ($PROFILE, attempt $((FAILS + 1)))"
   exit 1
 }
 
-# Verify health after 30 s before clearing bootloop counter, then exit (zero resident daemon).
 sleep 30
 SCX_STATE=$(cat /sys/kernel/sched_ext/state 2>/dev/null)
 SCX_REJ=$(cat /sys/kernel/sched_ext/nr_rejected 2>/dev/null)

@@ -8,5 +8,8 @@ for rel in \
   odm/etc/ThermalServiceConfig/sys_thermal_config.xml; do
   src="$MODDIR/overlays/$rel"
   dst="/$rel"
-  [ -f "$src" ] && [ -f "$dst" ] && "$NM" rule add "$dst" "$src" >/dev/null 2>&1 || true
+  if [ -f "$src" ] && [ -f "$dst" ]; then
+    "$NM" rule remove "$dst" >/dev/null 2>&1 || true
+    "$NM" rule add "$dst" "$src" >/dev/null 2>&1 || true
+  fi
 done

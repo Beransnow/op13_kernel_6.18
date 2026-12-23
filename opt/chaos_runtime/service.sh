@@ -52,7 +52,7 @@ w() {
 apply_overlays() {
   local nm="/data/adb/modules/nomount/bin/nm"
   [ -x "$nm" ] && [ -f "$MODDIR/post-fs-data.sh" ] || return 0
-  if ! "$nm" rule list 2>/dev/null | grep -q "android_dexopt_config.xml"; then
+  if ! "$nm" rule list 2>/dev/null | grep -q "$MODDIR/overlays/my_product/etc/DexConfig/android_dexopt_config.xml"; then
     sh "$MODDIR/post-fs-data.sh"
   fi
 }

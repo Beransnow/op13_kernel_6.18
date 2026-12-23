@@ -1,6 +1,0 @@
-id=chaos_xray
-name=chaos-xray eBPF Blackbox
-version=v1.0
-versionCode=100
-author=op13_kernel_6.18
-description=Zero-overhead Rust + CO-RE eBPF stall, causal jank chain & power-hog blackbox for OnePlus 13 (CLI on-demand; zero background daemon by default)

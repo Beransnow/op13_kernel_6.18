@@ -1,5 +1,4 @@
 #!/system/bin/sh
-# KernelSU installer for Chaos sched_ext (v5.8)
 SKIPUNZIP=0
 
 if [ ! -r /sys/kernel/sched_ext/state ]; then
@@ -7,18 +6,34 @@ if [ ! -r /sys/kernel/sched_ext/state ]; then
   abort "! Aborting installation."
 fi
 
-mkdir -p /data/adb/chaos
-if [ ! -f /data/adb/chaos/profile ]; then
-  echo "auto" > /data/adb/chaos/profile
-fi
+mkdir -p /data/adb/chaos /data/adb/chaos_runtime
+[ -f /data/adb/chaos/profile ] || echo "auto" > /data/adb/chaos/profile
 rm -f /data/adb/chaos/boot_fail_cnt
 
-set_perm "$MODPATH/bin/chaos" 0 0 0755
-set_perm "$MODPATH/service.sh" 0 0 0755
-set_perm "$MODPATH/action.sh" 0 0 0755
-set_perm "$MODPATH/uninstall.sh" 0 0 0755
+mkdir -p "$MODPATH/system/bin"
+ln -sf /data/adb/modules/chaos/bin/chaos "$MODPATH/system/bin/chaos"
+ln -sf /data/adb/modules/chaos/bin/chaos-xray "$MODPATH/system/bin/chaos-xray"
+ln -sf ../system_ext "$MODPATH/system/system_ext"
 
-ui_print "- Installed Chaos sched_ext v5.8 (native-gated, zero-daemon)"
-ui_print "- Profile config: /data/adb/chaos/profile (auto|performance|powersave|balanced|disabled)"
-ui_print "- Action button cycles: auto -> performance -> powersave -> disabled"
-ui_print "- Bootloop guard: auto-falls back to walt after 2 failed boots"
+set_perm "$MODPATH/bin/chaos" 0 0 0755
+set_perm "$MODPATH/bin/chaos-xray" 0 0 0755
+set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
+set_perm "$MODPATH/service.sh" 0 0 0755
+set_perm "$MODPATH/runtime.sh" 0 0 0755
+set_perm "$MODPATH/action.sh" 0 0 0755
+set_perm "$MODPATH/reopt_apps.sh" 0 0 0755
+set_perm "$MODPATH/uninstall.sh" 0 0 0755
+set_perm "$MODPATH/system_ext/etc/permissions/oplus-feature-hans.xml" 0 0 0644
+set_perm "$MODPATH/overlays/my_product/etc/DexConfig/android_dexopt_config.xml" 0 0 0644
+set_perm "$MODPATH/overlays/odm/etc/ThermalServiceConfig/sys_thermal_config.xml" 0 0 0644
+
+# Mark legacy split modules for clean removal on reboot.
+for old in chaos_sched chaos_runtime chaos_xray; do
+  if [ -d "/data/adb/modules/$old" ]; then
+    touch "/data/adb/modules/$old/remove"
+    ui_print "- Scheduled legacy module '$old' for removal"
+  fi
+done
+
+ui_print "- Installed Chaos Suite v6.4 (sched_ext + chaos-xray + runtime, zero-daemon)"
+ui_print "- CLI: chaos status|config|profile|verify, chaos-xray snap|watch|report|verify"

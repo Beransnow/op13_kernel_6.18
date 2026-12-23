@@ -766,3 +766,127 @@ int tp_ws_activate_prog(struct tp_ws_activate *ctx)
 	}
 	return 0;
 }
+
+struct frame_key {
+	u32 tgid;
+	u32 pad;
+	u64 surface;
+};
+
+struct frame_state {
+	u64 last_ts;
+	u32 ewma_us;
+	u32 streak;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 512);
+	__type(key, struct frame_key);
+	__type(value, struct frame_state);
+} frame_map SEC(".maps");
+
+SEC("uprobe")
+int uprobe_queue_buffer_prog(struct pt_regs *ctx)
+{
+	u64 now = bpf_ktime_get_ns();
+	u64 pid_tgid = bpf_get_current_pid_tgid();
+	u32 pid = (u32)pid_tgid;
+	u32 tgid = (u32)(pid_tgid >> 32);
+	u64 surf = (u64)PT_REGS_PARM1(ctx);
+
+	struct xray_global_stats *st = get_stats();
+	if (st)
+		__sync_fetch_and_add(&st->frames_total, 1);
+
+	char comm[XRAY_COMM_LEN] = {};
+	bpf_get_current_comm(comm, sizeof(comm));
+	struct xray_proc_stat *ps = get_or_init_proc(tgid, comm);
+	if (ps)
+		__sync_fetch_and_add(&ps->frames, 1);
+
+	struct frame_key fk = { .tgid = tgid, .pad = 0, .surface = surf };
+	struct frame_state *fs = bpf_map_lookup_elem(&frame_map, &fk);
+	if (!fs) {
+		struct frame_state init = { .last_ts = now, .ewma_us = 0, .streak = 1 };
+		bpf_map_update_elem(&frame_map, &fk, &init, BPF_ANY);
+		return 0;
+	}
+
+	u64 prev = fs->last_ts;
+	fs->last_ts = now;
+	if (now <= prev)
+		return 0;
+
+	u64 delta_ns = now - prev;
+	if (delta_ns > 250000000ULL) {
+		/* Idle pause > 250ms: reset streak so first resume frame never false-triggers. */
+		fs->streak = 1;
+		return 0;
+	}
+	u32 delta_us = (u32)(delta_ns / 1000ULL);
+	if (delta_us < 1500U)
+		return 0;
+
+	if (st) {
+		st->last_frame_us = delta_us;
+		if (delta_us > st->max_frame_us)
+			st->max_frame_us = delta_us;
+	}
+
+	u32 base_us = fs->ewma_us;
+	if (fs->streak < 255U)
+		fs->streak++;
+
+	/* Update baseline cadence with clamped sample so a single jank does not skew EWMA. */
+	u32 sample_us = delta_us > 35000U ? 35000U : delta_us;
+	if (base_us == 0)
+		fs->ewma_us = sample_us;
+	else
+		fs->ewma_us = (base_us * 7U + sample_us) >> 3;
+
+	if (fs->streak < 3U)
+		return 0;
+
+	struct xray_cfg *c = get_cfg();
+	u32 thresh = (c && c->frame_thresh_us) ? c->frame_thresh_us : 12000U;
+	u32 filter = c ? c->filter_tgid : 0;
+
+	/* Adaptive LTPO & video cadence guard:
+	 * - 120Hz (base <= 11ms): honor thresh (default 12ms)
+	 * - 60Hz  (11..20ms): require >= base + 5ms (~21.6ms)
+	 * - 24/30fps video (>20ms): require >= 1.5x base to ignore 3:2 pulldown (33/41ms) */
+	u32 dyn_thresh = thresh;
+	if (base_us > 20000U) {
+		u32 vid = base_us + (base_us >> 1);
+		if (vid > dyn_thresh)
+			dyn_thresh = vid;
+	} else if (base_us > 11000U && (base_us + 5000U) > dyn_thresh) {
+		dyn_thresh = base_us + 5000U;
+	}
+
+	if (delta_us >= dyn_thresh && (filter == 0 || filter == tgid)) {
+		struct xray_event *ev = bpf_ringbuf_reserve(&rb, sizeof(*ev), 0);
+		if (ev) {
+			__builtin_memset(ev, 0, sizeof(*ev));
+			ev->ts_ns = now;
+			ev->kind = XRAY_EV_FRAME_JANK;
+			ev->delay_us = delta_us;
+			ev->pid = pid;
+			ev->tgid = tgid;
+			ev->cpu = bpf_get_smp_processor_id();
+			ev->aux0 = base_us;
+			ev->aux1 = st ? st->gpu_freq_mhz : 0;
+			ev->aux2 = st ? st->gpu_busy_pct : 0;
+			copy_comm(ev->comm, comm);
+			bpf_ringbuf_submit(ev, 0);
+			if (st)
+				__sync_fetch_and_add(&st->ev_frame_jank, 1);
+		} else if (st) {
+			__sync_fetch_and_add(&st->rb_drops, 1);
+		}
+		if (ps)
+			__sync_fetch_and_add(&ps->frame_janks, 1);
+	}
+	return 0;
+}

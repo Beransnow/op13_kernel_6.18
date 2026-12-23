@@ -78,6 +78,10 @@ impl StallRecord {
     pub fn summary(&self) -> String {
         let ms = self.delay_us as f64 / 1000.0;
         match self.kind {
+            EV_FRAME_JANK => format!(
+                "FRAME_JANK {:5.2}ms {}({}) tgid={} base={:.1}ms gpu={}MHz({}%)",
+                ms, self.comm, self.pid, self.tgid, self.aux0 as f64 / 1000.0, self.aux1, self.aux2
+            ),
             EV_SCHED_STALL => format!(
                 "SCHED {:5.2}ms victim={}({}) prio={} cpu={} waker={}({}) hog={}({})",
                 ms, self.comm, self.pid, self.aux0, self.cpu,
@@ -122,6 +126,7 @@ pub struct CausalChain {
     pub start_ns: u64,
     pub end_ns: u64,
     pub max_delay_us: u32,
+    pub has_jank: bool,
     pub events: Vec<StallRecord>,
 }
 
@@ -134,6 +139,7 @@ pub fn build_causal_chains(mut events: Vec<StallRecord>, window_ms: u64) -> Vec<
     let mut chains: Vec<CausalChain> = Vec::new();
 
     for ev in events {
+        let is_jank = ev.kind == EV_FRAME_JANK;
         if let Some(last) = chains.last_mut() {
             if ev.ts_ns <= last.end_ns.saturating_add(win_ns) {
                 if ev.ts_ns > last.end_ns {
@@ -142,6 +148,7 @@ pub fn build_causal_chains(mut events: Vec<StallRecord>, window_ms: u64) -> Vec<
                 if ev.delay_us > last.max_delay_us {
                     last.max_delay_us = ev.delay_us;
                 }
+                last.has_jank |= is_jank;
                 last.events.push(ev);
                 continue;
             }
@@ -150,11 +157,13 @@ pub fn build_causal_chains(mut events: Vec<StallRecord>, window_ms: u64) -> Vec<
             start_ns: ev.ts_ns,
             end_ns: ev.ts_ns,
             max_delay_us: ev.delay_us,
+            has_jank: is_jank,
             events: vec![ev],
         });
     }
     chains.sort_by(|a, b| {
-        b.max_delay_us.cmp(&a.max_delay_us)
+        b.has_jank.cmp(&a.has_jank)
+            .then_with(|| b.max_delay_us.cmp(&a.max_delay_us))
             .then_with(|| b.events.len().cmp(&a.events.len()))
     });
     chains
@@ -168,7 +177,7 @@ fn pct(sorted: &[u32], p: usize) -> f64 {
     sorted[idx] as f64 / 1000.0
 }
 
-pub fn render_stall_report(events: &[StallRecord], top_chains: usize) -> String {
+pub fn render_stall_report(events: &[StallRecord], top_chains: usize, jank_only: bool) -> String {
     let mut out = String::new();
     let mut by_kind: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut culprit_counts: HashMap<String, (u32, u32)> = HashMap::new();
@@ -178,7 +187,7 @@ pub fn render_stall_report(events: &[StallRecord], top_chains: usize) -> String 
         let key = if ev.kind == EV_SCHED_STALL && !ev.hog_comm.is_empty() && ev.hog_comm != "-" {
             format!("{} (hog:{})", ev.comm, ev.hog_comm)
         } else {
-            ev.comm.clone()
+            format!("{}:{}", kind_name(ev.kind), ev.comm)
         };
         let e = culprit_counts.entry(key).or_insert((0, 0));
         e.0 += 1;
@@ -187,8 +196,11 @@ pub fn render_stall_report(events: &[StallRecord], top_chains: usize) -> String 
         }
     }
 
-    let _ = writeln!(out, "--- Stall Breakdown (total={}) ---", events.len());
-    for kind in [EV_SCHED_STALL, EV_BINDER_STALL, EV_GPU_WAIT, EV_GPU_BATCH, EV_IO_STALL, EV_RECLAIM_STALL] {
+    let _ = writeln!(out, "--- Stall & Jank Breakdown (total={}) ---", events.len());
+    for kind in [
+        EV_FRAME_JANK, EV_SCHED_STALL, EV_BINDER_STALL,
+        EV_GPU_WAIT, EV_GPU_BATCH, EV_IO_STALL, EV_RECLAIM_STALL,
+    ] {
         if let Some(vals) = by_kind.get_mut(&kind) {
             vals.sort_unstable();
             let _ = writeln!(
@@ -212,28 +224,39 @@ pub fn render_stall_report(events: &[StallRecord], top_chains: usize) -> String 
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
         let _ = writeln!(out, "--- Top Stall Culprits ---");
         for (name, cnt, max_us) in ranked.into_iter().take(10) {
-            let _ = writeln!(out, "  {:<34} hits={:<4} max={:.2}ms", name, cnt, max_us as f64 / 1000.0);
+            let _ = writeln!(out, "  {:<36} hits={:<4} max={:.2}ms", name, cnt, max_us as f64 / 1000.0);
         }
     }
 
-    let chains = build_causal_chains(events.to_vec(), 50);
+    let mut chains = build_causal_chains(events.to_vec(), 50);
+    if jank_only {
+        chains.retain(|c| c.has_jank);
+    }
     if !chains.is_empty() {
-        let _ = writeln!(out, "--- Worst Causal Chains (50ms window, showing top {}) ---", top_chains.min(chains.len()));
+        let _ = writeln!(
+            out,
+            "--- Worst Causal Chains (50ms window{}, showing top {}) ---",
+            if jank_only { ", jank-anchored" } else { "" },
+            top_chains.min(chains.len())
+        );
         for (i, ch) in chains.iter().take(top_chains).enumerate() {
             let span_ms = (ch.end_ns.saturating_sub(ch.start_ns)) as f64 / 1_000_000.0;
+            let tag = if ch.has_jank { "JANK Chain" } else { "Chain" };
             let _ = writeln!(
                 out,
-                "  [Chain #{}] events={} span={:.1}ms worst={:.2}ms",
-                i + 1, ch.events.len(), span_ms, ch.max_delay_us as f64 / 1000.0
+                "  [{} #{}] events={} span={:.1}ms worst={:.2}ms",
+                tag, i + 1, ch.events.len(), span_ms, ch.max_delay_us as f64 / 1000.0
             );
-            for ev in ch.events.iter().take(6) {
+            for ev in ch.events.iter().take(8) {
                 let rel_ms = (ev.ts_ns.saturating_sub(ch.start_ns)) as f64 / 1_000_000.0;
                 let _ = writeln!(out, "    +{:5.1}ms {}", rel_ms, ev.summary());
             }
-            if ch.events.len() > 6 {
-                let _ = writeln!(out, "    ... (+{} more events)", ch.events.len() - 6);
+            if ch.events.len() > 8 {
+                let _ = writeln!(out, "    ... (+{} more events)", ch.events.len() - 8);
             }
         }
+    } else if jank_only {
+        let _ = writeln!(out, "--- No FRAME_JANK chains captured (smooth!) ---");
     }
     out
 }

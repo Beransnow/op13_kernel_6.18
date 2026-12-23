@@ -15,6 +15,7 @@ enum xray_event_kind {
 	XRAY_EV_GPU_BATCH     = 4,
 	XRAY_EV_IO_STALL      = 5,
 	XRAY_EV_RECLAIM_STALL = 6,
+	XRAY_EV_FRAME_JANK    = 7,
 };
 
 struct xray_cfg {
@@ -23,7 +24,9 @@ struct xray_cfg {
 	__u32 gpu_thresh_us;
 	__u32 io_thresh_us;
 	__u32 reclaim_thresh_us;
+	__u32 frame_thresh_us;
 	__u32 filter_tgid;
+	__u32 pad;
 };
 
 struct xray_event {
@@ -52,6 +55,8 @@ struct xray_proc_stat {
 	__u32 gpu_stalls;
 	__u32 io_stalls;
 	__u32 reclaim_stalls;
+	__u32 frames;
+	__u32 frame_janks;
 	__u32 pad;
 	char comm[XRAY_COMM_LEN];
 };
@@ -72,15 +77,19 @@ struct xray_global_stats {
 	__u64 ev_gpu_batch;
 	__u64 ev_io;
 	__u64 ev_reclaim;
+	__u64 ev_frame_jank;
 	__u64 rb_drops;
 	__u64 switches;
 	__u64 binder_tx;
 	__u64 gpu_batches;
 	__u64 block_reqs;
 	__u64 ws_events;
+	__u64 frames_total;
 	__u32 gpu_freq_mhz;
 	__u32 gpu_busy_pct;
 	__u32 gpu_therm_mhz;
+	__u32 last_frame_us;
+	__u32 max_frame_us;
 	__u32 pad;
 };
 

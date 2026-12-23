@@ -9,6 +9,7 @@ pub const EV_GPU_WAIT: u32 = 3;
 pub const EV_GPU_BATCH: u32 = 4;
 pub const EV_IO_STALL: u32 = 5;
 pub const EV_RECLAIM_STALL: u32 = 6;
+pub const EV_FRAME_JANK: u32 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -18,7 +19,9 @@ pub struct XrayCfg {
     pub gpu_thresh_us: u32,
     pub io_thresh_us: u32,
     pub reclaim_thresh_us: u32,
+    pub frame_thresh_us: u32,
     pub filter_tgid: u32,
+    pub pad: u32,
 }
 
 impl Default for XrayCfg {
@@ -29,7 +32,9 @@ impl Default for XrayCfg {
             gpu_thresh_us: 8000,
             io_thresh_us: 10000,
             reclaim_thresh_us: 2000,
+            frame_thresh_us: 12000,
             filter_tgid: 0,
+            pad: 0,
         }
     }
 }
@@ -77,6 +82,8 @@ pub struct XrayProcStat {
     pub gpu_stalls: u32,
     pub io_stalls: u32,
     pub reclaim_stalls: u32,
+    pub frames: u32,
+    pub frame_janks: u32,
     pub pad: u32,
     pub comm: [u8; XRAY_COMM_LEN],
 }
@@ -103,24 +110,28 @@ pub struct XrayGlobalStats {
     pub ev_gpu_batch: u64,
     pub ev_io: u64,
     pub ev_reclaim: u64,
+    pub ev_frame_jank: u64,
     pub rb_drops: u64,
     pub switches: u64,
     pub binder_tx: u64,
     pub gpu_batches: u64,
     pub block_reqs: u64,
     pub ws_events: u64,
+    pub frames_total: u64,
     pub gpu_freq_mhz: u32,
     pub gpu_busy_pct: u32,
     pub gpu_therm_mhz: u32,
+    pub last_frame_us: u32,
+    pub max_frame_us: u32,
     pub pad: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<XrayCfg>() == 24);
+const _: () = assert!(std::mem::size_of::<XrayCfg>() == 32);
 const _: () = assert!(std::mem::size_of::<XrayEvent>() == 128);
-const _: () = assert!(std::mem::size_of::<XrayProcStat>() == 56);
+const _: () = assert!(std::mem::size_of::<XrayProcStat>() == 64);
 const _: () = assert!(std::mem::size_of::<XrayWsKey>() == 32);
 const _: () = assert!(std::mem::size_of::<XrayWsStat>() == 16);
-const _: () = assert!(std::mem::size_of::<XrayGlobalStats>() == 112);
+const _: () = assert!(std::mem::size_of::<XrayGlobalStats>() == 136);
 
 pub fn cstr_buf(buf: &[u8]) -> String {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
@@ -135,6 +146,7 @@ pub fn kind_name(kind: u32) -> &'static str {
         EV_GPU_BATCH => "GPU_BATCH",
         EV_IO_STALL => "UFS_IO",
         EV_RECLAIM_STALL => "RECLAIM",
+        EV_FRAME_JANK => "FRAME_JANK",
         _ => "UNKNOWN",
     }
 }
@@ -156,6 +168,7 @@ extern "C" {
         cb_ctx: *mut c_void,
         out_attached: *mut i32,
         out_total: *mut i32,
+        out_uprobe: *mut i32,
     ) -> *mut XrayHandle;
     pub fn xray_ffi_poll(h: *mut XrayHandle, timeout_ms: i32) -> i32;
     pub fn xray_ffi_read_stats(h: *mut XrayHandle, out: *mut XrayGlobalStats) -> i32;
@@ -172,6 +185,7 @@ pub unsafe fn xray_ffi_open(
     _cb_ctx: *mut c_void,
     _out_attached: *mut i32,
     _out_total: *mut i32,
+    _out_uprobe: *mut i32,
 ) -> *mut XrayHandle {
     std::ptr::null_mut()
 }

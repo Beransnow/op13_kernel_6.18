@@ -1,6 +1,6 @@
 id=chaos_sched
 name=Chaos sched_ext
-version=v6.3
-versionCode=630
+version=v6.4
+versionCode=640
 author=whats_up
-description=Native-gated SM8750 sched_ext (v6.3 chaos-Binder+GPU): Rust Binder multi-hop sync IPC synergy, Adreno 830 hwsched cmdbatch_queued GPU co-scheduling, foreground-safe t3_uclamp_max=384, armv8_pmuv3 IPC/memory-wall awareness, zero-subprog JIT.
+description=Native-gated SM8750 sched_ext (v6.4 Rust userspace + GPU/PMU closed-loop): Vulkan-aware Adreno 830 GPU-bound capping, Oryon PMU memwall tuning, Rust Binder sync IPC synergy, zero-subprog JIT.

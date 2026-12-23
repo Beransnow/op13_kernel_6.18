@@ -349,7 +349,7 @@ static __always_inline bool task_is_pmu_memwall(const struct task_ctx *tctx, u64
 	if (!tctx || tctx->pmu_samples < 3 || !tctx->pmu_ts ||
 	    now <= tctx->pmu_ts || (now - tctx->pmu_ts) >= 200000000ULL)
 		return false;
-	return tctx->mem_stall_pct >= 45 && tctx->ipc_ewma_x100 <= 90;
+	return tctx->mem_stall_pct >= 32 && tctx->ipc_ewma_x100 <= 115;
 }
 
 static __always_inline bool task_is_pmu_compute(const struct task_ctx *tctx, u64 now)
@@ -415,7 +415,7 @@ int tp_pmu_sched_switch(struct tp_sched_switch *ctx)
 					g_pmu.avg_ipc_x100 = (g_pmu.avg_ipc_x100 * 7U + ipc) >> 3;
 					g_pmu.avg_mem_pct = (g_pmu.avg_mem_pct * 7U + mpct) >> 3;
 				}
-				if (mpct >= 45U && ipc <= 90U)
+				if (mpct >= 32U && ipc <= 115U)
 					g_pmu.memwall_hits++;
 				else if (ipc >= 220U && mpct <= 20U)
 					g_pmu.compute_hits++;
@@ -498,15 +498,15 @@ static __always_inline bool task_is_gpu_bound(const struct task_ctx *tctx, u64 n
 	u32 gutil = CHAOS_READ_ONCE(g_gpu.util_ewma);
 	u32 freq = CHAOS_READ_ONCE(g_gpu.freq_mhz);
 	u32 tcap = CHAOS_READ_ONCE(g_gpu.therm_max_mhz);
+	bool fresh_submit;
 
-	if (!tctx || !lbt || now <= lbt || (now - lbt) >= 60000000ULL)
+	if (!tctx || !lbt || now <= lbt || (now - lbt) >= 250000000ULL)
 		return false;
-	if (gutil < 780U || (freq < 525U && tcap == 0))
+	if (gutil < 680U || (freq < 420U && tcap == 0))
 		return false;
-	if (tctx->gpu_wait_ewma_us < 2500U)
-		return false;
-	if (!tctx->gpu_submit_ts || now <= tctx->gpu_submit_ts ||
-	    (now - tctx->gpu_submit_ts) >= 100000000ULL)
+	fresh_submit = tctx->gpu_submit_ts && now > tctx->gpu_submit_ts &&
+		       (now - tctx->gpu_submit_ts) < 60000000ULL;
+	if (tctx->gpu_wait_ewma_us < 1500U && !fresh_submit)
 		return false;
 	return true;
 }

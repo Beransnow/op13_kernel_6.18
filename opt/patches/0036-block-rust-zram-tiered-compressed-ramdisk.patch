@@ -1,0 +1,1436 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] block: add pure-Rust tiered compressed RAM block device (rust_zram)
+
+diff --git a/drivers/block/Kconfig b/drivers/block/Kconfig
+index 77d694448..fa0bd7083 100644
+--- a/drivers/block/Kconfig
++++ b/drivers/block/Kconfig
+@@ -18,6 +18,7 @@ if BLK_DEV
+ 
+ source "drivers/block/null_blk/Kconfig"
+ source "drivers/block/rnull/Kconfig"
++source "drivers/block/rust_zram/Kconfig"
+ 
+ config BLK_DEV_FD
+ 	tristate "Normal floppy disk support"
+diff --git a/drivers/block/Makefile b/drivers/block/Makefile
+index 2d8096eb8..d93f5cd9a 100644
+--- a/drivers/block/Makefile
++++ b/drivers/block/Makefile
+@@ -36,6 +36,7 @@ obj-$(CONFIG_BLK_DEV_RNBD)	+= rnbd/
+ 
+ obj-$(CONFIG_BLK_DEV_NULL_BLK)	+= null_blk/
+ obj-$(CONFIG_BLK_DEV_RUST_NULL) += rnull/
++obj-$(CONFIG_BLK_DEV_RUST_ZRAM) += rust_zram/
+ 
+ obj-$(CONFIG_BLK_DEV_UBLK)			+= ublk_drv.o
+ obj-$(CONFIG_BLK_DEV_ZONED_LOOP) += zloop.o
+diff --git a/drivers/block/rust_zram/Kconfig b/drivers/block/rust_zram/Kconfig
+new file mode 100644
+index 000000000..230531a99
+--- /dev/null
++++ b/drivers/block/rust_zram/Kconfig
+@@ -0,0 +1,8 @@
++# SPDX-License-Identifier: GPL-2.0
++config BLK_DEV_RUST_ZRAM
++	bool "Pure-Rust tiered compressed RAM block device (rust_zram)"
++	depends on RUST && BLOCK
++	help
++	  Memory-safe Rust blk-mq compressed RAM block device with 64-way
++	  sharded lock-free-contention slots, 64-bit zero/same-fill detection,
++	  pure-Rust LZ4-fast + cold HC tiering, and content deduplication.
+diff --git a/drivers/block/rust_zram/Makefile b/drivers/block/rust_zram/Makefile
+new file mode 100644
+index 000000000..a8b9006c6
+--- /dev/null
++++ b/drivers/block/rust_zram/Makefile
+@@ -0,0 +1,5 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_BLK_DEV_RUST_ZRAM) += rust_zram.o
++rust_zram-y := rust_zram_main.o rust_zram_proc.o
++RUSTFLAGS_rust_zram_main.o += -Copt-level=3
++CFLAGS_rust_zram_proc.o += -O3 -mno-global-merge
+diff --git a/drivers/block/rust_zram/lz4.rs b/drivers/block/rust_zram/lz4.rs
+new file mode 100644
+index 000000000..38614007d
+--- /dev/null
++++ b/drivers/block/rust_zram/lz4.rs
+@@ -0,0 +1,316 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Pure-Rust LZ4 block codec (Tier-1 fast + Tier-2 cold HC + bounds-checked 4KB decoder). */
++
++const HASH_BITS: usize = 10;
++pub(crate) const HASH_SIZE: usize = 1 << HASH_BITS;
++const MIN_MATCH: usize = 4;
++const MF_LIMIT: usize = 12;
++const LAST_LITERALS: usize = 5;
++const MAX_DIST: usize = 4095;
++
++#[inline(always)]
++fn read_u32_le(src: &[u8], pos: usize) -> u32 {
++    u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]])
++}
++
++#[inline(always)]
++fn hash4(v: u32) -> usize {
++    ((v.wrapping_mul(2654435761u32)) >> (32 - HASH_BITS)) as usize
++}
++
++#[inline(always)]
++fn emit_len(out: &mut [u8], mut op: usize, mut len: usize) -> usize {
++    while len >= 255 {
++        out[op] = 255;
++        op += 1;
++        len -= 255;
++    }
++    out[op] = len as u8;
++    op + 1
++}
++
++/// Fast Tier-1 LZ4 block encoder for 4096-byte pages. Returns compressed byte count.
++pub(crate) fn compress_fast(src: &[u8; 4096], dst: &mut [u8], table: &mut [u16]) -> Option<usize> {
++    if dst.len() < 4352 || table.len() < HASH_SIZE {
++        return None;
++    }
++    table[..HASH_SIZE].fill(0);
++
++    let limit = 4096 - MF_LIMIT;
++    let mlimit = 4096 - LAST_LITERALS;
++    let mut anchor: usize = 0;
++    let mut op: usize = 0;
++
++    table[hash4(read_u32_le(src, 0))] = 0;
++    let mut ip: usize = 1;
++
++    while ip < limit {
++        let mut step = 1usize;
++        let mut find_acc = 1usize << 5;
++        let mut cand: usize = 0;
++        let mut found = false;
++
++        loop {
++            if ip >= limit {
++                break;
++            }
++            let h = hash4(read_u32_le(src, ip));
++            cand = table[h] as usize;
++            table[h] = ip as u16;
++
++            if ip > cand && (ip - cand) <= MAX_DIST && read_u32_le(src, cand) == read_u32_le(src, ip)
++            {
++                found = true;
++                break;
++            }
++            ip += step;
++            find_acc += 1;
++            step = find_acc >> 5;
++        }
++
++        if !found {
++            break;
++        }
++
++        // Backtrack match start when possible
++        let mut mstart = ip;
++        let mut cstart = cand;
++        while mstart > anchor && cstart > 0 && src[mstart - 1] == src[cstart - 1] {
++            mstart -= 1;
++            cstart -= 1;
++        }
++
++        let lit_len = mstart - anchor;
++        let token_pos = op;
++        op += 1;
++
++        let tok_hi = if lit_len >= 15 {
++            op = emit_len(dst, op, lit_len - 15);
++            15u8
++        } else {
++            lit_len as u8
++        };
++
++        dst[op..op + lit_len].copy_from_slice(&src[anchor..anchor + lit_len]);
++        op += lit_len;
++
++        let offset = (mstart - cstart) as u16;
++        let ob = offset.to_le_bytes();
++        dst[op] = ob[0];
++        dst[op + 1] = ob[1];
++        op += 2;
++
++        let mut ml = MIN_MATCH;
++        while mstart + ml < mlimit && src[mstart + ml] == src[cstart + ml] {
++            ml += 1;
++        }
++
++        let ml_code = ml - MIN_MATCH;
++        let tok_lo = if ml_code >= 15 {
++            op = emit_len(dst, op, ml_code - 15);
++            15u8
++        } else {
++            ml_code as u8
++        };
++        dst[token_pos] = (tok_hi << 4) | tok_lo;
++
++        ip = mstart + ml;
++        anchor = ip;
++        if ip < limit {
++            table[hash4(read_u32_le(src, ip - 2))] = (ip - 2) as u16;
++        }
++    }
++
++    let last_lits = 4096 - anchor;
++    let token_pos = op;
++    op += 1;
++    if last_lits >= 15 {
++        dst[token_pos] = 15 << 4;
++        op = emit_len(dst, op, last_lits - 15);
++    } else {
++        dst[token_pos] = (last_lits as u8) << 4;
++    }
++    dst[op..op + last_lits].copy_from_slice(&src[anchor..4096]);
++    op += last_lits;
++    Some(op)
++}
++
++/// Higher-ratio Tier-2 cold HC LZ4 encoder using bounded 12-deep hash chain.
++pub(crate) fn compress_hc(
++    src: &[u8; 4096],
++    dst: &mut [u8],
++    head: &mut [u16],
++    prev: &mut [u16],
++) -> Option<usize> {
++    if dst.len() < 4352 || head.len() < HASH_SIZE || prev.len() < 4096 {
++        return None;
++    }
++    const NIL: u16 = 0xFFFF;
++    head[..HASH_SIZE].fill(NIL);
++
++    let limit = 4096 - MF_LIMIT;
++    let mlimit = 4096 - LAST_LITERALS;
++    let mut ip: usize = 0;
++    let mut anchor: usize = 0;
++    let mut op: usize = 0;
++
++    while ip < limit {
++        let h = hash4(read_u32_le(src, ip));
++        let mut cand = head[h];
++        prev[ip] = cand;
++        head[h] = ip as u16;
++
++        let mut best_len = MIN_MATCH - 1;
++        let mut best_off = 0usize;
++        let mut depth = 0usize;
++
++        while cand != NIL && depth < 12 {
++            let c = cand as usize;
++            if ip > c && (ip - c) <= MAX_DIST && read_u32_le(src, c) == read_u32_le(src, ip) {
++                let mut ml = MIN_MATCH;
++                while ip + ml < mlimit && src[ip + ml] == src[c + ml] {
++                    ml += 1;
++                }
++                if ml > best_len {
++                    best_len = ml;
++                    best_off = ip - c;
++                    if ml >= 64 {
++                        break;
++                    }
++                }
++            }
++            cand = prev[c];
++            depth += 1;
++        }
++
++        if best_len < MIN_MATCH {
++            ip += 1;
++            continue;
++        }
++
++        let lit_len = ip - anchor;
++        let token_pos = op;
++        op += 1;
++        let tok_hi = if lit_len >= 15 {
++            op = emit_len(dst, op, lit_len - 15);
++            15u8
++        } else {
++            lit_len as u8
++        };
++        dst[op..op + lit_len].copy_from_slice(&src[anchor..anchor + lit_len]);
++        op += lit_len;
++
++        let ob = (best_off as u16).to_le_bytes();
++        dst[op] = ob[0];
++        dst[op + 1] = ob[1];
++        op += 2;
++
++        let ml_code = best_len - MIN_MATCH;
++        let tok_lo = if ml_code >= 15 {
++            op = emit_len(dst, op, ml_code - 15);
++            15u8
++        } else {
++            ml_code as u8
++        };
++        dst[token_pos] = (tok_hi << 4) | tok_lo;
++
++        let next_ip = ip + best_len;
++        let mut k = ip + 1;
++        while k < next_ip && k < limit {
++            let hk = hash4(read_u32_le(src, k));
++            prev[k] = head[hk];
++            head[hk] = k as u16;
++            k += 1;
++        }
++        ip = next_ip;
++        anchor = ip;
++    }
++
++    let last_lits = 4096 - anchor;
++    let token_pos = op;
++    op += 1;
++    if last_lits >= 15 {
++        dst[token_pos] = 15 << 4;
++        op = emit_len(dst, op, last_lits - 15);
++    } else {
++        dst[token_pos] = (last_lits as u8) << 4;
++    }
++    dst[op..op + last_lits].copy_from_slice(&src[anchor..4096]);
++    op += last_lits;
++    Some(op)
++}
++
++/// Safe bounds-checked LZ4 block decoder into an exact 4096-byte page buffer.
++pub(crate) fn decompress_4k(src: &[u8], dst: &mut [u8; 4096]) -> bool {
++    let mut ip = 0usize;
++    let mut op = 0usize;
++    let slen = src.len();
++
++    while ip < slen {
++        let token = src[ip];
++        ip += 1;
++
++        let mut lit_len = (token >> 4) as usize;
++        if lit_len == 15 {
++            loop {
++                if ip >= slen {
++                    return false;
++                }
++                let b = src[ip] as usize;
++                ip += 1;
++                lit_len += b;
++                if b != 255 {
++                    break;
++                }
++            }
++        }
++        if ip + lit_len > slen || op + lit_len > 4096 {
++            return false;
++        }
++        dst[op..op + lit_len].copy_from_slice(&src[ip..ip + lit_len]);
++        ip += lit_len;
++        op += lit_len;
++
++        if ip == slen {
++            return op == 4096;
++        }
++        if ip + 2 > slen {
++            return false;
++        }
++        let offset = u16::from_le_bytes([src[ip], src[ip + 1]]) as usize;
++        ip += 2;
++        if offset == 0 || offset > op {
++            return false;
++        }
++
++        let mut match_len = (token & 0x0F) as usize + MIN_MATCH;
++        if (token & 0x0F) == 15 {
++            loop {
++                if ip >= slen {
++                    return false;
++                }
++                let b = src[ip] as usize;
++                ip += 1;
++                match_len += b;
++                if b != 255 {
++                    break;
++                }
++            }
++        }
++        if op + match_len > 4096 {
++            return false;
++        }
++
++        let mpos = op - offset;
++        if offset >= match_len {
++            dst.copy_within(mpos..mpos + match_len, op);
++            op += match_len;
++        } else {
++            for i in 0..match_len {
++                dst[op + i] = dst[mpos + i];
++            }
++            op += match_len;
++        }
++    }
++    op == 4096
++}
+diff --git a/drivers/block/rust_zram/rust_zram_main.rs b/drivers/block/rust_zram/rust_zram_main.rs
+new file mode 100644
+index 000000000..af0242a53
+--- /dev/null
++++ b/drivers/block/rust_zram/rust_zram_main.rs
+@@ -0,0 +1,732 @@
++// SPDX-License-Identifier: GPL-2.0
++//! Pure-Rust in-kernel tiered compressed RAM block device (`rust_zram`).
++
++mod lz4;
++
++use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
++use kernel::{
++    alloc::flags::GFP_ATOMIC,
++    bindings,
++    block::{
++        self,
++        mq::{
++            self,
++            gen_disk::{self, GenDisk},
++            Operations, TagSet,
++        },
++    },
++    error::Result,
++    pr_info,
++    prelude::*,
++    sync::{new_spinlock, Arc, ArcBorrow, SpinLock},
++    types::ARef,
++    workqueue::{self, impl_has_delayed_work, new_delayed_work, DelayedWork, WorkItem},
++};
++use pin_init::PinInit;
++
++const PAGE_BYTES: usize = 4096;
++const NR_SHARDS: usize = 64;
++const NR_SCRATCH: usize = 8;
++const DEDUP_BUCKETS: usize = 64;
++const MAX_COMPR_SIZE: usize = 3584;
++const HC_MIN_SAVING: usize = 96;
++const RECOMP_BATCH_SHARDS: usize = 4;
++
++extern "C" {
++    fn rust_zram_param_disksize_mb() -> u64;
++    fn rust_zram_proc_register() -> i32;
++    fn rust_zram_proc_unregister();
++}
++
++#[repr(C)]
++struct RustZramStatsC {
++    disksize_mb: u64,
++    orig_pages: u64,
++    zero_pages: u64,
++    same_pages: u64,
++    lz4_pages: u64,
++    hc_pages: u64,
++    raw_pages: u64,
++    dedup_hits: u64,
++    discards: u64,
++    compr_bytes: u64,
++    reads: u64,
++    writes: u64,
++    hc_recompressed: u64,
++}
++
++struct Stats {
++    disksize_mb: AtomicU64,
++    orig_pages: AtomicU64,
++    zero_pages: AtomicU64,
++    same_pages: AtomicU64,
++    lz4_pages: AtomicU64,
++    hc_pages: AtomicU64,
++    raw_pages: AtomicU64,
++    dedup_hits: AtomicU64,
++    discards: AtomicU64,
++    compr_bytes: AtomicU64,
++    reads: AtomicU64,
++    writes: AtomicU64,
++    hc_recompressed: AtomicU64,
++}
++
++impl Stats {
++    const fn new() -> Self {
++        Self {
++            disksize_mb: AtomicU64::new(0),
++            orig_pages: AtomicU64::new(0),
++            zero_pages: AtomicU64::new(0),
++            same_pages: AtomicU64::new(0),
++            lz4_pages: AtomicU64::new(0),
++            hc_pages: AtomicU64::new(0),
++            raw_pages: AtomicU64::new(0),
++            dedup_hits: AtomicU64::new(0),
++            discards: AtomicU64::new(0),
++            compr_bytes: AtomicU64::new(0),
++            reads: AtomicU64::new(0),
++            writes: AtomicU64::new(0),
++            hc_recompressed: AtomicU64::new(0),
++        }
++    }
++}
++
++static STATS: Stats = Stats::new();
++
++struct Chunk {
++    hash: u64,
++    data: KVec<u8>,
++}
++
++#[derive(Clone)]
++enum Slot {
++    Empty,
++    Zero,
++    Same(u64),
++    Lz4(Arc<Chunk>),
++    Hc(Arc<Chunk>),
++    Raw(Arc<Chunk>),
++}
++
++struct Shard {
++    slots: KVec<Slot>,
++    dedup: KVec<Option<Arc<Chunk>>>,
++}
++
++impl Shard {
++    fn new(nr_slots: usize) -> Result<Self> {
++        let mut slots = KVec::with_capacity(nr_slots, GFP_KERNEL)?;
++        for _ in 0..nr_slots {
++            slots.push(Slot::Empty, GFP_KERNEL)?;
++        }
++        let mut dedup = KVec::with_capacity(DEDUP_BUCKETS, GFP_KERNEL)?;
++        for _ in 0..DEDUP_BUCKETS {
++            dedup.push(None, GFP_KERNEL)?;
++        }
++        Ok(Self { slots, dedup })
++    }
++
++    fn dedup_lookup(&self, hash: u64, bytes: &[u8]) -> Option<Arc<Chunk>> {
++        let b = (hash as usize) & (DEDUP_BUCKETS - 1);
++        if let Some(ref c) = self.dedup[b] {
++            if c.hash == hash && c.data.as_slice() == bytes {
++                return Some(c.clone());
++            }
++        }
++        None
++    }
++
++    fn dedup_insert(&mut self, chunk: &Arc<Chunk>) {
++        let b = (chunk.hash as usize) & (DEDUP_BUCKETS - 1);
++        self.dedup[b] = Some(chunk.clone());
++    }
++}
++
++struct Scratch {
++    out: KVec<u8>,
++    hash: KVec<u16>,
++    hc_head: KVec<u16>,
++    hc_prev: KVec<u16>,
++    tmp_page: KVec<u8>,
++}
++
++impl Scratch {
++    fn new() -> Result<Self> {
++        let mut out = KVec::with_capacity(4352, GFP_KERNEL)?;
++        out.resize(4352, 0u8, GFP_KERNEL)?;
++        let mut hash = KVec::with_capacity(lz4::HASH_SIZE, GFP_KERNEL)?;
++        hash.resize(lz4::HASH_SIZE, 0u16, GFP_KERNEL)?;
++        let mut hc_head = KVec::with_capacity(lz4::HASH_SIZE, GFP_KERNEL)?;
++        hc_head.resize(lz4::HASH_SIZE, 0u16, GFP_KERNEL)?;
++        let mut hc_prev = KVec::with_capacity(PAGE_BYTES, GFP_KERNEL)?;
++        hc_prev.resize(PAGE_BYTES, 0u16, GFP_KERNEL)?;
++        let mut tmp_page = KVec::with_capacity(PAGE_BYTES, GFP_KERNEL)?;
++        tmp_page.resize(PAGE_BYTES, 0u8, GFP_KERNEL)?;
++        Ok(Self {
++            out,
++            hash,
++            hc_head,
++            hc_prev,
++            tmp_page,
++        })
++    }
++}
++
++#[pin_data]
++struct ZramStore {
++    nr_pages: usize,
++    shards: KVec<Pin<KBox<SpinLock<Shard>>>>,
++    scratches: KVec<Pin<KBox<SpinLock<Scratch>>>>,
++    recomp_cursor: AtomicUsize,
++    #[pin]
++    recomp_work: DelayedWork<ZramStore>,
++}
++
++impl_has_delayed_work! {
++    impl HasDelayedWork<Self> for ZramStore { self.recomp_work }
++}
++
++static GLOBAL_STORE: AtomicPtr<ZramStore> = AtomicPtr::new(core::ptr::null_mut());
++
++#[inline(always)]
++fn scan_same_word(buf: &[u8; PAGE_BYTES]) -> Option<u64> {
++    let first = u64::from_ne_bytes([
++        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
++    ]);
++    let mut i = 8usize;
++    while i < PAGE_BYTES {
++        let w = u64::from_ne_bytes([
++            buf[i],
++            buf[i + 1],
++            buf[i + 2],
++            buf[i + 3],
++            buf[i + 4],
++            buf[i + 5],
++            buf[i + 6],
++            buf[i + 7],
++        ]);
++        if w != first {
++            return None;
++        }
++        i += 8;
++    }
++    Some(first)
++}
++
++#[inline(always)]
++fn hash_page(buf: &[u8; PAGE_BYTES]) -> u64 {
++    let mut h: u64 = 0xcbf29ce484222325;
++    let mut i = 0usize;
++    while i < PAGE_BYTES {
++        let w = u64::from_le_bytes([
++            buf[i],
++            buf[i + 1],
++            buf[i + 2],
++            buf[i + 3],
++            buf[i + 4],
++            buf[i + 5],
++            buf[i + 6],
++            buf[i + 7],
++        ]);
++        h ^= w;
++        h = h.wrapping_mul(0x100000001b3);
++        i += 8;
++    }
++    h
++}
++
++fn account_remove(slot: &Slot) {
++    match slot {
++        Slot::Empty => return,
++        Slot::Zero => {
++            STATS.zero_pages.fetch_sub(1, Ordering::Relaxed);
++        }
++        Slot::Same(_) => {
++            STATS.same_pages.fetch_sub(1, Ordering::Relaxed);
++        }
++        Slot::Lz4(c) => {
++            STATS.lz4_pages.fetch_sub(1, Ordering::Relaxed);
++            STATS
++                .compr_bytes
++                .fetch_sub(c.data.len() as u64, Ordering::Relaxed);
++        }
++        Slot::Hc(c) => {
++            STATS.hc_pages.fetch_sub(1, Ordering::Relaxed);
++            STATS
++                .compr_bytes
++                .fetch_sub(c.data.len() as u64, Ordering::Relaxed);
++        }
++        Slot::Raw(c) => {
++            STATS.raw_pages.fetch_sub(1, Ordering::Relaxed);
++            STATS
++                .compr_bytes
++                .fetch_sub(c.data.len() as u64, Ordering::Relaxed);
++        }
++    }
++    STATS.orig_pages.fetch_sub(1, Ordering::Relaxed);
++}
++
++fn account_insert(slot: &Slot) {
++    match slot {
++        Slot::Empty => return,
++        Slot::Zero => {
++            STATS.zero_pages.fetch_add(1, Ordering::Relaxed);
++        }
++        Slot::Same(_) => {
++            STATS.same_pages.fetch_add(1, Ordering::Relaxed);
++        }
++        Slot::Lz4(c) => {
++            STATS.lz4_pages.fetch_add(1, Ordering::Relaxed);
++            STATS
++                .compr_bytes
++                .fetch_add(c.data.len() as u64, Ordering::Relaxed);
++        }
++        Slot::Hc(c) => {
++            STATS.hc_pages.fetch_add(1, Ordering::Relaxed);
++            STATS
++                .compr_bytes
++                .fetch_add(c.data.len() as u64, Ordering::Relaxed);
++        }
++        Slot::Raw(c) => {
++            STATS.raw_pages.fetch_add(1, Ordering::Relaxed);
++            STATS
++                .compr_bytes
++                .fetch_add(c.data.len() as u64, Ordering::Relaxed);
++        }
++    }
++    STATS.orig_pages.fetch_add(1, Ordering::Relaxed);
++}
++
++impl ZramStore {
++    fn new(disksize_mb: u64) -> Result<Arc<Self>> {
++        let nr_pages = ((disksize_mb << 20) as usize) / PAGE_BYTES;
++        let per_shard = (nr_pages + NR_SHARDS - 1) / NR_SHARDS;
++
++        let mut shards = KVec::with_capacity(NR_SHARDS, GFP_KERNEL)?;
++        for _ in 0..NR_SHARDS {
++            let s = Shard::new(per_shard)?;
++            shards.push(KBox::pin_init(new_spinlock!(s), GFP_KERNEL)?, GFP_KERNEL)?;
++        }
++        let mut scratches = KVec::with_capacity(NR_SCRATCH, GFP_KERNEL)?;
++        for _ in 0..NR_SCRATCH {
++            let sc = Scratch::new()?;
++            scratches.push(KBox::pin_init(new_spinlock!(sc), GFP_KERNEL)?, GFP_KERNEL)?;
++        }
++
++        Arc::pin_init(
++            pin_init!(Self {
++                nr_pages,
++                shards,
++                scratches,
++                recomp_cursor: AtomicUsize::new(0),
++                recomp_work <- new_delayed_work!("rust_zram::recomp"),
++            }),
++            GFP_KERNEL,
++        )
++    }
++
++    fn read_page(&self, page_idx: u64, buf: &mut [u8; PAGE_BYTES]) -> Result {
++        let idx = page_idx as usize;
++        if idx >= self.nr_pages {
++            return Err(EIO);
++        }
++        let si = idx & (NR_SHARDS - 1);
++        let li = idx >> 6;
++
++        let slot = {
++            let shard = self.shards[si].lock();
++            shard.slots[li].clone()
++        };
++
++        STATS.reads.fetch_add(1, Ordering::Relaxed);
++        match slot {
++            Slot::Empty | Slot::Zero => {
++                buf.fill(0);
++                Ok(())
++            }
++            Slot::Same(word) => {
++                let wb = word.to_ne_bytes();
++                let mut i = 0usize;
++                while i < PAGE_BYTES {
++                    buf[i..i + 8].copy_from_slice(&wb);
++                    i += 8;
++                }
++                Ok(())
++            }
++            Slot::Lz4(c) | Slot::Hc(c) => {
++                if lz4::decompress_4k(&c.data, buf) {
++                    Ok(())
++                } else {
++                    Err(EIO)
++                }
++            }
++            Slot::Raw(c) => {
++                if c.data.len() != PAGE_BYTES {
++                    return Err(EIO);
++                }
++                buf.copy_from_slice(&c.data);
++                Ok(())
++            }
++        }
++    }
++
++    fn write_page(&self, page_idx: u64, buf: &[u8; PAGE_BYTES]) -> Result {
++        let idx = page_idx as usize;
++        if idx >= self.nr_pages {
++            return Err(EIO);
++        }
++        let si = idx & (NR_SHARDS - 1);
++        let li = idx >> 6;
++        STATS.writes.fetch_add(1, Ordering::Relaxed);
++
++        if let Some(word) = scan_same_word(buf) {
++            let new_slot = if word == 0 {
++                Slot::Zero
++            } else {
++                Slot::Same(word)
++            };
++            let old = {
++                let mut shard = self.shards[si].lock();
++                let old = core::mem::replace(&mut shard.slots[li], new_slot);
++                account_remove(&old);
++                account_insert(&shard.slots[li]);
++                old
++            };
++            drop(old);
++            return Ok(());
++        }
++
++        let hash = hash_page(buf);
++        // SAFETY: `raw_smp_processor_id()` is a pure CPU index read used only as a hash hint.
++        let cpu_hint = unsafe { bindings::raw_smp_processor_id() } as usize;
++        let sci = cpu_hint & (NR_SCRATCH - 1);
++
++        let (is_compr, payload) = {
++            let mut sc = self.scratches[sci].lock();
++            let Scratch {
++                ref mut out,
++                ref mut hash,
++                ..
++            } = *sc;
++            let clen = lz4::compress_fast(buf, out.as_mut_slice(), hash.as_mut_slice());
++            match clen {
++                Some(n) if n <= MAX_COMPR_SIZE => {
++                    let mut v = KVec::with_capacity(n, GFP_ATOMIC)?;
++                    v.extend_from_slice(&out[..n], GFP_ATOMIC)?;
++                    (true, v)
++                }
++                _ => {
++                    let mut v = KVec::with_capacity(PAGE_BYTES, GFP_ATOMIC)?;
++                    v.extend_from_slice(buf, GFP_ATOMIC)?;
++                    (false, v)
++                }
++            }
++        };
++
++        let mut dedup_hit = false;
++        let chunk_opt = {
++            let shard = self.shards[si].lock();
++            shard.dedup_lookup(hash, &payload)
++        };
++
++        let chunk = if let Some(existing) = chunk_opt {
++            dedup_hit = true;
++            existing
++        } else {
++            Arc::new(
++                Chunk {
++                    hash,
++                    data: payload,
++                },
++                GFP_ATOMIC,
++            )?
++        };
++
++        let new_slot = if is_compr {
++            Slot::Lz4(chunk.clone())
++        } else {
++            Slot::Raw(chunk.clone())
++        };
++
++        let old = {
++            let mut shard = self.shards[si].lock();
++            if !dedup_hit {
++                shard.dedup_insert(&chunk);
++            } else {
++                STATS.dedup_hits.fetch_add(1, Ordering::Relaxed);
++            }
++            let old = core::mem::replace(&mut shard.slots[li], new_slot);
++            account_remove(&old);
++            account_insert(&shard.slots[li]);
++            old
++        };
++        drop(old);
++        Ok(())
++    }
++
++    fn discard_range(&self, start_page: u64, nr_pages: u64) {
++        let mut p = start_page as usize;
++        let end = (p.saturating_add(nr_pages as usize)).min(self.nr_pages);
++        while p < end {
++            let si = p & (NR_SHARDS - 1);
++            let li = p >> 6;
++            let old = {
++                let mut shard = self.shards[si].lock();
++                if matches!(shard.slots[li], Slot::Empty) {
++                    Slot::Empty
++                } else {
++                    let old = core::mem::replace(&mut shard.slots[li], Slot::Empty);
++                    account_remove(&old);
++                    STATS.discards.fetch_add(1, Ordering::Relaxed);
++                    old
++                }
++            };
++            drop(old);
++            p += 1;
++        }
++    }
++
++    fn recompress_cold_sweep(&self, max_shards: usize) -> u64 {
++        let mut promoted = 0u64;
++        let start = self.recomp_cursor.fetch_add(max_shards, Ordering::Relaxed);
++        let mut sc = self.scratches[0].lock();
++
++        for step in 0..max_shards {
++            let si = (start + step) & (NR_SHARDS - 1);
++            let per_shard = {
++                let shard = self.shards[si].lock();
++                shard.slots.len()
++            };
++            for li in 0..per_shard {
++                let cand = {
++                    let shard = self.shards[si].lock();
++                    match shard.slots[li] {
++                        Slot::Lz4(ref c) => Some(c.clone()),
++                        _ => None,
++                    }
++                };
++                let Some(c) = cand else { continue };
++                let old_len = c.data.len();
++                if old_len <= 128 {
++                    continue;
++                }
++
++                let Scratch {
++                    ref mut out,
++                    ref mut hc_head,
++                    ref mut hc_prev,
++                    ref mut tmp_page,
++                    ..
++                } = *sc;
++
++                let page_arr: &mut [u8; PAGE_BYTES] = match tmp_page.as_mut_slice().try_into() {
++                    Ok(a) => a,
++                    Err(_) => continue,
++                };
++                if !lz4::decompress_4k(&c.data, page_arr) {
++                    continue;
++                }
++                let Some(hc_len) = lz4::compress_hc(
++                    page_arr,
++                    out.as_mut_slice(),
++                    hc_head.as_mut_slice(),
++                    hc_prev.as_mut_slice(),
++                ) else {
++                    continue;
++                };
++                if hc_len + HC_MIN_SAVING > old_len {
++                    continue;
++                }
++
++                let Ok(mut v) = KVec::with_capacity(hc_len, GFP_ATOMIC) else {
++                    continue;
++                };
++                if v.extend_from_slice(&out[..hc_len], GFP_ATOMIC).is_err() {
++                    continue;
++                }
++                let Ok(hc_chunk) = Arc::new(
++                    Chunk {
++                        hash: c.hash,
++                        data: v,
++                    },
++                    GFP_ATOMIC,
++                ) else {
++                    continue;
++                };
++
++                let old = {
++                    let mut shard = self.shards[si].lock();
++                    match shard.slots[li] {
++                        Slot::Lz4(ref cur) if Arc::ptr_eq(cur, &c) => {
++                            let prev =
++                                core::mem::replace(&mut shard.slots[li], Slot::Hc(hc_chunk));
++                            account_remove(&prev);
++                            account_insert(&shard.slots[li]);
++                            STATS.hc_recompressed.fetch_add(1, Ordering::Relaxed);
++                            promoted += 1;
++                            prev
++                        }
++                        _ => Slot::Empty,
++                    }
++                };
++                drop(old);
++            }
++        }
++        promoted
++    }
++}
++
++impl WorkItem for ZramStore {
++    type Pointer = Arc<ZramStore>;
++
++    fn run(this: Arc<ZramStore>) {
++        if STATS.lz4_pages.load(Ordering::Relaxed) > 0 {
++            let _ = this.recompress_cold_sweep(RECOMP_BATCH_SHARDS);
++        }
++        let _ = workqueue::system().enqueue_delayed(this, 500);
++    }
++}
++
++struct RustZramBlk;
++
++#[vtable]
++impl Operations for RustZramBlk {
++    type QueueData = Arc<ZramStore>;
++
++    fn queue_rq(
++        store: ArcBorrow<'_, ZramStore>,
++        rq: ARef<mq::Request<Self>>,
++        _is_last: bool,
++    ) -> Result {
++        let rc = match rq.op() {
++            0 => rq.for_each_page(|pg, buf| store.read_page(pg, buf)),
++            1 => rq.for_each_page(|pg, buf| store.write_page(pg, buf)),
++            2 => Ok(()),
++            3 => {
++                let start_pg = rq.sector() >> (12 - block::SECTOR_SHIFT);
++                let nr_pg = (rq.bytes() as u64) >> 12;
++                store.discard_range(start_pg, nr_pg);
++                Ok(())
++            }
++            _ => Err(EIO),
++        };
++        match rc {
++            Ok(()) => {
++                let _ = mq::Request::end_ok(rq);
++            }
++            Err(e) => {
++                let _ = mq::Request::end_err(rq, e);
++            }
++        }
++        Ok(())
++    }
++
++    fn commit_rqs(_store: ArcBorrow<'_, ZramStore>) {}
++
++    fn complete(rq: ARef<mq::Request<Self>>) {
++        let _ = mq::Request::end_ok(rq);
++    }
++}
++
++#[no_mangle]
++extern "C" fn rust_zram_get_stats(out: *mut RustZramStatsC) {
++    if out.is_null() {
++        return;
++    }
++    // SAFETY: Caller passes a valid writable `RustZramStatsC` pointer.
++    unsafe {
++        (*out).disksize_mb = STATS.disksize_mb.load(Ordering::Relaxed);
++        (*out).orig_pages = STATS.orig_pages.load(Ordering::Relaxed);
++        (*out).zero_pages = STATS.zero_pages.load(Ordering::Relaxed);
++        (*out).same_pages = STATS.same_pages.load(Ordering::Relaxed);
++        (*out).lz4_pages = STATS.lz4_pages.load(Ordering::Relaxed);
++        (*out).hc_pages = STATS.hc_pages.load(Ordering::Relaxed);
++        (*out).raw_pages = STATS.raw_pages.load(Ordering::Relaxed);
++        (*out).dedup_hits = STATS.dedup_hits.load(Ordering::Relaxed);
++        (*out).discards = STATS.discards.load(Ordering::Relaxed);
++        (*out).compr_bytes = STATS.compr_bytes.load(Ordering::Relaxed);
++        (*out).reads = STATS.reads.load(Ordering::Relaxed);
++        (*out).writes = STATS.writes.load(Ordering::Relaxed);
++        (*out).hc_recompressed = STATS.hc_recompressed.load(Ordering::Relaxed);
++    }
++}
++
++#[no_mangle]
++extern "C" fn rust_zram_trigger_recompress() -> u64 {
++    let ptr = GLOBAL_STORE.load(Ordering::Acquire);
++    if ptr.is_null() {
++        return 0;
++    }
++    // SAFETY: Built-in `ZramStore` stays alive until module teardown.
++    unsafe { (&*ptr).recompress_cold_sweep(NR_SHARDS) }
++}
++
++module! {
++    type: RustZramModule,
++    name: "rust_zram",
++    authors: ["whats_up"],
++    description: "Pure-Rust tiered compressed RAM block device",
++    license: "GPL v2",
++}
++
++#[pin_data(PinnedDrop)]
++struct RustZramModule {
++    _disk: GenDisk<RustZramBlk>,
++}
++
++// SAFETY: `_disk` is never accessed concurrently through `&RustZramModule`; it is only dropped in `PinnedDrop`.
++unsafe impl Sync for RustZramModule {}
++
++impl kernel::InPlaceModule for RustZramModule {
++    fn init(_module: &'static ThisModule) -> impl PinInit<Self, Error> {
++        try_pin_init!(Self {
++            _disk: Self::init_disk()?,
++        })
++    }
++}
++
++impl RustZramModule {
++    fn init_disk() -> Result<GenDisk<RustZramBlk>> {
++        let disksize_mb = {
++            // SAFETY: Pure read of C module parameter initialized before initcall.
++            let mb = unsafe { rust_zram_param_disksize_mb() };
++            mb.clamp(16, 16384)
++        };
++        STATS.disksize_mb.store(disksize_mb, Ordering::Relaxed);
++
++        let store = ZramStore::new(disksize_mb)?;
++        let tagset = Arc::pin_init(TagSet::new(8, 256, 1), GFP_KERNEL)?;
++        let disk = gen_disk::GenDiskBuilder::new()
++            .capacity_sectors(disksize_mb << (20 - block::SECTOR_SHIFT))
++            .logical_block_size(PAGE_BYTES as u32)?
++            .physical_block_size(PAGE_BYTES as u32)?
++            .rotational(false)
++            .discard(true)
++            .synchronous(true)
++            .build(fmt!("rust_zram0"), tagset, store.clone())?;
++
++        let raw = Arc::into_raw(store.clone()).cast_mut();
++        GLOBAL_STORE.store(raw, Ordering::Release);
++        let _ = workqueue::system().enqueue_delayed(store, 500);
++        // SAFETY: Registers `/proc/rust_zram_stat` once during module init.
++        let _ = unsafe { rust_zram_proc_register() };
++        pr_info!(
++            "rust_zram0: initialized {} MiB (64 shards, LZ4+HC+dedup)\n",
++            disksize_mb
++        );
++        Ok(disk)
++    }
++}
++
++#[pinned_drop]
++impl PinnedDrop for RustZramModule {
++    fn drop(self: Pin<&mut Self>) {
++        // SAFETY: Unregisters `/proc/rust_zram_stat` on module teardown.
++        unsafe { rust_zram_proc_unregister() };
++        let raw = GLOBAL_STORE.swap(core::ptr::null_mut(), Ordering::AcqRel);
++        if !raw.is_null() {
++            // SAFETY: Matches `Arc::into_raw` in `init`.
++            drop(unsafe { Arc::from_raw(raw) });
++        }
++    }
++}
+diff --git a/drivers/block/rust_zram/rust_zram_proc.c b/drivers/block/rust_zram/rust_zram_proc.c
+new file mode 100644
+index 000000000..2dfa1a8ec
+--- /dev/null
++++ b/drivers/block/rust_zram/rust_zram_proc.c
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Procfs telemetry and module parameter bridge for rust_zram. */
++#include <linux/module.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++static unsigned long disksize_mb = 512;
++module_param(disksize_mb, ulong, 0444);
++
++struct rust_zram_stats_c {
++	u64 disksize_mb;
++	u64 orig_pages;
++	u64 zero_pages;
++	u64 same_pages;
++	u64 lz4_pages;
++	u64 hc_pages;
++	u64 raw_pages;
++	u64 dedup_hits;
++	u64 discards;
++	u64 compr_bytes;
++	u64 reads;
++	u64 writes;
++	u64 hc_recompressed;
++};
++
++extern void rust_zram_get_stats(struct rust_zram_stats_c *out);
++extern u64 rust_zram_trigger_recompress(void);
++u64 rust_zram_param_disksize_mb(void);
++int rust_zram_proc_register(void);
++void rust_zram_proc_unregister(void);
++
++u64 rust_zram_param_disksize_mb(void)
++{
++	return (u64)disksize_mb;
++}
++
++static struct proc_dir_entry *rz_proc_entry;
++
++static int rz_proc_show(struct seq_file *m, void *v)
++{
++	struct rust_zram_stats_c s = {};
++
++	rust_zram_get_stats(&s);
++	seq_printf(m,
++		   "disksize_mb=%llu orig_pages=%llu zero_pages=%llu same_pages=%llu "
++		   "lz4_pages=%llu hc_pages=%llu raw_pages=%llu dedup_hits=%llu "
++		   "discards=%llu compr_bytes=%llu orig_bytes=%llu reads=%llu writes=%llu hc_recomp=%llu\n",
++		   s.disksize_mb, s.orig_pages, s.zero_pages, s.same_pages,
++		   s.lz4_pages, s.hc_pages, s.raw_pages, s.dedup_hits,
++		   s.discards, s.compr_bytes, s.orig_pages << 12,
++		   s.reads, s.writes, s.hc_recompressed);
++	return 0;
++}
++
++static int rz_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, rz_proc_show, NULL);
++}
++
++static ssize_t rz_proc_write(struct file *file, const char __user *ubuf,
++			     size_t count, loff_t *ppos)
++{
++	char cmd[32];
++	size_t n = min(count, sizeof(cmd) - 1);
++
++	if (copy_from_user(cmd, ubuf, n))
++		return -EFAULT;
++	cmd[n] = '\0';
++	if (!strncmp(cmd, "recompress", 10))
++		rust_zram_trigger_recompress();
++	return count;
++}
++
++static const struct proc_ops rz_proc_ops = {
++	.proc_open    = rz_proc_open,
++	.proc_read    = seq_read,
++	.proc_write   = rz_proc_write,
++	.proc_lseek   = seq_lseek,
++	.proc_release = single_release,
++};
++
++int rust_zram_proc_register(void)
++{
++	rz_proc_entry = proc_create("rust_zram_stat", 0644, NULL, &rz_proc_ops);
++	return rz_proc_entry ? 0 : -ENOMEM;
++}
++
++void rust_zram_proc_unregister(void)
++{
++	if (rz_proc_entry) {
++		proc_remove(rz_proc_entry);
++		rz_proc_entry = NULL;
++	}
++}
+diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
+index 53985a880..d82719ea2 100644
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -119,6 +119,7 @@ const gfp_t RUST_CONST_HELPER___GFP_ZERO = __GFP_ZERO;
+ const gfp_t RUST_CONST_HELPER___GFP_HIGHMEM = ___GFP_HIGHMEM;
+ const gfp_t RUST_CONST_HELPER___GFP_NOWARN = ___GFP_NOWARN;
+ const blk_features_t RUST_CONST_HELPER_BLK_FEAT_ROTATIONAL = BLK_FEAT_ROTATIONAL;
++const blk_features_t RUST_CONST_HELPER_BLK_FEAT_SYNCHRONOUS = BLK_FEAT_SYNCHRONOUS;
+ const fop_flags_t RUST_CONST_HELPER_FOP_UNSIGNED_OFFSET = FOP_UNSIGNED_OFFSET;
+ 
+ const xa_mark_t RUST_CONST_HELPER_XA_PRESENT = XA_PRESENT;
+diff --git a/rust/helpers/blk.c b/rust/helpers/blk.c
+index 20c512e46..fdf1cc464 100644
+--- a/rust/helpers/blk.c
++++ b/rust/helpers/blk.c
+@@ -12,3 +12,29 @@ __rust_helper struct request *rust_helper_blk_mq_rq_from_pdu(void *pdu)
+ {
+ 	return blk_mq_rq_from_pdu(pdu);
+ }
++
++__rust_helper u32 rust_helper_rq_op(const struct request *rq)
++{
++	switch (req_op(rq)) {
++	case REQ_OP_READ:
++		return 0;
++	case REQ_OP_WRITE:
++		return 1;
++	case REQ_OP_FLUSH:
++		return 2;
++	case REQ_OP_DISCARD:
++		return 3;
++	default:
++		return 99;
++	}
++}
++
++__rust_helper u64 rust_helper_rq_pos(const struct request *rq)
++{
++	return (u64)blk_rq_pos(rq);
++}
++
++__rust_helper u32 rust_helper_rq_bytes(const struct request *rq)
++{
++	return blk_rq_bytes(rq);
++}
+diff --git a/rust/helpers/page.c b/rust/helpers/page.c
+index f8463fbed..04fbc90af 100644
+--- a/rust/helpers/page.c
++++ b/rust/helpers/page.c
+@@ -20,6 +20,46 @@ __rust_helper void rust_helper_kunmap_local(const void *addr)
+ 	kunmap_local(addr);
+ }
+ 
++__rust_helper int rust_helper_rq_walk_4k(
++	struct request *rq,
++	int (*cb)(void *ctx, u64 page_idx, u8 *buf),
++	void *ctx)
++{
++	struct req_iterator iter;
++	struct bio_vec bvec;
++	u64 page_idx = (u64)blk_rq_pos(rq) >> (PAGE_SHIFT - SECTOR_SHIFT);
++	bool is_read = (req_op(rq) == REQ_OP_READ);
++
++	rq_for_each_segment(bvec, rq, iter) {
++		unsigned int off = bvec.bv_offset;
++		unsigned int rem = bvec.bv_len;
++		struct page *pg = bvec.bv_page;
++
++		while (rem >= PAGE_SIZE) {
++			unsigned int pg_idx = off >> PAGE_SHIFT;
++			unsigned int pg_off = off & (PAGE_SIZE - 1);
++			u8 *kaddr;
++			int err;
++
++			if (unlikely(pg_off != 0))
++				return -EIO;
++			kaddr = kmap_local_page(pg + pg_idx);
++			err = cb(ctx, page_idx, kaddr);
++			if (is_read)
++				flush_dcache_page(pg + pg_idx);
++			kunmap_local(kaddr);
++			if (err)
++				return err;
++			page_idx++;
++			off += PAGE_SIZE;
++			rem -= PAGE_SIZE;
++		}
++		if (unlikely(rem != 0))
++			return -EIO;
++	}
++	return 0;
++}
++
+ #ifndef NODE_NOT_IN_PAGE_FLAGS
+ __rust_helper int rust_helper_page_to_nid(const struct page *page)
+ {
+diff --git a/rust/kernel/block/mq/gen_disk.rs b/rust/kernel/block/mq/gen_disk.rs
+index fd84dd9a5..8a61c8370 100644
+--- a/rust/kernel/block/mq/gen_disk.rs
++++ b/rust/kernel/block/mq/gen_disk.rs
+@@ -22,6 +22,8 @@
+ /// Use this struct to configure and add new [`GenDisk`] to the VFS.
+ pub struct GenDiskBuilder {
+     rotational: bool,
++    discard: bool,
++    synchronous: bool,
+     logical_block_size: u32,
+     physical_block_size: u32,
+     capacity_sectors: u64,
+@@ -31,6 +33,8 @@ impl Default for GenDiskBuilder {
+     fn default() -> Self {
+         Self {
+             rotational: false,
++            discard: false,
++            synchronous: false,
+             logical_block_size: bindings::PAGE_SIZE as u32,
+             physical_block_size: bindings::PAGE_SIZE as u32,
+             capacity_sectors: 0,
+@@ -50,6 +54,18 @@ pub fn rotational(mut self, rotational: bool) -> Self {
+         self
+     }
+ 
++    /// Enable or disable `REQ_OP_DISCARD` support for the device.
++    pub fn discard(mut self, discard: bool) -> Self {
++        self.discard = discard;
++        self
++    }
++
++    /// Mark the device as synchronous (enables fast synchronous swap I/O).
++    pub fn synchronous(mut self, synchronous: bool) -> Self {
++        self.synchronous = synchronous;
++        self
++    }
++
+     /// Validate block size by verifying that it is between 512 and `PAGE_SIZE`,
+     /// and that it is a power of two.
+     pub fn validate_block_size(size: u32) -> Result {
+@@ -113,7 +129,14 @@ pub fn build<T: Operations>(
+         lim.logical_block_size = self.logical_block_size;
+         lim.physical_block_size = self.physical_block_size;
+         if self.rotational {
+-            lim.features = bindings::BLK_FEAT_ROTATIONAL;
++            lim.features |= bindings::BLK_FEAT_ROTATIONAL;
++        }
++        if self.synchronous {
++            lim.features |= bindings::BLK_FEAT_SYNCHRONOUS;
++        }
++        if self.discard {
++            lim.max_hw_discard_sectors = u32::MAX;
++            lim.discard_granularity = self.logical_block_size;
+         }
+ 
+         // SAFETY: `tagset.raw_tag_set()` points to a valid and initialized tag set
+diff --git a/rust/kernel/block/mq/request.rs b/rust/kernel/block/mq/request.rs
+index c5f1f6b1c..5080ca3a8 100644
+--- a/rust/kernel/block/mq/request.rs
++++ b/rust/kernel/block/mq/request.rs
+@@ -138,6 +138,63 @@ pub fn end_ok(this: ARef<Self>) -> Result<(), ARef<Self>> {
+         Ok(())
+     }
+ 
++    /// Notify the block layer that the request has been completed with an error.
++    pub fn end_err(this: ARef<Self>, err: crate::error::Error) -> Result<(), ARef<Self>> {
++        let request_ptr = Self::try_set_end(this)?;
++
++        // SAFETY: `request_ptr` is a valid, exclusively owned `struct request`.
++        unsafe { bindings::blk_mq_end_request(request_ptr, err.to_blk_status()) };
++        Ok(())
++    }
++
++    /// Return the normalized operation kind (`0=READ, 1=WRITE, 2=FLUSH, 3=DISCARD`).
++    pub fn op(&self) -> u32 {
++        // SAFETY: By type invariant, `self.0` is a valid `struct request`.
++        unsafe { bindings::rq_op(self.0.get()) }
++    }
++
++    /// Return the starting 512-byte sector of the request.
++    pub fn sector(&self) -> u64 {
++        // SAFETY: By type invariant, `self.0` is a valid `struct request`.
++        unsafe { bindings::rq_pos(self.0.get()) }
++    }
++
++    /// Return the total byte length of the request.
++    pub fn bytes(&self) -> u32 {
++        // SAFETY: By type invariant, `self.0` is a valid `struct request`.
++        unsafe { bindings::rq_bytes(self.0.get()) }
++    }
++
++    /// Walk every 4 KiB page in the request's bio segments, passing `(page_idx, page_buf)`.
++    pub fn for_each_page<F>(&self, mut f: F) -> Result
++    where
++        F: FnMut(u64, &mut [u8; 4096]) -> Result,
++    {
++        unsafe extern "C" fn tramp<F>(ctx: *mut crate::ffi::c_void, page_idx: u64, buf: *mut u8) -> crate::ffi::c_int
++        where
++            F: FnMut(u64, &mut [u8; 4096]) -> Result,
++        {
++            // SAFETY: `ctx` is a valid pointer to `F` for the duration of `rq_walk_4k`.
++            let f = unsafe { &mut *ctx.cast::<F>() };
++            // SAFETY: `rq_walk_4k` guarantees `buf` is a mapped 4096-byte page buffer.
++            let slice = unsafe { &mut *buf.cast::<[u8; 4096]>() };
++            match f(page_idx, slice) {
++                Ok(()) => 0,
++                Err(e) => e.to_errno(),
++            }
++        }
++
++        // SAFETY: `self.0` is a valid request; `tramp` only borrows `f` synchronously.
++        let rc = unsafe {
++            bindings::rq_walk_4k(
++                self.0.get(),
++                Some(tramp::<F>),
++                core::ptr::from_mut(&mut f).cast(),
++            )
++        };
++        crate::error::to_result(rc)
++    }
++
+     /// Complete the request by scheduling `Operations::complete` for
+     /// execution.
+     ///

@@ -1,8 +1,21 @@
 From: whats_up <123578293+walunt236@users.noreply.github.com>
 Subject: [PATCH] f2fs: full buffered large folio read/write/writeback/truncate/GC support
 
+diff --git a/fs/f2fs/compress.c b/fs/f2fs/compress.c
+index 9fcc862..f532fe9 100644
+--- a/fs/f2fs/compress.c
++++ b/fs/f2fs/compress.c
+@@ -73,6 +73,8 @@ static pgoff_t start_idx_of_cluster(struct compress_ctx *cc)
+ 
+ bool f2fs_is_compressed_page(struct folio *folio)
+ {
++	if (folio_test_large(folio))
++		return false;
+ 	if (!folio->private)
+ 		return false;
+ 	if (folio_test_f2fs_nonpointer(folio))
 diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
-index 0dba6498b..369515f1b 100644
+index 0dba649..c5afc26 100644
 --- a/fs/f2fs/data.c
 +++ b/fs/f2fs/data.c
 @@ -39,10 +39,38 @@ static struct kmem_cache *ffs_entry_slab;
@@ -98,7 +111,25 @@ index 0dba6498b..369515f1b 100644
  	}
  
  	bio_put(bio);
-@@ -969,7 +1011,8 @@ static bool io_is_mergeable(struct f2fs_sb_info *sbi, struct bio *bio,
+@@ -905,9 +947,14 @@ int f2fs_submit_page_bio(struct f2fs_io_info *fio)
+ 	/* Allocate a new bio */
+ 	bio = __bio_alloc(fio, 1);
+ 
+-	f2fs_set_bio_crypt_ctx(bio, fio_folio->mapping->host,
+-			fio_folio->index, fio, GFP_NOIO);
+-	bio_add_folio_nofail(bio, data_folio, folio_size(data_folio), 0);
++	{
++		size_t blen = folio_test_large(data_folio) ? PAGE_SIZE : folio_size(data_folio);
++		size_t boff = (size_t)fio->subpage_idx << PAGE_SHIFT;
++
++		f2fs_set_bio_crypt_ctx(bio, fio_folio->mapping->host,
++				fio_folio->index + fio->subpage_idx, fio, GFP_NOIO);
++		bio_add_folio_nofail(bio, data_folio, blen, boff);
++	}
+ 
+ 	if (fio->io_wbc && !is_read_io(fio->op))
+ 		wbc_account_cgroup_owner(fio->io_wbc, fio_folio, PAGE_SIZE);
+@@ -969,7 +1016,8 @@ static bool io_is_mergeable(struct f2fs_sb_info *sbi, struct bio *bio,
  }
  
  static void add_bio_entry(struct f2fs_sb_info *sbi, struct bio *bio,
@@ -108,7 +139,7 @@ index 0dba6498b..369515f1b 100644
  {
  	struct f2fs_bio_info *io = sbi->write_io[DATA] + temp;
  	struct bio_entry *be;
-@@ -978,7 +1021,7 @@ static void add_bio_entry(struct f2fs_sb_info *sbi, struct bio *bio,
+@@ -978,7 +1026,7 @@ static void add_bio_entry(struct f2fs_sb_info *sbi, struct bio *bio,
  	be->bio = bio;
  	bio_get(bio);
  
@@ -117,7 +148,7 @@ index 0dba6498b..369515f1b 100644
  
  	f2fs_down_write(&io->bio_list_lock);
  	list_add_tail(&be->list, &io->bio_list);
-@@ -1017,8 +1060,10 @@ static int add_ipu_page(struct f2fs_io_info *fio, struct bio **bio,
+@@ -1017,8 +1065,10 @@ static int add_ipu_page(struct f2fs_io_info *fio, struct bio **bio,
  							    fio->new_blkaddr));
  			if (f2fs_crypt_mergeable_bio(*bio,
  					fio_folio->mapping->host,
@@ -130,7 +161,7 @@ index 0dba6498b..369515f1b 100644
  				ret = 0;
  				break;
  			}
-@@ -1144,11 +1189,14 @@ int f2fs_merge_page_bio(struct f2fs_io_info *fio)
+@@ -1144,18 +1194,22 @@ int f2fs_merge_page_bio(struct f2fs_io_info *fio)
  		f2fs_submit_merged_ipu_write(fio->sbi, &bio, NULL);
  alloc_new:
  	if (!bio) {
@@ -147,7 +178,16 @@ index 0dba6498b..369515f1b 100644
  	} else {
  		if (add_ipu_page(fio, &bio, data_folio))
  			goto alloc_new;
-@@ -1261,27 +1309,30 @@ void f2fs_submit_page_write(struct f2fs_io_info *fio)
+ 	}
+ 
+ 	if (fio->io_wbc)
+-		wbc_account_cgroup_owner(fio->io_wbc, folio, folio_size(folio));
++		wbc_account_cgroup_owner(fio->io_wbc, folio,
++			folio_test_large(folio) ? PAGE_SIZE : folio_size(folio));
+ 
+ 	inc_cache_count(fio->sbi, WB_DATA_TYPE(folio, false));
+ 
+@@ -1261,27 +1315,30 @@ next:
  	    (!io_is_mergeable(sbi, io->bio, io, fio, io->last_block_in_bio,
  			      fio->new_blkaddr) ||
  	     !f2fs_crypt_mergeable_bio(io->bio, fio_inode(fio),
@@ -187,7 +227,7 @@ index 0dba6498b..369515f1b 100644
  	io->last_block_in_bio = fio->new_blkaddr;
  
  	trace_f2fs_submit_folio_write(fio->folio, fio);
-@@ -1644,6 +1695,17 @@ struct folio *f2fs_get_read_data_folio(struct inode *inode, pgoff_t index,
+@@ -1644,6 +1701,17 @@ got_it:
  	 * see, f2fs_add_link -> f2fs_get_new_data_folio ->
  	 * f2fs_init_inode_metadata.
  	 */
@@ -205,7 +245,7 @@ index 0dba6498b..369515f1b 100644
  	if (dn.data_blkaddr == NEW_ADDR) {
  		folio_zero_segment(folio, 0, folio_size(folio));
  		if (!folio_test_uptodate(folio))
-@@ -2783,7 +2845,7 @@ int f2fs_read_multi_pages(struct compress_ctx *cc, struct bio **bio_ret,
+@@ -2783,7 +2851,7 @@ out:
  }
  #endif
  
@@ -214,7 +254,7 @@ index 0dba6498b..369515f1b 100644
  {
  	struct f2fs_folio_state *ffs = folio->private;
  
-@@ -2811,7 +2873,7 @@ static void ffs_detach_free(struct folio *folio)
+@@ -2811,7 +2879,7 @@ static void ffs_detach_free(struct folio *folio)
  	if (!ffs)
  		return;
  
@@ -223,7 +263,7 @@ index 0dba6498b..369515f1b 100644
  	kmem_cache_free(ffs_entry_slab, ffs);
  }
  
-@@ -2830,7 +2892,8 @@ static int f2fs_read_data_large_folio(struct inode *inode,
+@@ -2830,7 +2898,8 @@ static int f2fs_read_data_large_folio(struct inode *inode,
  	int ret = 0;
  	bool folio_in_bio = false;
  
@@ -233,7 +273,7 @@ index 0dba6498b..369515f1b 100644
  	    f2fs_compressed_file(inode)) {
  		if (folio)
  			folio_unlock(folio);
-@@ -2907,7 +2970,7 @@ static int f2fs_read_data_large_folio(struct inode *inode,
+@@ -2907,7 +2976,7 @@ got_it:
  
  		if (folio_test_large(folio)) {
  			if (!ffs)
@@ -242,7 +282,7 @@ index 0dba6498b..369515f1b 100644
  			spin_lock_irq(&ffs->state_lock);
  			ffs->read_pages_pending += run;
  			spin_unlock_irq(&ffs->state_lock);
-@@ -3281,6 +3344,7 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
+@@ -3281,6 +3350,7 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
  {
  	struct folio *folio = fio->folio;
  	struct inode *inode = folio->mapping->host;
@@ -250,7 +290,7 @@ index 0dba6498b..369515f1b 100644
  	struct dnode_of_data dn;
  	struct node_info ni;
  	struct f2fs_lock_context lc;
-@@ -3297,7 +3361,7 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
+@@ -3297,7 +3367,7 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
  		set_new_dnode(&dn, inode, NULL, NULL, 0);
  
  	if (need_inplace_update(fio) &&
@@ -259,7 +299,7 @@ index 0dba6498b..369515f1b 100644
  						&fio->old_blkaddr)) {
  		if (!f2fs_is_valid_blkaddr(fio->sbi, fio->old_blkaddr,
  						DATA_GENERIC_ENHANCE))
-@@ -3316,7 +3380,7 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
+@@ -3316,7 +3386,7 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
  	if (fio->need_lock == LOCK_REQ && !f2fs_trylock_op(fio->sbi, &lc))
  		return -EAGAIN;
  
@@ -268,7 +308,7 @@ index 0dba6498b..369515f1b 100644
  	if (err)
  		goto out;
  
-@@ -3324,8 +3388,10 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
+@@ -3324,8 +3394,10 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
  
  	/* This page is already truncated */
  	if (fio->old_blkaddr == NULL_ADDR) {
@@ -281,7 +321,7 @@ index 0dba6498b..369515f1b 100644
  		goto out_writepage;
  	}
  got_it:
-@@ -3351,7 +3417,8 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
+@@ -3351,7 +3423,8 @@ got_it:
  		if (err)
  			goto out_writepage;
  
@@ -291,7 +331,7 @@ index 0dba6498b..369515f1b 100644
  		f2fs_put_dnode(&dn);
  		if (fio->need_lock == LOCK_REQ)
  			f2fs_unlock_op(fio->sbi, &lc);
-@@ -3359,7 +3426,8 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
+@@ -3359,7 +3432,8 @@ got_it:
  		if (err) {
  			if (fscrypt_inode_uses_fs_layer_crypto(inode))
  				fscrypt_finalize_bounce_page(&fio->encrypted_page);
@@ -301,7 +341,7 @@ index 0dba6498b..369515f1b 100644
  		} else {
  			set_inode_flag(inode, FI_UPDATE_WRITE);
  		}
-@@ -3385,7 +3453,8 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
+@@ -3385,7 +3459,8 @@ got_it:
  	if (err)
  		goto out_writepage;
  
@@ -311,7 +351,7 @@ index 0dba6498b..369515f1b 100644
  
  	if (fio->compr_blocks && fio->old_blkaddr == COMPRESS_ADDR)
  		f2fs_i_compr_blocks_update(inode, fio->compr_blocks - 1, false);
-@@ -3566,6 +3635,197 @@ int f2fs_write_single_data_page(struct folio *folio, int *submitted,
+@@ -3566,6 +3641,197 @@ redirty_out:
  	return err;
  }
  
@@ -509,7 +549,7 @@ index 0dba6498b..369515f1b 100644
  /*
   * This function was copied from write_cache_pages from mm/page-writeback.c.
   * The major change is making write step of cold data page separately from
-@@ -3661,6 +3921,17 @@ static int f2fs_write_cache_pages(struct address_space *mapping,
+@@ -3661,6 +3927,17 @@ again:
  		for (i = 0; i < nr_folios; i++) {
  			struct folio *folio = fbatch.folios[i];
  
@@ -527,7 +567,7 @@ index 0dba6498b..369515f1b 100644
  			idx = 0;
  			p = folio_nr_pages(folio);
  add_more:
-@@ -3773,9 +4044,14 @@ static int f2fs_write_cache_pages(struct address_space *mapping,
+@@ -3773,9 +4050,14 @@ continue_unlock:
  			}
  #endif
  			submitted = 0;
@@ -545,7 +585,7 @@ index 0dba6498b..369515f1b 100644
  #ifdef CONFIG_F2FS_FS_COMPRESSION
  result:
  #endif
-@@ -4226,6 +4502,89 @@ static int prepare_atomic_write_begin(struct f2fs_sb_info *sbi,
+@@ -4226,6 +4508,89 @@ reserve_block:
  	return 0;
  }
  
@@ -635,7 +675,7 @@ index 0dba6498b..369515f1b 100644
  static int f2fs_write_begin(const struct kiocb *iocb,
  			    struct address_space *mapping,
  			    loff_t pos, unsigned len, struct folio **foliop,
-@@ -4237,6 +4596,7 @@ static int f2fs_write_begin(const struct kiocb *iocb,
+@@ -4237,6 +4602,7 @@ static int f2fs_write_begin(const struct kiocb *iocb,
  	pgoff_t index = pos >> PAGE_SHIFT;
  	bool need_balance = false;
  	block_t blkaddr = NULL_ADDR;
@@ -643,7 +683,7 @@ index 0dba6498b..369515f1b 100644
  	int err = 0;
  
  	trace_f2fs_write_begin(inode, pos, len);
-@@ -4251,7 +4611,8 @@ static int f2fs_write_begin(const struct kiocb *iocb,
+@@ -4251,7 +4617,8 @@ static int f2fs_write_begin(const struct kiocb *iocb,
  	 * and #0 page. The locking rule for inline_data conversion should be:
  	 * folio_lock(folio #0) -> folio_lock(inode_page)
  	 */
@@ -653,7 +693,7 @@ index 0dba6498b..369515f1b 100644
  		err = f2fs_convert_inline_inode(inode);
  		if (err)
  			goto fail;
-@@ -4280,12 +4641,19 @@ static int f2fs_write_begin(const struct kiocb *iocb,
+@@ -4280,12 +4647,19 @@ static int f2fs_write_begin(const struct kiocb *iocb,
  #endif
  
  repeat:
@@ -675,7 +715,7 @@ index 0dba6498b..369515f1b 100644
  				mapping_gfp_mask(mapping));
  	if (IS_ERR(folio)) {
  		err = PTR_ERR(folio);
-@@ -4296,6 +4664,70 @@ static int f2fs_write_begin(const struct kiocb *iocb,
+@@ -4296,6 +4670,70 @@ repeat:
  
  	*foliop = folio;
  
@@ -747,7 +787,7 @@ index 0dba6498b..369515f1b 100644
  		err = prepare_atomic_write_begin(sbi, folio, pos, len,
  					&blkaddr, &need_balance);
 diff --git a/fs/f2fs/f2fs.h b/fs/f2fs/f2fs.h
-index bf7132e10..804afac50 100644
+index bf7132e..804afac 100644
 --- a/fs/f2fs/f2fs.h
 +++ b/fs/f2fs/f2fs.h
 @@ -1357,6 +1357,8 @@ struct f2fs_io_info {
@@ -759,7 +799,7 @@ index bf7132e10..804afac50 100644
  	struct list_head list;		/* serialize IOs */
  	unsigned int compr_blocks;	/* # of compressed block addresses */
  	unsigned int need_lock:8;	/* indicate we need to lock cp_rwsem */
-@@ -2776,38 +2778,82 @@ static inline int inc_valid_block_count(struct f2fs_sb_info *sbi,
+@@ -2776,38 +2778,82 @@ release_quota:
  	return -ENOSPC;
  }
  
@@ -860,7 +900,7 @@ index bf7132e10..804afac50 100644
  
  F2FS_FOLIO_PRIVATE_GET_FUNC(nonpointer, NOT_POINTER);
 diff --git a/fs/f2fs/file.c b/fs/f2fs/file.c
-index 9188eadf5..e380b4b8a 100644
+index 9188ead..e380b4b 100644
 --- a/fs/f2fs/file.c
 +++ b/fs/f2fs/file.c
 @@ -137,15 +137,8 @@ static vm_fault_t f2fs_vm_page_mkwrite(struct vm_fault *vmf)
@@ -1005,10 +1045,10 @@ index 9188eadf5..e380b4b8a 100644
  	set_inode_flag(inode, FI_ENABLE_COMPRESS);
  
 diff --git a/fs/f2fs/gc.c b/fs/f2fs/gc.c
-index aed39084c..9e7329f7e 100644
+index aed3908..9e7329f 100644
 --- a/fs/f2fs/gc.c
 +++ b/fs/f2fs/gc.c
-@@ -1583,7 +1583,10 @@ static int move_data_page(struct inode *inode, block_t bidx, int gc_type,
+@@ -1583,7 +1583,10 @@ retry:
  
  		folio_set_f2fs_gcing(folio);
  
@@ -1021,10 +1061,10 @@ index aed39084c..9e7329f7e 100644
  			folio_clear_f2fs_gcing(folio);
  			if (err == -ENOMEM) {
 diff --git a/fs/f2fs/inline.c b/fs/f2fs/inline.c
-index 07418d1e7..510e43e4d 100644
+index 07418d1..510e43e 100644
 --- a/fs/f2fs/inline.c
 +++ b/fs/f2fs/inline.c
-@@ -255,8 +255,10 @@ int f2fs_convert_inline_inode(struct inode *inode)
+@@ -255,8 +255,10 @@ out:
  
  	f2fs_folio_put(folio, true);
  
@@ -1037,7 +1077,7 @@ index 07418d1e7..510e43e4d 100644
  	return err;
  }
 diff --git a/fs/f2fs/inode.c b/fs/f2fs/inode.c
-index c2e4882d8..a1ef415e8 100644
+index c2e4882..a1ef415 100644
 --- a/fs/f2fs/inode.c
 +++ b/fs/f2fs/inode.c
 @@ -601,6 +601,8 @@ struct inode *f2fs_iget(struct super_block *sb, unsigned long ino)
@@ -1050,7 +1090,7 @@ index c2e4882d8..a1ef415e8 100644
  		inode->i_op = &f2fs_dir_inode_operations;
  		inode->i_fop = &f2fs_dir_operations;
 diff --git a/fs/f2fs/namei.c b/fs/f2fs/namei.c
-index add5c92ec..91ab6e608 100644
+index add5c92..91ab6e6 100644
 --- a/fs/f2fs/namei.c
 +++ b/fs/f2fs/namei.c
 @@ -342,6 +342,7 @@ static struct inode *f2fs_new_inode(struct mnt_idmap *idmap,
@@ -1062,7 +1102,7 @@ index add5c92ec..91ab6e608 100644
  	f2fs_init_extent_tree(inode);
  
 diff --git a/fs/f2fs/super.c b/fs/f2fs/super.c
-index 02b4f0deb..c3f3584cd 100644
+index 02b4f0d..c3f3584 100644
 --- a/fs/f2fs/super.c
 +++ b/fs/f2fs/super.c
 @@ -5840,6 +5840,30 @@ static void destroy_inodecache(void)
@@ -1104,7 +1144,7 @@ index 02b4f0deb..c3f3584cd 100644
  	return 0;
  
  free_evict_inode_cache:
-@@ -5947,6 +5972,7 @@ static int __init init_f2fs_fs(void)
+@@ -5947,6 +5972,7 @@ fail:
  
  static void __exit exit_f2fs_fs(void)
  {

@@ -102,28 +102,28 @@ class TestThinLto(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             self._fixture(root)
-            r1 = run_opt("thinlto.py", root, env={"OP13_RUST_LTO": "0"})
+            r1 = run_opt("thinlto.py", root, env={"OP13_RUST_LTO": "0", "OP13_SYM_ORDER_EN": "0"})
             self.assertIn("thinlto: 4 changes", r1.stdout)
             mk = (root / "Makefile").read_text()
             self.assertIn("CONFIG_LTO_CLANG_THIN", mk)
             self.assertIn("--lto-partitions=$(or $(OP13_LTO_PARTITIONS),1)", mk)
             self.assertNotIn("cross-language C+Rust LTO", mk)
+            self.assertNotIn("hot symbol ordering", mk)
 
-            r2 = run_opt("thinlto.py", root, env={"OP13_RUST_LTO": "0"})
+            r2 = run_opt("thinlto.py", root, env={"OP13_RUST_LTO": "0", "OP13_SYM_ORDER_EN": "0"})
             self.assertIn("thinlto: 0 changes", r2.stdout)
 
-            r3 = run_opt("thinlto.py", root, env={"OP13_RUST_LTO": "1"})
+            # Default enables both Rust cross-LTO and hot symbol ordering
+            r3 = run_opt("thinlto.py", root)
             self.assertIn("thinlto: 3 changes", r3.stdout)
-            self.assertIn("cross-language C+Rust LTO", (root / "Makefile").read_text())
+            mk3 = (root / "Makefile").read_text()
+            self.assertIn("cross-language C+Rust LTO", mk3)
+            self.assertIn("--symbol-ordering-file=$(OP13_SYM_ORDER)", mk3)
             self.assertIn("-Clinker-plugin-lto", (root / "rust/Makefile").read_text())
             self.assertIn("$(if $(part-of-module),", (root / "scripts/Makefile.build").read_text())
 
-            r4 = run_opt("thinlto.py", root, env={"OP13_RUST_LTO": "1"})
+            r4 = run_opt("thinlto.py", root)
             self.assertIn("thinlto: 0 changes", r4.stdout)
-
-            r5 = run_opt("thinlto.py", root, env={"OP13_SYM_ORDER_EN": "1"})
-            self.assertIn("thinlto: 1 changes", r5.stdout)
-            self.assertIn("--symbol-ordering-file=$(OP13_SYM_ORDER)", (root / "Makefile").read_text())
 
     def test_legacy_partition_migration(self):
         with tempfile.TemporaryDirectory() as td:
@@ -134,7 +134,7 @@ class TestThinLto(unittest.TestCase):
                 "KBUILD_LDFLAGS += $(if $(KBUILD_EXTMOD),,--lto-O3 --lto-CGO3 --lto-partitions=$(or $(OP13_LTO_PARTITIONS),4)) "
                 "-mllvm -partial-unrolling-threshold=16 -mllvm -enable-ext-tsp-block-placement=1\n"
             )
-            run_opt("thinlto.py", root, env={"OP13_RUST_LTO": "0"})
+            run_opt("thinlto.py", root, env={"OP13_RUST_LTO": "0", "OP13_SYM_ORDER_EN": "0"})
             mk = (root / "Makefile").read_text()
             self.assertIn("--lto-partitions=$(or $(OP13_LTO_PARTITIONS),1)", mk)
             self.assertIn("-mllvm -enable-load-pre -mllvm -enable-constraint-elimination", mk)

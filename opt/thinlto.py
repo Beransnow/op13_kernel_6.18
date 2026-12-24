@@ -76,7 +76,7 @@ _LTO_BLK = (
     "ifdef CONFIG_LTO\nKBUILD_CFLAGS\t+= -fno-lto $(CC_FLAGS_LTO)\n"
     "KBUILD_AFLAGS\t+= -fno-lto\nexport CC_FLAGS_LTO\n"
 )
-if os.environ.get("OP13_RUST_LTO", "0") == "1":
+if os.environ.get("OP13_RUST_LTO", "1") == "1":
     edit("Makefile", _LTO_BLK + "endif\n", _LTO_BLK +
          "# op13 fork: cross-language C+Rust LTO (opt/thinlto.py)\n"
          "ifdef CONFIG_LTO_CLANG\nifdef CONFIG_RUSTC_CLANG_LLVM_COMPATIBLE\n"
@@ -100,7 +100,7 @@ if os.environ.get("OP13_RUST_LTO", "0") == "1":
         edit(rel, "\t\t$(CC) $(CLANG_FLAGS) $(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS))" + _RIH_TAIL,
              f"\t\t$(CC) $(CLANG_FLAGS) {_RIH_DONE}" + _RIH_TAIL, done=_RIH_DONE)
 
-if os.environ.get("OP13_SYM_ORDER_EN", "0") == "1":
+if os.environ.get("OP13_SYM_ORDER_EN", "1") == "1":
     edit("Makefile", _LTO_BLK, _LTO_BLK +
          "# op13 fork: hot symbol ordering (opt/thinlto.py)\n"
          "ifdef CONFIG_LTO_CLANG\nifneq ($(OP13_SYM_ORDER),)\n"

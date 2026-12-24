@@ -377,6 +377,18 @@ edit("drivers/android/binder_alloc.c",
      "\t\t\tpr_info_ratelimited(x); \\\n"
      "\t} while (0)\n")
 
+# 去除 6.18.70+ AOSP 定制 rustc 专有参数（标准 rustc 无此项）
+_mk_top = os.path.join(C, "Makefile")
+with open(_mk_top, encoding="utf-8", errors="surrogateescape", newline="") as _f:
+    _mt = _f.read()
+_mt_new = _mt.replace("\t\t    -Zomit-crate-disambiguators=y \\\n", "").replace(
+    "\t\t    -Zomit-impl-disambiguators=y \\\n", ""
+)
+if _mt_new != _mt:
+    with open(_mk_top, "w", encoding="utf-8", errors="surrogateescape", newline="") as _f:
+        _f.write(_mt_new)
+    changed.append("Makefile")
+
 # ARM64 Rust Oryon 代码生成与热路径 -Copt-level=3
 edit("arch/arm64/Makefile",
      "ifeq ($(call rustc-min-version, 108500),y)\n"

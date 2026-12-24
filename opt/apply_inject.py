@@ -349,7 +349,10 @@ if [ -z "${KBUILD_BUILD_TIMESTAMP:-}" ]; then
 		printf '%s\n' "$KBUILD_BUILD_TIMESTAMP" > "$_OP13_TS_FILE"
 	fi
 fi
-export KBUILD_BUILD_TIMESTAMP'''
+export KBUILD_BUILD_TIMESTAMP
+if [ -z "${OP13_SYM_ORDER:-}" ] && [ -f "$ROOT/opt/pgo/hot_syms.order" ]; then
+	export OP13_SYM_ORDER="$ROOT/opt/pgo/hot_syms.order"
+fi'''
 
 BUILD_GKI_TS_AFTER = r'''# op13 fork: refresh one KBUILD_BUILD_TIMESTAMP for this GKI build (opt/apply_inject.py)
 if [ -n "$_OP13_TS_OVERRIDE" ]; then
@@ -358,9 +361,6 @@ else
 	KBUILD_BUILD_TIMESTAMP=$(LC_ALL=C date -u)
 fi
 export KBUILD_BUILD_TIMESTAMP
-if [ -z "${OP13_SYM_ORDER:-}" ] && [ -f "$ROOT/opt/pgo/hot_syms.order" ]; then
-	export OP13_SYM_ORDER="$ROOT/opt/pgo/hot_syms.order"
-fi
 mkdir -p "$O/.."
 printf '%s\n' "$KBUILD_BUILD_TIMESTAMP" > "$O/../.build_timestamp"
 '''

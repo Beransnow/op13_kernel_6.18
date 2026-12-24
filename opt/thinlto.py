@@ -105,11 +105,18 @@ edit("Makefile",
      "KBUILD_RUSTFLAGS_MODULE += -Cembed-bitcode=n -Clto=n\n"
      "endif\n"
      "ifneq ($(OP13_SYM_ORDER),)\n"
-     "KBUILD_LDFLAGS += $(if $(KBUILD_EXTMOD),,--symbol-ordering-file=$(OP13_SYM_ORDER) --no-warn-symbol-ordering)\n"
+     "LDFLAGS_vmlinux += --symbol-ordering-file=$(OP13_SYM_ORDER) --no-warn-symbol-ordering\n"
      "endif\n"
      "endif\n"
      "endif\n",
      done="# op13 fork: cross-language C+Rust LTO")
+# 自愈升级：旧版将 --symbol-ordering-file 放进 KBUILD_LDFLAGS，会污染 vdso/vmlinux.o 并触发 fast_relink 二次 LTO
+with open(os.path.join(C, "Makefile"), encoding="utf-8", errors="surrogateescape", newline="") as _f:
+    _mt = _f.read()
+_OLD_SYM = "KBUILD_LDFLAGS += $(if $(KBUILD_EXTMOD),,--symbol-ordering-file=$(OP13_SYM_ORDER) --no-warn-symbol-ordering)\n"
+_NEW_SYM = "LDFLAGS_vmlinux += --symbol-ordering-file=$(OP13_SYM_ORDER) --no-warn-symbol-ordering\n"
+if _OLD_SYM in _mt:
+    edit("Makefile", _OLD_SYM, _NEW_SYM, done=_NEW_SYM)
 
 # core.o / compiler_builtins.o 需要 llvm-objcopy 重命名内建符号，保持原生 ELF
 edit("rust/Makefile",

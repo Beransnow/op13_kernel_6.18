@@ -1109,7 +1109,7 @@ index 02b4f0d..c3f3584 100644
  	kmem_cache_destroy(f2fs_inode_cachep);
  }
  
-+bool f2fs_large_folio_rw = false;
++bool f2fs_large_folio_rw = true;
 +module_param_named(large_folio_rw, f2fs_large_folio_rw, bool, 0644);
 +
 +static int f2fs_lf_proc_show(struct seq_file *m, void *v)

@@ -72,20 +72,17 @@ edit("scripts/Makefile.autofdo", _AFDO_LD + " -plugin-opt=thinlto\n",
      _AFDO_LD + "\n  ifdef CONFIG_LTO_CLANG_THIN\n    KBUILD_LDFLAGS += -plugin-opt=thinlto\n  endif\n",
      done="    KBUILD_LDFLAGS += -plugin-opt=thinlto\n")
 
+_LTO_BLK = (
+    "ifdef CONFIG_LTO\nKBUILD_CFLAGS\t+= -fno-lto $(CC_FLAGS_LTO)\n"
+    "KBUILD_AFLAGS\t+= -fno-lto\nexport CC_FLAGS_LTO\n"
+)
 if os.environ.get("OP13_RUST_LTO", "0") == "1":
-    _LTO_BLK = (
-        "ifdef CONFIG_LTO\nKBUILD_CFLAGS\t+= -fno-lto $(CC_FLAGS_LTO)\n"
-        "KBUILD_AFLAGS\t+= -fno-lto\nexport CC_FLAGS_LTO\n"
-    )
     edit("Makefile", _LTO_BLK + "endif\n", _LTO_BLK +
-         "# op13 fork: cross-language C+Rust LTO + hot symbol ordering (opt/thinlto.py)\n"
+         "# op13 fork: cross-language C+Rust LTO (opt/thinlto.py)\n"
          "ifdef CONFIG_LTO_CLANG\nifdef CONFIG_RUSTC_CLANG_LLVM_COMPATIBLE\n"
          "KBUILD_RUSTFLAGS := $(filter-out -Cembed-bitcode=n -Clto=n,$(KBUILD_RUSTFLAGS))\n"
          "KBUILD_RUSTFLAGS_KERNEL += -Cembed-bitcode=y -Clinker-plugin-lto\n"
-         "KBUILD_RUSTFLAGS_MODULE += -Cembed-bitcode=n -Clto=n\nendif\n"
-         "ifneq ($(OP13_SYM_ORDER),)\n"
-         "LDFLAGS_vmlinux += --symbol-ordering-file=$(OP13_SYM_ORDER) --no-warn-symbol-ordering\n"
-         "endif\nendif\nendif\n",
+         "KBUILD_RUSTFLAGS_MODULE += -Cembed-bitcode=n -Clto=n\nendif\nendif\nendif\n",
          done="# op13 fork: cross-language C+Rust LTO")
     _NO_LTO = "-Cembed-bitcode=y -Clinker-plugin-lto"
     _NATIVE = "private rustc_target_flags += -Cembed-bitcode=n -Clto=n\n"
@@ -102,5 +99,13 @@ if os.environ.get("OP13_RUST_LTO", "0") == "1":
     for rel in ("rust/Makefile", "scripts/Makefile.build"):
         edit(rel, "\t\t$(CC) $(CLANG_FLAGS) $(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS))" + _RIH_TAIL,
              f"\t\t$(CC) $(CLANG_FLAGS) {_RIH_DONE}" + _RIH_TAIL, done=_RIH_DONE)
+
+if os.environ.get("OP13_SYM_ORDER_EN", "0") == "1":
+    edit("Makefile", _LTO_BLK, _LTO_BLK +
+         "# op13 fork: hot symbol ordering (opt/thinlto.py)\n"
+         "ifdef CONFIG_LTO_CLANG\nifneq ($(OP13_SYM_ORDER),)\n"
+         "LDFLAGS_vmlinux += --symbol-ordering-file=$(OP13_SYM_ORDER) --no-warn-symbol-ordering\n"
+         "endif\nendif\n",
+         done="# op13 fork: hot symbol ordering")
 
 print(f"thinlto: {len(changed)} changes" + (f" ({', '.join(changed)})" if changed else ""))

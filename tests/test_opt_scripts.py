@@ -121,6 +121,10 @@ class TestThinLto(unittest.TestCase):
             r4 = run_opt("thinlto.py", root, env={"OP13_RUST_LTO": "1"})
             self.assertIn("thinlto: 0 changes", r4.stdout)
 
+            r5 = run_opt("thinlto.py", root, env={"OP13_SYM_ORDER_EN": "1"})
+            self.assertIn("thinlto: 1 changes", r5.stdout)
+            self.assertIn("--symbol-ordering-file=$(OP13_SYM_ORDER)", (root / "Makefile").read_text())
+
     def test_legacy_partition_migration(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
 """Final-link-only initramfs relink (avoids second Full LTO in build_bootimg.sh)."""
-
 import os
 import pathlib
 import re
 import sys
-
-relink_marker = "op13 fast final link"
 
 FAST_RELINK_FUNC = r'''relink() {	# relink <initramfs> <image> — op13 fast final link (opt/fast_relink.py)
 	local _vmlinux_o="$O/vmlinux.o"
@@ -84,10 +81,25 @@ FAST_RELINK_FUNC = r'''relink() {	# relink <initramfs> <image> — op13 fast fin
 }
 '''
 
+COMMON_EDITS = (
+    ("src/common/usr/Makefile", "op13 fork: initramfs_data.o final-link only",
+     "obj-$(CONFIG_BLK_DEV_INITRD) := initramfs_data.o\n",
+     "# op13 fork: initramfs_data.o final-link only (opt/fast_relink.py)\nextra-$(CONFIG_BLK_DEV_INITRD) := initramfs_data.o\n",
+     "usr/Makefile: initramfs_data.o -> extra-y (not in vmlinux.a)"),
+    ("src/common/scripts/link-vmlinux.sh", 'objs="${objs} usr/initramfs_data.o"',
+     '\tobjs="${objs} init/version-timestamp.o"\n',
+     '\tobjs="${objs} init/version-timestamp.o"\n\t# op13 fork: final-only initramfs object (opt/fast_relink.py)\n\tobjs="${objs} usr/initramfs_data.o"\n',
+     "link-vmlinux.sh: usr/initramfs_data.o added to every vmlinux_link()"),
+    ("src/common/scripts/Makefile.vmlinux", "vmlinux.unstripped: usr/initramfs_data.o",
+     "vmlinux.unstripped: scripts/link-vmlinux.sh vmlinux.o .vmlinux.export.o $(KBUILD_LDS) FORCE\n\t+$(call if_changed_dep,link_vmlinux)\n",
+     "vmlinux.unstripped: scripts/link-vmlinux.sh vmlinux.o .vmlinux.export.o $(KBUILD_LDS) FORCE\n\t+$(call if_changed_dep,link_vmlinux)\n"
+     "\n# op13 fork: final native link input outside vmlinux.o (opt/fast_relink.py)\nvmlinux.unstripped: usr/initramfs_data.o\n",
+     "Makefile.vmlinux: vmlinux.unstripped depends on usr/initramfs_data.o"),
+)
+
 
 def read(root, rel):
-    with open(root / rel, "r", encoding="utf-8", newline="") as f:
-        return f.read()
+    return (root / rel).read_text(encoding="utf-8")
 
 
 def write(root, rel, text):
@@ -95,58 +107,26 @@ def write(root, rel, text):
         f.write(text)
 
 
-def _replace_once(s, old, new, what):
+def _patch_idx(root, idx):
+    rel, mark, old, new, msg = COMMON_EDITS[idx]
+    s = read(root, rel)
+    if mark in s:
+        return
     if s.count(old) != 1:
-        raise SystemExit(f"[fast_relink] {what}: anchor count {s.count(old)} != 1")
-    return s.replace(old, new, 1)
+        raise SystemExit(f"[fast_relink] {rel}: anchor count {s.count(old)} != 1")
+    write(root, rel, s.replace(old, new, 1))
+    print(f"[fast_relink] {msg}")
 
 
-def patch_usr_makefile(root):
-    rel = "src/common/usr/Makefile"
-    s = read(root, rel)
-    if "op13 fork: initramfs_data.o final-link only" in s:
-        return
-    old = "obj-$(CONFIG_BLK_DEV_INITRD) := initramfs_data.o\n"
-    new = ("# op13 fork: initramfs_data.o final-link only (opt/fast_relink.py)\n"
-           "extra-$(CONFIG_BLK_DEV_INITRD) := initramfs_data.o\n")
-    s = _replace_once(s, old, new, rel)
-    write(root, rel, s)
-    print("[fast_relink] usr/Makefile: initramfs_data.o -> extra-y (not in vmlinux.a)")
-
-
-def patch_link_vmlinux(root):
-    rel = "src/common/scripts/link-vmlinux.sh"
-    s = read(root, rel)
-    if 'objs="${objs} usr/initramfs_data.o"' in s:
-        return
-    old = '\tobjs="${objs} init/version-timestamp.o"\n'
-    new = (old
-           + "\t# op13 fork: final-only initramfs object (opt/fast_relink.py)\n"
-           + '\tobjs="${objs} usr/initramfs_data.o"\n')
-    s = _replace_once(s, old, new, rel)
-    write(root, rel, s)
-    print("[fast_relink] link-vmlinux.sh: usr/initramfs_data.o added to every vmlinux_link()")
-
-
-def patch_makefile_vmlinux(root):
-    rel = "src/common/scripts/Makefile.vmlinux"
-    s = read(root, rel)
-    if "vmlinux.unstripped: usr/initramfs_data.o" in s:
-        return
-    old = ("vmlinux.unstripped: scripts/link-vmlinux.sh vmlinux.o .vmlinux.export.o $(KBUILD_LDS) FORCE\n"
-           "\t+$(call if_changed_dep,link_vmlinux)\n")
-    new = (old
-           + "\n# op13 fork: final native link input outside vmlinux.o (opt/fast_relink.py)\n"
-           + "vmlinux.unstripped: usr/initramfs_data.o\n")
-    s = _replace_once(s, old, new, rel)
-    write(root, rel, s)
-    print("[fast_relink] Makefile.vmlinux: vmlinux.unstripped depends on usr/initramfs_data.o")
+def patch_usr_makefile(root): _patch_idx(root, 0)
+def patch_link_vmlinux(root): _patch_idx(root, 1)
+def patch_makefile_vmlinux(root): _patch_idx(root, 2)
 
 
 def patch_build_bootimg(root):
     rel = "scripts/build_bootimg.sh"
     s = read(root, rel)
-    if relink_marker not in s:
+    if "op13 fast final link" not in s:
         start = s.find("relink() {\t# relink <initramfs> <image>\n")
         if start < 0:
             raise SystemExit("[fast_relink] build_bootimg.sh: relink() anchor not found")
@@ -162,41 +142,34 @@ def patch_build_bootimg(root):
         s = s[:start] + FAST_RELINK_FUNC + s[end + 3:]
         print("[fast_relink] build_bootimg.sh: relink() -> zero-second-LTO fast path")
 
-    restore = ('# back to a kernel without the layer, so the next module build sees the configuration it expects\n'
-               '"$C/scripts/config" --file "$O/.config" --set-str INITRAMFS_SOURCE "" --set-str CMDLINE "$GKI_CMDLINE"\n'
-               '"${KMAKE[@]}" olddefconfig > /dev/null\n')
-    restore_mark = "op13 fork: config_gki.sh fixed the final CMDLINE/RD_ZSTD"
+    restore = (
+        "# back to a kernel without the layer, so the next module build sees the configuration it expects\n"
+        '"$C/scripts/config" --file "$O/.config" --set-str INITRAMFS_SOURCE "" --set-str CMDLINE "$GKI_CMDLINE"\n'
+        '"${KMAKE[@]}" olddefconfig > /dev/null\n'
+    )
+    rmark = "op13 fork: config_gki.sh fixed the final CMDLINE/RD_ZSTD"
     if restore in s:
-        s = s.replace(restore, "# " + restore_mark + "; INITRAMFS_SOURCE stays empty (opt/fast_relink.py)\n", 1)
+        s = s.replace(restore, f"# {rmark}; INITRAMFS_SOURCE stays empty (opt/fast_relink.py)\n", 1)
         print("[fast_relink] build_bootimg.sh: remove the post-relink .config restore")
-    elif restore_mark not in s:
+    elif rmark not in s:
         raise SystemExit("[fast_relink] build_bootimg.sh: post-relink restore anchor not found")
     write(root, rel, s)
 
 
 def seed_build_timestamp(root):
-    """Seed out/.build_timestamp from UTS_VERSION for repack_only."""
-    if os.environ.get("KBUILD_BUILD_TIMESTAMP"):
+    dst = root / "out/.build_timestamp"
+    if os.environ.get("KBUILD_BUILD_TIMESTAMP") or dst.exists():
         return
-    dst = root / "out" / ".build_timestamp"
-    if dst.exists():
-        return
-    uts = root / "out" / "gki" / "include" / "generated" / "utsversion.h"
     try:
-        text = uts.read_text(encoding="utf-8", errors="replace")
+        text = (root / "out/gki/include/generated/utsversion.h").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return
     m = re.search(r'^#define UTS_VERSION "(.*)"$', text, re.M)
-    if not m:
-        return
-    words = m.group(1).split()
-    if len(words) < 6:
-        return
-    ts = " ".join(words[-6:])
-    if not re.search(r'^[A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9:]{8} [A-Z]+ [0-9]{4}$', ts):
-        return
-    dst.write_text(ts + "\n", encoding="utf-8")
-    print(f"[fast_relink] seeded {dst} from existing UTS_VERSION ({ts})")
+    words = m.group(1).split() if m else []
+    ts = " ".join(words[-6:]) if len(words) >= 6 else ""
+    if re.fullmatch(r"[A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9:]{8} [A-Z]+ [0-9]{4}", ts):
+        dst.write_text(ts + "\n", encoding="utf-8")
+        print(f"[fast_relink] seeded {dst} from existing UTS_VERSION ({ts})")
 
 
 def main(root):

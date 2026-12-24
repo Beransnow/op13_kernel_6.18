@@ -11,265 +11,210 @@ C = os.path.abspath(sys.argv[1])
 PROFILE = os.environ.get("OP13_PGO_PROFILE", "")
 MARK = "# op13 fork: PGO profile use (opt/pgo.py)"
 CSGEN_MARK = "# op13 fork: PGO csgen (opt/pgo.py)"
+VMLINUX_O_ANCHOR = "vmlinux-o-ld-args-$(CONFIG_BUILTIN_MODULE_RANGES)\t+= -Map=$@.map\n"
 
 
 def clang_ok(*flags):
-    r = subprocess.run(["clang", "--target=aarch64-linux-gnu", "-x", "c", "-c",
-                        "-", "-o", os.devnull, *flags],
-                       input=b"int f(int a) { return a + 1; }\n",
-                       capture_output=True)
-    return r.returncode == 0
+    return subprocess.run(
+        ["clang", "--target=aarch64-linux-gnu", "-x", "c", "-c", "-", "-o", os.devnull, *flags],
+        input=b"int f(int a) { return a + 1; }\n", capture_output=True,
+    ).returncode == 0
 
 
 def lld_lto_flag_ok(flag_args):
-    """Probe an ld.lld LTO backend flag via a tiny ThinLTO relink."""
     with tempfile.TemporaryDirectory(prefix="pgo-probe-") as tmp:
-        c_src = os.path.join(tmp, "probe.c")
-        obj = os.path.join(tmp, "probe.o")
-        out = os.path.join(tmp, "probe.split.o")
+        c_src, obj, out = (os.path.join(tmp, n) for n in ("probe.c", "probe.o", "probe.split.o"))
         with open(c_src, "w") as f:
             f.write("int pgo_probe(int x) { if (x > 0) return x + 1; return x - 1; }\n")
-        r = subprocess.run(["clang", "--target=aarch64-linux-gnu", "-O2",
-                            "-flto=thin", "-x", "c", "-c", c_src, "-o", obj],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
+        if subprocess.run(["clang", "--target=aarch64-linux-gnu", "-O2", "-flto=thin", "-x", "c", "-c", c_src, "-o", obj],
+                          capture_output=True, text=True).returncode != 0:
             return False
-        r = subprocess.run(["ld.lld", "-m", "aarch64linux", "-r", *flag_args,
-                            obj, "-o", out], capture_output=True, text=True)
-    if r.returncode != 0:
-        return False
-    err = (r.stdout + r.stderr).lower()
-    return not any(w in err for w in ("unknown", "unsupported", "error:"))
+        r = subprocess.run(["ld.lld", "-m", "aarch64linux", "-r", *flag_args, obj, "-o", out],
+                           capture_output=True, text=True)
+    return r.returncode == 0 and not any(w in (r.stdout + r.stderr).lower() for w in ("unknown", "unsupported", "error:"))
 
 
-def _read(path):
-    with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
-        return f.read()
-
-
-def _write(path, text):
-    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+def _rw(rel, text=None):
+    p = os.path.join(C, rel)
+    if text is None:
+        with open(p, encoding="utf-8", errors="surrogateescape", newline="") as f:
+            return f.read()
+    with open(p, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
         f.write(text)
 
 
 def _patch_csgen(rel, old, new, what):
-    """Replace one exact anchor once; a rerun with the new text is a no-op."""
-    path = os.path.join(C, rel)
-    t = _read(path)
+    t = _rw(rel)
     if new in t:
-        print("pgo: csgen: %s already patched" % what)
+        print(f"pgo: csgen: {what} already patched")
         return
     if old not in t:
-        sys.exit("pgo: csgen: %s anchor not found in %s" % (what, rel))
-    _write(path, t.replace(old, new, 1))
-    print("pgo: csgen: %s patched" % what)
-
-
-def _drop_legacy_csgen_makefile():
-    """Remove the old global-KBUILD_LDFLAGS block left by a previous run."""
-    path = os.path.join(C, "Makefile")
-    t = _read(path)
-    idx = t.find(CSGEN_MARK + "\n")
-    if idx < 0:
-        return
-    lines = t[idx:].splitlines(True)
-    if (len(lines) < 4 or lines[1].strip() != "ifndef KBUILD_EXTMOD" or
-            not lines[2].startswith("KBUILD_LDFLAGS += --lto-cs-profile-generate") or
-            lines[3].strip() != "endif"):
-        sys.exit("pgo: csgen: legacy Makefile csgen block has an unexpected shape")
-    head = t[:idx]
-    if head.endswith("\n\n"):
-        head = head[:-1]
-    _write(path, head + "".join(lines[4:]))
-    print("pgo: csgen: removed legacy top-level Makefile csgen LDFLAGS block")
+        sys.exit(f"pgo: csgen: {what} anchor not found in {rel}")
+    _rw(rel, t.replace(old, new, 1))
+    print(f"pgo: csgen: {what} patched")
 
 
 def _profile_has_cs():
-    """Return True iff PROFILE has context-sensitive (CSIR) records."""
-    exes = []
-    for name in ("llvm-profdata", "llvm-profdata-22"):
-        path = shutil.which(name)
-        if path and path not in exes:
-            exes.append(path)
-    fallback = "/usr/lib/llvm-22/bin/llvm-profdata"
-    if os.path.isfile(fallback) and fallback not in exes:
-        exes.append(fallback)
-    last_error = ""
+    exes = list(dict.fromkeys(p for p in (
+        shutil.which("llvm-profdata"), shutil.which("llvm-profdata-22"), "/usr/lib/llvm-22/bin/llvm-profdata",
+    ) if p and os.path.isfile(p)))
+    last_err = ""
     for exe in exes:
         try:
-            r = subprocess.run([exe, "show", "--showcs", PROFILE],
-                               capture_output=True, text=True)
+            r = subprocess.run([exe, "show", "--showcs", PROFILE], capture_output=True, text=True)
         except OSError as e:
-            last_error = "%s: %s" % (exe, e)
+            last_err = f"{exe}: {e}"
             continue
         if r.returncode != 0:
-            last_error = "%s: rc=%d %s" % (exe, r.returncode,
-                                           (r.stderr or r.stdout).strip()[:200])
+            last_err = f"{exe}: rc={r.returncode} {(r.stderr or r.stdout).strip()[:200]}"
             continue
         m = re.search(r"^\s*Total functions:\s*(\d+)\s*$", r.stdout, re.M)
         if not m:
-            last_error = "%s: no 'Total functions' line in show --showcs output" % exe
+            last_err = f"{exe}: no 'Total functions' line in show --showcs output"
             continue
         n = int(m.group(1))
-        print("pgo: CS-PGO probe: Total functions: %d (%s)" % (n, PROFILE))
+        print(f"pgo: CS-PGO probe: Total functions: {n} ({PROFILE})")
         if n > 0:
-            print("pgo: CS-PGO data detected in %s (%d CS functions)" % (PROFILE, n))
+            print(f"pgo: CS-PGO data detected in {PROFILE} ({n} CS functions)")
             return True
         print("pgo: no CS-PGO data detected; using ordinary B1 IR PGO only")
         return False
-    print("pgo: WARNING: could not probe CS-PGO data in %s (%s); "
-          "leaving CS LTO profile out" % (PROFILE, last_error or "no llvm-profdata found"))
+    print(f"pgo: WARNING: could not probe CS-PGO data in {PROFILE} ({last_err or 'no llvm-profdata found'}); leaving CS LTO profile out")
     return False
 
 
 def _wire_use_cs_profile_lto():
-    """Wire the CS profile into the vmlinux.o-only LTO link flags for use mode."""
     if not _profile_has_cs():
         return
     cs_flag = "--lto-cs-profile-file=" + PROFILE
     if not lld_lto_flag_ok([cs_flag]):
-        print("pgo: ld.lld rejected %s; CS-PGO LTO profile left out" % cs_flag)
+        print(f"pgo: ld.lld rejected {cs_flag}; CS-PGO LTO profile left out")
         return
     flags = [cs_flag]
-    if lld_lto_flag_ok(["--no-lto-pgo-warn-mismatch"]):
-        flags.append("--no-lto-pgo-warn-mismatch")
-        print("pgo: ld.lld --no-lto-pgo-warn-mismatch: accepted")
-    else:
-        print("pgo: ld.lld --no-lto-pgo-warn-mismatch: not accepted, left out")
-    # 避免 LLVM 22 PGOUseFunc 良性警告在 --fatal-warnings 下中断 LD vmlinux.o
-    if lld_lto_flag_ok(["--no-fatal-warnings"]):
-        flags.append("--no-fatal-warnings")
-        print("pgo: ld.lld --no-fatal-warnings: accepted")
-    else:
-        print("pgo: ld.lld --no-fatal-warnings: not accepted, left out")
+    for opt in ("--no-lto-pgo-warn-mismatch", "--no-fatal-warnings"):
+        if lld_lto_flag_ok([opt]):
+            flags.append(opt)
+            print(f"pgo: ld.lld {opt}: accepted")
+        else:
+            print(f"pgo: ld.lld {opt}: not accepted, left out")
 
-    anchor = "vmlinux-o-ld-args-$(CONFIG_BUILTIN_MODULE_RANGES)\t+= -Map=$@.map\n"
     csmark = "# op13 fork: profile-use Full LTO CS-PGO flags only for the vmlinux.o link (opt/pgo.py)\n"
-    addition = (csmark
-                + "vmlinux-o-ld-args-y += " + " ".join(flags) + "\n")
-    path = os.path.join(C, "scripts/Makefile.vmlinux_o")
-    t = _read(path)
+    addition = csmark + "vmlinux-o-ld-args-y += " + " ".join(flags) + "\n"
+    t = _rw("scripts/Makefile.vmlinux_o")
     if addition in t:
-        print("pgo: CS-PGO LTO profile already wired for vmlinux.o: %s" % PROFILE)
+        print(f"pgo: CS-PGO LTO profile already wired for vmlinux.o: {PROFILE}")
         return
     if csmark in t:
         t, n = re.subn(re.escape(csmark) + r"vmlinux-o-ld-args-y \+= [^\n]*\n", addition, t)
         if n != 1:
-            sys.exit("pgo: CS-PGO LTO profile: found %d old blocks in scripts/Makefile.vmlinux_o" % n)
-        _write(path, t)
-        print("pgo: CS-PGO LTO profile updated for vmlinux.o: %s" % PROFILE)
+            sys.exit(f"pgo: CS-PGO LTO profile: found {n} old blocks in scripts/Makefile.vmlinux_o")
+        _rw("scripts/Makefile.vmlinux_o", t)
+        print(f"pgo: CS-PGO LTO profile updated for vmlinux.o: {PROFILE}")
         return
-    if anchor not in t:
+    if VMLINUX_O_ANCHOR not in t:
         sys.exit("pgo: CS-PGO LTO profile detected but scripts/Makefile.vmlinux_o anchor not found")
-    _write(path, t.replace(anchor, anchor + addition, 1))
-    print("pgo: CS-PGO LTO profile enabled for vmlinux.o: %s" % PROFILE)
+    _rw("scripts/Makefile.vmlinux_o", t.replace(VMLINUX_O_ANCHOR, VMLINUX_O_ANCHOR + addition, 1))
+    print(f"pgo: CS-PGO LTO profile enabled for vmlinux.o: {PROFILE}")
 
 
 def csgen():
     if not PROFILE or not os.path.isfile(PROFILE) or os.path.getsize(PROFILE) == 0:
-        sys.exit("pgo: OP13_PGO=csgen but OP13_PGO_PROFILE '%s' is missing or empty" % PROFILE)
+        sys.exit(f"pgo: OP13_PGO=csgen but OP13_PGO_PROFILE '{PROFILE}' is missing or empty")
 
-    mk_path = os.path.join(C, "scripts/Makefile.pgo")
-    t = _read(mk_path)
-    new_line = ("CFLAGS_PGO_CLANG := -fprofile-use=%s -fcs-profile-generate "
+    t = _rw("scripts/Makefile.pgo")
+    new_line = (f"CFLAGS_PGO_CLANG := -fprofile-use={PROFILE} -fcs-profile-generate "
                 "-fprofile-update=atomic -mllvm -vp-static-alloc=true "
                 "-mllvm -vp-counters-per-site=0 -mllvm -no-pgo-warn-mismatch "
-                "-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled" % PROFILE)
+                "-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled")
     lines = t.splitlines(True)
     hits = [i for i, line in enumerate(lines) if line.startswith("CFLAGS_PGO_CLANG")]
     if len(hits) != 1:
-        sys.exit("pgo: csgen: expected one CFLAGS_PGO_CLANG line in scripts/Makefile.pgo, found %d" % len(hits))
+        sys.exit(f"pgo: csgen: expected one CFLAGS_PGO_CLANG line in scripts/Makefile.pgo, found {len(hits)}")
     i = hits[0]
-    eol = "\r\n" if lines[i].endswith("\r\n") else "\n"
-    lines[i] = new_line + eol
+    lines[i] = new_line + ("\r\n" if lines[i].endswith("\r\n") else "\n")
     new_t = "".join(lines)
     if new_t != t:
-        _write(mk_path, new_t)
+        _rw("scripts/Makefile.pgo", new_t)
         print("pgo: csgen: scripts/Makefile.pgo flags set")
     else:
         print("pgo: csgen: scripts/Makefile.pgo already carries CS-PGO flags")
 
-    # IR|CSIR 掩码（1<<56 | 1<<57）
     _patch_csgen("kernel/pgo/pgo.h",
                  "#define PGO_RAW_VERSION_IR\t(PGO_RAW_VERSION | (1ULL << 56))",
                  "#define PGO_RAW_VERSION_IR\t(PGO_RAW_VERSION | (1ULL << 56) | (1ULL << 57))",
                  "kernel/pgo/pgo.h raw version IR|CSIR mask")
 
-    # 运行时及早期启动目标排除 LTO，防 ld.lld 在链接期插桩
-    _patch_csgen("kernel/pgo/Makefile",
-                 "PGO_PROFILE := n\n\nobj-y += instrument.o",
-                 "PGO_PROFILE := n\n"
-                 "# op13 csgen: lld inserts CS-PGO at LTO link; keep the runtime itself out of LTO\n"
-                 "KBUILD_CFLAGS := $(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS))\n\n"
-                 "obj-y += instrument.o",
-                 "kernel/pgo/Makefile LTO exclusion")
-    _patch_csgen("arch/arm64/kvm/hyp/nvhe/Makefile",
-                 "# Clang PGO: EL2 execution environment\nPGO_PROFILE := n",
-                 "# Clang PGO: EL2 execution environment\nPGO_PROFILE := n\n"
-                 "# op13 csgen: lld inserts CS-PGO at LTO link; keep EL2 nVHE code out of LTO\n"
-                 "KBUILD_CFLAGS := $(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS))",
-                 "arch/arm64/kvm/hyp/nvhe/Makefile LTO exclusion")
-    _patch_csgen("arch/arm64/kvm/hyp/vhe/Makefile",
-                 "# Clang PGO: EL2 execution environment\nPGO_PROFILE := n",
-                 "# Clang PGO: EL2 execution environment\nPGO_PROFILE := n\n"
-                 "# op13 csgen: lld inserts CS-PGO at LTO link; keep EL2 VHE code out of LTO\n"
-                 "KBUILD_CFLAGS := $(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS))",
-                 "arch/arm64/kvm/hyp/vhe/Makefile LTO exclusion")
-    _patch_csgen("arch/arm64/kernel/Makefile",
-                 "PGO_PROFILE_head.o := n\nPGO_PROFILE_idreg-override.o := n\nPGO_PROFILE_kaslr.o := n",
-                 "PGO_PROFILE_head.o := n\nPGO_PROFILE_idreg-override.o := n\nPGO_PROFILE_kaslr.o := n\n"
-                 "# op13 csgen: PGO opt-out objects remain LTO bitcode; remove LTO to avoid CS instrumentation\n"
-                 "CFLAGS_REMOVE_idreg-override.o += $(CC_FLAGS_LTO)\n"
-                 "CFLAGS_REMOVE_kaslr.o += $(CC_FLAGS_LTO)",
-                 "arch/arm64/kernel/Makefile per-object LTO exclusion")
-    _patch_csgen("arch/arm64/mm/Makefile",
-                 "# Clang PGO: KASAN init runs too early\nPGO_PROFILE_kasan_init.o := n",
-                 "# Clang PGO: KASAN init runs too early\nPGO_PROFILE_kasan_init.o := n\n"
-                 "# op13 csgen: PGO opt-out object remains LTO bitcode; remove LTO to avoid CS instrumentation\n"
-                 "CFLAGS_REMOVE_kasan_init.o += $(CC_FLAGS_LTO)",
-                 "arch/arm64/mm/Makefile per-object LTO exclusion")
+    _FILT = "KBUILD_CFLAGS := $(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS))"
+    for rel, old, new, what in (
+        ("kernel/pgo/Makefile", "PGO_PROFILE := n\n\nobj-y += instrument.o",
+         f"PGO_PROFILE := n\n# op13 csgen: lld inserts CS-PGO at LTO link; keep the runtime itself out of LTO\n{_FILT}\n\nobj-y += instrument.o",
+         "kernel/pgo/Makefile LTO exclusion"),
+        ("arch/arm64/kvm/hyp/nvhe/Makefile", "# Clang PGO: EL2 execution environment\nPGO_PROFILE := n",
+         f"# Clang PGO: EL2 execution environment\nPGO_PROFILE := n\n# op13 csgen: lld inserts CS-PGO at LTO link; keep EL2 nVHE code out of LTO\n{_FILT}",
+         "arch/arm64/kvm/hyp/nvhe/Makefile LTO exclusion"),
+        ("arch/arm64/kvm/hyp/vhe/Makefile", "# Clang PGO: EL2 execution environment\nPGO_PROFILE := n",
+         f"# Clang PGO: EL2 execution environment\nPGO_PROFILE := n\n# op13 csgen: lld inserts CS-PGO at LTO link; keep EL2 VHE code out of LTO\n{_FILT}",
+         "arch/arm64/kvm/hyp/vhe/Makefile LTO exclusion"),
+        ("arch/arm64/kernel/Makefile", "PGO_PROFILE_head.o := n\nPGO_PROFILE_idreg-override.o := n\nPGO_PROFILE_kaslr.o := n",
+         "PGO_PROFILE_head.o := n\nPGO_PROFILE_idreg-override.o := n\nPGO_PROFILE_kaslr.o := n\n"
+         "# op13 csgen: PGO opt-out objects remain LTO bitcode; remove LTO to avoid CS instrumentation\n"
+         "CFLAGS_REMOVE_idreg-override.o += $(CC_FLAGS_LTO)\nCFLAGS_REMOVE_kaslr.o += $(CC_FLAGS_LTO)",
+         "arch/arm64/kernel/Makefile per-object LTO exclusion"),
+        ("arch/arm64/mm/Makefile", "# Clang PGO: KASAN init runs too early\nPGO_PROFILE_kasan_init.o := n",
+         "# Clang PGO: KASAN init runs too early\nPGO_PROFILE_kasan_init.o := n\n"
+         "# op13 csgen: PGO opt-out object remains LTO bitcode; remove LTO to avoid CS instrumentation\n"
+         "CFLAGS_REMOVE_kasan_init.o += $(CC_FLAGS_LTO)",
+         "arch/arm64/mm/Makefile per-object LTO exclusion"),
+    ):
+        _patch_csgen(rel, old, new, what)
 
     ldflags = ["--lto-cs-profile-generate", "-mllvm", "-no-pgo-warn-mismatch"]
-    for opt in ("-instrprof-atomic-counter-update-all=true",
-                "-vp-static-alloc=true",
-                "-vp-counters-per-site=0"):
+    for opt in ("-instrprof-atomic-counter-update-all=true", "-vp-static-alloc=true", "-vp-counters-per-site=0"):
         flag_args = ["-mllvm", opt]
         if lld_lto_flag_ok(flag_args):
             ldflags += flag_args
-            print("pgo: csgen: LTO option accepted: %s" % " ".join(flag_args))
+            print(f"pgo: csgen: LTO option accepted: -mllvm {opt}")
         else:
-            print("pgo: csgen: LTO option not accepted, left out: %s" % " ".join(flag_args))
+            print(f"pgo: csgen: LTO option not accepted, left out: -mllvm {opt}")
 
-    # 仅挂 vmlinux-o-ld-args-y，避免对 .ko 预链接插桩
-    anchor = "vmlinux-o-ld-args-$(CONFIG_BUILTIN_MODULE_RANGES)\t+= -Map=$@.map\n"
     addition = ("# op13 fork: csgen Full LTO flags only for the vmlinux.o link (opt/pgo.py)\n"
                 "vmlinux-o-ld-args-y += " + " ".join(ldflags) + "\n")
-    _patch_csgen("scripts/Makefile.vmlinux_o", anchor, anchor + addition,
+    _patch_csgen("scripts/Makefile.vmlinux_o", VMLINUX_O_ANCHOR, VMLINUX_O_ANCHOR + addition,
                  "scripts/Makefile.vmlinux_o vmlinux.o-only CS-PGO flags")
-    _drop_legacy_csgen_makefile()
+
+    # Remove legacy global-KBUILD_LDFLAGS csgen block if present
+    mt = _rw("Makefile")
+    idx = mt.find(CSGEN_MARK + "\n")
+    if idx >= 0:
+        ml = mt[idx:].splitlines(True)
+        if (len(ml) < 4 or ml[1].strip() != "ifndef KBUILD_EXTMOD"
+                or not ml[2].startswith("KBUILD_LDFLAGS += --lto-cs-profile-generate")
+                or ml[3].strip() != "endif"):
+            sys.exit("pgo: csgen: legacy Makefile csgen block has an unexpected shape")
+        head = mt[:idx - 1] if mt[:idx].endswith("\n\n") else mt[:idx]
+        _rw("Makefile", head + "".join(ml[4:]))
+        print("pgo: csgen: removed legacy top-level Makefile csgen LDFLAGS block")
 
 
 def main():
-    if os.environ.get("OP13_PGO", "off") == "csgen":
-        csgen()
-        return
-    if os.environ.get("OP13_PGO", "off") != "use":
+    mode = os.environ.get("OP13_PGO", "off")
+    if mode == "csgen":
+        return csgen()
+    if mode != "use":
         print("pgo: OP13_PGO != use, nothing to do")
         return
     if not PROFILE or not os.path.isfile(PROFILE) or os.path.getsize(PROFILE) == 0:
-        sys.exit("pgo: OP13_PGO=use but OP13_PGO_PROFILE '%s' is missing or empty" % PROFILE)
+        sys.exit(f"pgo: OP13_PGO=use but OP13_PGO_PROFILE '{PROFILE}' is missing or empty")
 
-    cflags = ["-mllvm", "-no-pgo-warn-mismatch",
-              "-fprofile-use=" + PROFILE,
-              "-Wno-profile-instr-out-of-date",
-              "-Wno-profile-instr-unprofiled"]
+    cflags = ["-mllvm", "-no-pgo-warn-mismatch", "-fprofile-use=" + PROFILE,
+              "-Wno-profile-instr-out-of-date", "-Wno-profile-instr-unprofiled"]
     if os.environ.get("OP13_PGO_DISABLE_VP", "0") == "1":
         cflags = ["-mllvm", "-disable-vp=true"] + cflags
         print("pgo: value profiling disabled via OP13_PGO_DISABLE_VP=1")
     else:
         print("pgo: value profiling enabled (indirect call promotion + memop specialization)")
     if not clang_ok(*cflags):
-        sys.exit("pgo: clang rejects the profile-use flags: %s" % " ".join(cflags))
+        sys.exit("pgo: clang rejects the profile-use flags: " + " ".join(cflags))
     if clang_ok(*cflags, "-fsplit-machine-functions"):
         cflags.append("-fsplit-machine-functions")
         print("pgo: -fsplit-machine-functions: accepted by clang")
@@ -281,39 +226,27 @@ def main():
     if r_help.returncode == 0 and "--call-graph-profile-sort" in r_help.stdout:
         ldflags.append("--call-graph-profile-sort=cdsort")
         print("pgo: ld.lld --call-graph-profile-sort=cdsort: enabled")
-    for flag_args in (["-mllvm", "-split-machine-functions"],
-                      ["-plugin-opt=-split-machine-functions"]):
+    for flag_args in (["-mllvm", "-split-machine-functions"], ["-plugin-opt=-split-machine-functions"]):
         if lld_lto_flag_ok(flag_args):
             ldflags.append(" ".join(flag_args))
-            print("pgo: LTO backend split-machine-functions: accepted as '%s'"
-                  % " ".join(flag_args))
+            print(f"pgo: LTO backend split-machine-functions: accepted as '{' '.join(flag_args)}'")
             break
     else:
         print("pgo: LTO backend split-machine-functions: not accepted, left out")
-
     if lld_lto_flag_ok(["-mllvm", "-enable-ext-tsp-block-placement=true"]):
         ldflags.append("-mllvm -enable-ext-tsp-block-placement=true")
         print("pgo: LTO backend ExtTSP block placement: enabled")
 
     _wire_use_cs_profile_lto()
 
-    rel = "Makefile"
-    t = open(os.path.join(C, rel), encoding="utf-8", errors="surrogateescape").read()
+    t = _rw("Makefile")
     if MARK in t:
         print("pgo: Makefile already carries the profile-use flags")
         return
-    block = (MARK + "\n"
-             "ifndef KBUILD_EXTMOD\n"
-             "KBUILD_CFLAGS += " + " ".join(cflags) + "\n"
-             + ("KBUILD_LDFLAGS += " + " ".join(ldflags) + "\n" if ldflags else "")
-             + "endif\n")
-    if not t.endswith("\n"):
-        t += "\n"
-    with open(os.path.join(C, rel), "w", encoding="utf-8",
-              errors="surrogateescape", newline="") as f:
-        f.write(t + "\n" + block)
-    print("pgo: profile-use flags added for %s%s" %
-          (PROFILE, " (+ LTO function splitting)" if ldflags else ""))
+    block = (f"{MARK}\nifndef KBUILD_EXTMOD\nKBUILD_CFLAGS += {' '.join(cflags)}\n"
+             + (f"KBUILD_LDFLAGS += {' '.join(ldflags)}\n" if ldflags else "") + "endif\n")
+    _rw("Makefile", (t if t.endswith("\n") else t + "\n") + "\n" + block)
+    print(f"pgo: profile-use flags added for {PROFILE}{' (+ LTO function splitting)' if ldflags else ''}")
 
 
 main()

@@ -18,7 +18,8 @@ if mode not in ("follow", "upstream") or len(args) != 1:
     sys.exit(__doc__)
 root = os.path.abspath(args[0])
 fetch_sh = os.path.join(root, "scripts", "fetch.sh")
-warnings = []
+warnings, _prov_cache = [], {}
+SHA40 = re.compile(r"[0-9a-f]{40}")
 
 
 def git(*a, timeout=90):
@@ -27,7 +28,6 @@ def git(*a, timeout=90):
 
 
 def ls_remote(url, *patterns):
-    """{ref: sha} with annotated tags peeled; {} when the remote does not answer"""
     for _ in range(2):
         try:
             r = git("ls-remote", url, *patterns, timeout=45)
@@ -38,7 +38,7 @@ def ls_remote(url, *patterns):
             for line in r.stdout.splitlines():
                 sha, ref = line.split("\t")
                 if ref.endswith("^{}"):
-                    refs[ref[:-3]] = sha	# the commit an annotated tag points to
+                    refs[ref[:-3]] = sha
                 else:
                     refs.setdefault(ref, sha)
             return refs
@@ -46,20 +46,15 @@ def ls_remote(url, *patterns):
 
 
 def googlesource_branch_tip(url, branch):
-    """Gitiles JSON fallback for an ls-remote failure on a googlesource.com URL."""
-    endpoint = url.rstrip("/") + "/+log/refs/heads/" + branch + "?format=JSON&n=1"
     try:
-        with urllib.request.urlopen(endpoint, timeout=15) as r:
+        with urllib.request.urlopen(f"{url.rstrip('/')}/+log/refs/heads/{branch}?format=JSON&n=1", timeout=15) as r:
             body = r.read().decode("utf-8", "replace")
+        if body.startswith(")]}'"):
+            body = body.split("\n", 1)[1] if "\n" in body else ""
+        cand = json.loads(body)["log"][0]["commit"]
+        return cand if SHA40.fullmatch(cand) else None
     except Exception:
         return None
-    if body.startswith(")]}'"):
-        body = body.split("\n", 1)[1] if "\n" in body else ""
-    try:
-        sha = json.loads(body)["log"][0]["commit"]
-    except (ValueError, KeyError, IndexError, TypeError):
-        return None
-    return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
 
 
 def vkey(s):
@@ -75,18 +70,13 @@ def resolve_branch(url, branch):
 
 
 def resolve_tag(url, pattern):
-    pats = ["refs/tags/" + pattern]
-    if not pattern.endswith("*"):
-        pats.append("refs/tags/" + pattern + "^{}")
+    pats = ["refs/tags/" + pattern] + ([] if pattern.endswith("*") else ["refs/tags/" + pattern + "^{}"])
     refs = ls_remote(url, *pats)
-    tags = [r[len("refs/tags/"):] for r in refs if fnmatch.fnmatch(r[len("refs/tags/"):], pattern)]
+    tags = [r[10:] for r in refs if fnmatch.fnmatch(r[10:], pattern)]
     if not tags:
         return None, None
     best = max(tags, key=vkey)
     return refs["refs/tags/" + best], best
-
-
-_prov_cache = {}
 
 
 def _provenance_text(url, sha, path):
@@ -101,12 +91,10 @@ def _provenance_text(url, sha, path):
             return r.stdout
     m = re.fullmatch(r"https://github\.com/([^/]+/[^/]+?)(?:\.git)?/?", url)
     if m:
-        raw_url = f"https://raw.githubusercontent.com/{m.group(1)}/{sha}/{path}"
         try:
-            with urllib.request.urlopen(raw_url, timeout=15) as resp:
-                txt = resp.read().decode("utf-8")
-            _prov_cache[key] = txt
-            return txt
+            with urllib.request.urlopen(f"https://raw.githubusercontent.com/{m.group(1)}/{sha}/{path}", timeout=15) as resp:
+                _prov_cache[key] = resp.read().decode("utf-8")
+                return _prov_cache[key]
         except Exception:
             pass
     repo_key = ("_repo", url, sha)
@@ -114,13 +102,10 @@ def _provenance_text(url, sha, path):
     if not d:
         tmp = tempfile.TemporaryDirectory()
         d = tmp.name
-        ok = True
-        for a in (("init", "-q"), ("remote", "add", "origin", url),
-                  ("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", sha)):
-            if git("-C", d, *a, timeout=180).returncode:
-                ok = False
-                break
-        if not ok:
+        if any(git("-C", d, *a, timeout=180).returncode for a in (
+            ("init", "-q"), ("remote", "add", "origin", url),
+            ("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", sha),
+        )):
             tmp.cleanup()
             return None
         _prov_cache[repo_key] = d
@@ -139,89 +124,74 @@ def provenance(url, sha, path, key):
     data = json.loads(txt)
     if isinstance(data, dict) and key in data:
         return data[key]
-    entries = data if isinstance(data, list) else data.get("repositories", [])
-    for e in entries:
+    for e in (data if isinstance(data, list) else data.get("repositories", [])):
         if key in (e.get("component"), e.get("name")):
             return e.get("revision")
     return None
 
 
-# ---- the pins as fetch.sh has them: path -> (url, sha, how to rewrite) ----
+# Parse pinned inputs from scripts/fetch.sh
 text = open(fetch_sh, encoding="utf-8").read()
-pins = {}
-for m in re.finditer(r'^(\s*")([^"|]+)\|([^"|]+)\|([0-9a-f]{40})((?:\|[^"]*)?")', text, re.M):
-    pins[m.group(2)] = {"url": m.group(3), "sha": m.group(4), "kind": "input"}
-m = re.search(r'^fetch_sparse (\S+) (\S+) \\\n\s*([0-9a-f]{40})', text, re.M)
-if m:
+pins = {m.group(2): {"url": m.group(3), "sha": m.group(4), "kind": "input"}
+        for m in re.finditer(r'^(\s*")([^"|]+)\|([^"|]+)\|([0-9a-f]{40})((?:\|[^"]*)?")', text, re.M)}
+if m := re.search(r'^fetch_sparse (\S+) (\S+) \\\n\s*([0-9a-f]{40})', text, re.M):
     pins[m.group(1)] = {"url": m.group(2), "sha": m.group(3), "kind": "sparse"}
 for m in re.finditer(r'^([A-Z0-9]+)_URL=(\S+)\n\1_REV=([0-9a-f]{40})', text, re.M):
-    path = {"KSU": "src/KernelSU-LKM", "NOMOUNT": "src/nomount"}.get(m.group(1))
-    if path:
+    if path := {"KSU": "src/KernelSU-LKM", "NOMOUNT": "src/nomount"}.get(m.group(1)):
         pins[path] = {"url": m.group(2), "sha": m.group(3), "kind": "var", "var": m.group(1)}
 if len(pins) < 8:
     sys.exit(f"pins: only {len(pins)} pins parsed from scripts/fetch.sh")
 
-# ---- resolve ----
+# Resolve pins.conf
 rows, used, watches = [], {}, []
-conf = [ln.split("#", 1)[0].split() for ln in open(os.path.join(root, "opt", "pins.conf"), encoding="utf-8")]
-for f in conf:
+for ln in open(os.path.join(root, "opt", "pins.conf"), encoding="utf-8"):
+    f = ln.split("#", 1)[0].split()
     if not f:
         continue
     name, how, rest = f[0], f[1], f[2:]
     if how == "watch":
-        if mode == "upstream":
-            continue
-        url, branch, known = rest
-        tip, _ = resolve_branch(url, branch)
-        watches.append((name, url, branch, known, tip))
+        if mode != "upstream":
+            watches.append((name, rest[0], rest[1], rest[2], resolve_branch(rest[0], rest[1])[0]))
         continue
     if name not in pins:
         warnings.append(f"{name}: not pinned in scripts/fetch.sh, skipped")
         continue
     p = pins[name]
     sha = label = None
-    if mode == "upstream":
+    if mode == "upstream" or how == "upstream":
         sha, label = p["sha"], "upstream"
     elif how == "branch":
         sha, label = resolve_branch(p["url"], rest[0])
     elif how == "tag":
         sha, label = resolve_tag(p["url"], rest[0])
     elif how == "ref8550":
-        ref = used.get("ref_8550")
-        if ref:
+        if ref := used.get("ref_8550"):
             sha = provenance(pins["ref_8550"]["url"], ref, rest[0], rest[1])
             label = f"ref_8550 {rest[0].rsplit('/', 1)[-1]}"
-    elif how == "upstream":
-        sha, label = p["sha"], "upstream"
     else:
         sys.exit(f"pins: {name}: unknown way {how}")
-    if not sha or not re.fullmatch(r"[0-9a-f]{40}", sha):
-        if mode == "follow":
-            local_sha = None
-            if os.path.exists(os.path.join(root, name, ".git")):
-                try:
-                    r = git("-C", os.path.join(root, name), "rev-parse", "HEAD", timeout=15)
-                    cand = r.stdout.strip()
-                    if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", cand):
-                        local_sha = cand
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
-            if local_sha:
-                sha, label = local_sha, "local HEAD (unresolved)"
-                warnings.append(f"{name}: could not resolve {how} {' '.join(rest)}: "
-                                f"keeping local HEAD {local_sha[:12]} instead of downgrading to old upstream pin {p['sha'][:12]}")
-            else:
-                warnings.append(f"{name}: could not resolve {how} {' '.join(rest)}: upstream pin kept")
-                sha, label = p["sha"], "upstream (unresolved)"
+
+    if not sha or not SHA40.fullmatch(sha):
+        local_sha = None
+        if mode == "follow" and os.path.exists(os.path.join(root, name, ".git")):
+            try:
+                r = git("-C", os.path.join(root, name), "rev-parse", "HEAD", timeout=15)
+                cand = r.stdout.strip()
+                if r.returncode == 0 and SHA40.fullmatch(cand):
+                    local_sha = cand
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        if local_sha:
+            sha, label = local_sha, "local HEAD (unresolved)"
+            warnings.append(f"{name}: could not resolve {how} {' '.join(rest)}: "
+                            f"keeping local HEAD {local_sha[:12]} instead of downgrading to old upstream pin {p['sha'][:12]}")
         else:
             warnings.append(f"{name}: could not resolve {how} {' '.join(rest)}: upstream pin kept")
             sha, label = p["sha"], "upstream (unresolved)"
-    if mode == "upstream":
-        sha = p["sha"]
     used[name] = sha
     rows.append((name, f"{how} {' '.join(rest)}", label, p["sha"], sha))
 
-# ---- rewrite fetch.sh (build-time only) ----
+# Rewrite scripts/fetch.sh
 new = text
 for name, _, _, old, sha in rows:
     if sha == old:
@@ -240,15 +210,15 @@ for name, _, _, old, sha in rows:
 if new != text:
     open(fetch_sh, "w", encoding="utf-8").write(new)
 
-# ---- records ----
+# Write src/pins.lock + console & GitHub summary
 os.makedirs(os.path.join(root, "src"), exist_ok=True)
 with open(os.path.join(root, "src", "pins.lock"), "w", encoding="utf-8") as f:
     f.write("# path\tway\tresolved as\tupstream pin\tused\n")
     for r in rows:
         f.write("\t".join(r) + "\n")
 
-moved = [r for r in rows if r[4] != r[3]]
-print(f"pins: mode {mode}: {len(rows)} sources, {len(moved)} past upstream's pin")
+moved = sum(1 for r in rows if r[4] != r[3])
+print(f"pins: mode {mode}: {len(rows)} sources, {moved} past upstream's pin")
 for name, way, label, old, sha in rows:
     print(f"  {name:20} {way:44} {old[:12]} -> {sha[:12]}" + ("" if sha == old else f"  ({label})"))
 for name, url, branch, known, tip in watches:
@@ -257,14 +227,13 @@ for name, url, branch, known, tip in watches:
 for w in warnings:
     print(f"::warning::pins: {w}")
 
-summary = os.environ.get("GITHUB_STEP_SUMMARY")
-if summary:
+if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
     with open(summary, "a", encoding="utf-8") as f:
         f.write(f"### 外部源码（opt/pins.conf，pins={mode}）\n\n| 源码 | 方式 | 上游锁定 | 本次使用 |\n|:--|:--|:--|:--|\n")
         for name, way, label, old, sha in rows:
             f.write(f"| {name} | {way} | `{old[:12]}` | `{sha[:12]}`{'' if sha == old else ' ⬆ ' + label} |\n")
         if watches:
             f.write("\n| 只报告 | 分支 | 已移植 | 最新 |\n|:--|:--|:--|:--|\n")
-            for name, url, branch, known, tip in watches:
+            for name, _, branch, known, tip in watches:
                 f.write(f"| {name} | {branch} | `{known[:12]}` | "
                         + ("（连不上）" if not tip else "`" + tip[:12] + "`" + ("" if tip.startswith(known) else " ⚠ 需重新移植")) + " |\n")

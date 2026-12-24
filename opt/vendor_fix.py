@@ -20,6 +20,27 @@ T = os.path.abspath(args[0])
 
 # (文件 glob, 旧文本, 新文本, 已修标记)
 FIXES = [
+    # 5) sched_assist_locking: chaos 接管时跳过全机 mutex/rwsem 锁耗时写回（WALT 下为单条 NOP）
+    ("**/synchronize/sched_assist_locking.c",
+     "#include <trace/hooks/sched.h>\n",
+     "#include <trace/hooks/sched.h>\n"
+     "#include <linux/static_key.h>\n"
+     "\n"
+     "/* op13 fork: chaos-gate: sched_assist_locking header (opt/vendor_fix.py) */\n"
+     "extern struct static_key_false __scx_enabled;\n",
+     "chaos-gate: sched_assist_locking header"),
+    ("**/synchronize/sched_assist_locking.c",
+     "static void update_locking_time(unsigned long time, bool in_cs)\n"
+     "{\n"
+     "\tstruct oplus_task_struct *ots;\n",
+     "static void update_locking_time(unsigned long time, bool in_cs)\n"
+     "{\n"
+     "\tstruct oplus_task_struct *ots;\n"
+     "\n"
+     "\t/* op13 fork: chaos-gate: sched_assist_locking time (opt/vendor_fix.py) */\n"
+     "\tif (static_branch_unlikely(&__scx_enabled))\n"
+     "\t\treturn;\n",
+     "chaos-gate: sched_assist_locking time"),
     # 6.18 Rust ashmem 不再是 C struct ashmem_area，跳过两处裸解引用防 Panic
     ("**/mm_osvelte/lowmem-dbg.c",
      "static int iter_ashmem(const void *p, struct file *file, unsigned fd)\n"

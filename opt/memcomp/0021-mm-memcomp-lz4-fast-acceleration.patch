@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:25:00 +0800
+Subject: [PATCH] mm: memcomp: use tunable LZ4_compress_fast acceleration on direct LZ4 path
+
+Switch memcomp's built-in direct LZ4 compression path from fixed
+LZ4_compress_default (acceleration=1) to LZ4_compress_fast with a
+runtime-tunable lz4_acceleration module parameter (default 2, clamped
+to [1, 16]) to cut compression CPU cycles on anonymous pages.
+
+Signed-off-by: whats_up <123578293+walunt236@users.noreply.github.com>
+---
+diff --git a/mm/memcomp.c b/mm/memcomp.c
+index d3e6de1..14c3a50 100644
+--- a/mm/memcomp.c
++++ b/mm/memcomp.c
+@@ -452,6 +452,8 @@ static int memcomp_crypto_run(struct crypto_acomp *tfm, bool compress,
+  */
+ #if IS_ENABLED(CONFIG_LZ4_COMPRESS) && IS_ENABLED(CONFIG_LZ4_DECOMPRESS)
+ static DEFINE_STATIC_KEY_FALSE(memcomp_direct_lz4);
++static unsigned int memcomp_lz4_acceleration = 2;
++module_param_named(lz4_acceleration, memcomp_lz4_acceleration, uint, 0644);
+ #endif
+ 
+ static bool memcomp_enabled;
+@@ -2310,9 +2312,12 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
+ 	compress_timing = memcomp_compress_timing_start(timing);
+ #if IS_ENABLED(CONFIG_LZ4_COMPRESS) && IS_ENABLED(CONFIG_LZ4_DECOMPRESS)
+ 	if (static_branch_likely(&memcomp_direct_lz4)) {
+-		int out = LZ4_compress_default(src, compressed, src_len,
+-						dst_len,
+-						ctx->lz4_wrkmem);
++		unsigned int accel = clamp_t(unsigned int,
++					     READ_ONCE(memcomp_lz4_acceleration),
++					     1U, 16U);
++		int out = LZ4_compress_fast(src, compressed, src_len,
++					    dst_len, (int)accel,
++					    ctx->lz4_wrkmem);
+ 
+ 		if (out <= 0) {
+ 			ret = -ENOSPC;

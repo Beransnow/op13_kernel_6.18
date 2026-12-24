@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:26:00 +0800
+Subject: [PATCH] rust_binder: split Process::threads lock and silence benign EAGAIN read logs
+
+1. Move `threads: RBTree<i32, Arc<Thread>>` out of `ProcessInner` into a
+   dedicated `Process::threads` spinlock (mirroring `node_refs`), removing
+   contention with `Process::inner` on the hottest `get_current_thread()`
+   path. Lock order when both are needed (freeze/status): `inner` -> `threads`.
+2. Exclude benign non-blocking `Err(EAGAIN)` from `Read failure` dmesg
+   warnings in `Thread::write_read()`.
+
+Signed-off-by: whats_up <123578293+walunt236@users.noreply.github.com>
+---
+diff --git a/drivers/android/binder/process.rs b/drivers/android/binder/process.rs
+index adc8026..77b8b45 100644
+--- a/drivers/android/binder/process.rs
++++ b/drivers/android/binder/process.rs
+@@ -107,7 +107,6 @@ impl IsFrozen {
+ pub(crate) struct ProcessInner {
+     is_manager: bool,
+     pub(crate) is_dead: bool,
+-    threads: RBTree<i32, Arc<Thread>>,
+     /// INVARIANT: Threads pushed to this list must be owned by this process.
+     ready_threads: List<Thread>,
+     nodes: RBTree<u64, DArc<Node>>,
+@@ -146,7 +145,6 @@ impl ProcessInner {
+         Self {
+             is_manager: false,
+             is_dead: false,
+-            threads: RBTree::new(),
+             ready_threads: List::new(),
+             mapping: None,
+             nodes: RBTree::new(),
+@@ -346,17 +344,6 @@ impl ProcessInner {
+         self.outstanding_txns += 1;
+     }
+ 
+-    fn txns_pending_locked(&self) -> bool {
+-        if self.outstanding_txns > 0 {
+-            return true;
+-        }
+-        for thread in self.threads.values() {
+-            if thread.has_current_transaction() {
+-                return true;
+-            }
+-        }
+-        false
+-    }
+ }
+ 
+ /// Used to keep track of a node that this process has a handle to.
+@@ -473,6 +460,11 @@ pub(crate) struct Process {
+     #[pin]
+     pub(crate) inner: SpinLock<ProcessInner>,
+ 
++    // Thread table separated from `inner` so `get_current_thread()` never
++    // contends with transaction queueing/dispatch. Lock order: `inner` -> `threads`.
++    #[pin]
++    threads: SpinLock<RBTree<i32, Arc<Thread>>>,
++
+     #[pin]
+     pub(crate) pages: ShrinkablePageRange,
+ 
+@@ -546,6 +538,7 @@ impl Process {
+                 ctx,
+                 cred,
+                 inner <- kernel::new_spinlock!(ProcessInner::new(), "Process::inner"),
++                threads <- kernel::new_spinlock!(RBTree::new(), "Process::threads"),
+                 pages <- ShrinkablePageRange::new(&super::BINDER_SHRINKER),
+                 node_refs <- kernel::new_spinlock!(ProcessNodeRefs::new(), "Process::node_refs"),
+                 freeze_wait <- kernel::new_condvar!("Process::freeze_wait"),
+@@ -573,8 +566,9 @@ impl Process {
+         seq_print!(m, "proc {}\n", self.pid_in_current_ns());
+         seq_print!(m, "context {}\n", &*ctx.name);
+ 
++        let thread_count = self.threads.lock().iter().count();
+         let inner = self.inner.lock();
+-        seq_print!(m, "  threads: {}\n", inner.threads.iter().count());
++        seq_print!(m, "  threads: {}\n", thread_count);
+         seq_print!(
+             m,
+             "  requested threads: {}+{}/{}\n",
+@@ -630,27 +624,32 @@ impl Process {
+         let mut all_threads = KVec::new();
+         let mut all_nodes = KVec::new();
+         loop {
+-            let inner = self.inner.lock();
+-            let num_threads = inner.threads.iter().count();
+-            let num_nodes = inner.nodes.iter().count();
+-
+-            if all_threads.capacity() < num_threads || all_nodes.capacity() < num_nodes {
+-                drop(inner);
++            let threads = self.threads.lock();
++            let num_threads = threads.iter().count();
++            if all_threads.capacity() < num_threads {
++                drop(threads);
+                 all_threads.reserve(num_threads, GFP_KERNEL)?;
+-                all_nodes.reserve(num_nodes, GFP_KERNEL)?;
+                 continue;
+             }
+-
+-            for thread in inner.threads.values() {
++            for thread in threads.values() {
+                 assert!(all_threads.len() < all_threads.capacity());
+                 let _ = all_threads.push(thread.clone(), GFP_ATOMIC);
+             }
++            break;
++        }
+ 
++        loop {
++            let inner = self.inner.lock();
++            let num_nodes = inner.nodes.iter().count();
++            if all_nodes.capacity() < num_nodes {
++                drop(inner);
++                all_nodes.reserve(num_nodes, GFP_KERNEL)?;
++                continue;
++            }
+             for node in inner.nodes.values() {
+                 assert!(all_nodes.len() < all_nodes.capacity());
+                 let _ = all_nodes.push(node.clone(), GFP_ATOMIC);
+             }
+-
+             break;
+         }
+ 
+@@ -746,8 +745,8 @@ impl Process {
+         };
+ 
+         {
+-            let inner = self.inner.lock();
+-            if let Some(thread) = inner.threads.get(&id) {
++            let threads = self.threads.lock();
++            if let Some(thread) = threads.get(&id) {
+                 return Ok(thread.clone());
+             }
+         }
+@@ -756,8 +755,8 @@ impl Process {
+         let reservation = RBTreeNodeReservation::new(GFP_KERNEL)?;
+         let ta: Arc<Thread> = Thread::new(id, self.into())?;
+ 
+-        let mut inner = self.inner.lock();
+-        match inner.threads.entry(id) {
++        let mut threads = self.threads.lock();
++        match threads.entry(id) {
+             rbtree::Entry::Vacant(entry) => {
+                 entry.insert(ta.clone(), reservation);
+                 Ok(ta)
+@@ -1226,7 +1225,7 @@ impl Process {
+     }
+ 
+     fn remove_thread(&self, thread: Arc<Thread>) {
+-        self.inner.lock().threads.remove(&thread.id);
++        self.threads.lock().remove(&thread.id);
+         thread.release();
+     }
+ 
+@@ -1442,8 +1441,8 @@ impl Process {
+ 
+     fn deferred_flush(&self) {
+         binder_debug!(pid = self.task.pid(), OpenClose, "flushing process");
+-        let inner = self.inner.lock();
+-        for thread in inner.threads.values() {
++        let threads = self.threads.lock();
++        for thread in threads.values() {
+             thread.exit_looper();
+         }
+     }
+@@ -1471,10 +1470,8 @@ impl Process {
+ 
+         // Release threads.
+         let threads = {
+-            let mut inner = self.inner.lock();
+-            let threads = take(&mut inner.threads);
+-            let ready = take(&mut inner.ready_threads);
+-            drop(inner);
++            let threads = take(&mut *self.threads.lock());
++            let ready = take(&mut self.inner.lock().ready_threads);
+             drop(ready);
+ 
+             for thread in threads.values() {
+@@ -1577,6 +1574,19 @@ impl Process {
+ 
+     // #[export_name] is a temporary workaround so that ps output does not become unreadable from
+     // mangled symbol names.
++    fn txns_pending_locked(&self, inner: &ProcessInner) -> bool {
++        if inner.outstanding_txns > 0 {
++            return true;
++        }
++        let threads = self.threads.lock();
++        for thread in threads.values() {
++            if thread.has_current_transaction() {
++                return true;
++            }
++        }
++        false
++    }
++
+     #[export_name = "rust_binder_freeze"]
+     pub(crate) fn ioctl_freeze(&self, info: &BinderFreezeInfo) -> Result {
+         if info.enable == 0 {
+@@ -1620,7 +1630,7 @@ impl Process {
+             }
+         }
+ 
+-        if inner.txns_pending_locked() {
++        if self.txns_pending_locked(&inner) {
+             inner.is_frozen = IsFrozen::No;
+             Err(EAGAIN)
+         } else {
+@@ -1662,7 +1672,7 @@ fn get_frozen_status(data: UserSlice) -> Result {
+             if proc.task.pid() == info.pid as _ {
+                 found = true;
+                 let inner = proc.inner.lock();
+-                let txns_pending = inner.txns_pending_locked();
++                let txns_pending = proc.txns_pending_locked(&inner);
+                 info.async_recv |= inner.async_recv as u32;
+                 info.sync_recv |= inner.sync_recv as u32;
+                 info.sync_recv |= (txns_pending as u32) << 1;
+diff --git a/drivers/android/binder/thread.rs b/drivers/android/binder/thread.rs
+index cb52df3..310dde9 100644
+--- a/drivers/android/binder/thread.rs
++++ b/drivers/android/binder/thread.rs
+@@ -1900,7 +1900,7 @@ impl Thread {
+         if req.read_size > 0 {
+             ret = self.read(&mut req, wait);
+             crate::trace::trace_read_done(ret);
+-            if ret.is_err() && ret != Err(EINTR) {
++            if ret.is_err() && ret != Err(EINTR) && ret != Err(EAGAIN) {
+                 pr_warn_ratelimited!(
+                     "Read failure {:?} in pid:{}\n",
+                     ret,

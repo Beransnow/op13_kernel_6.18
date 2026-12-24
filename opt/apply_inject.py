@@ -292,6 +292,8 @@ vendor/oplus/kernel/cpu/sched/sched_assist/sched_assist.c|chaos-sensor: sched_as
 vendor/oplus/kernel/cpu/sched/sched_assist/sched_assist.c|chaos-sensor: sched_assist register
 vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c|chaos-sensor: frame_group hint
 vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c|chaos-sensor: frame_group register
+vendor/oplus/kernel/synchronize/sched_assist_locking.c|chaos-gate: sched_assist_locking header
+vendor/oplus/kernel/synchronize/sched_assist_locking.c|chaos-gate: sched_assist_locking time
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"

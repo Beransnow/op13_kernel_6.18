@@ -25,13 +25,18 @@ def edit_file(rel, old, new, done):
 
 # 1) qcom-dcvs × chaos 主动 DDR/LLCC 提频
 MARK = "/* op13 fork: chaos-soc dcvs proactive DDR/LLCC boost (opt/soc_fix.py) */"
+MARK_V2 = "/* op13 fork: chaos-soc dcvs v2 (opt/soc_fix.py) */"
 hdr_anchor = "#include <soc/qcom/dcvs.h>\n"
-hdr_add = (
+hdr_inc = (
     hdr_anchor
     + "#include <linux/workqueue.h>\n"
     + "#include <linux/jiffies.h>\n"
-    + "#include <linux/chaos_soc.h>\n\n"
-    + MARK + "\n"
+    + "#include <linux/chaos_soc.h>\n"
+)
+body_anchor = "static struct qcom_dcvs_data\t*dcvs_data;\n"
+body_add = (
+    body_anchor + "\n"
+    + MARK_V2 + "\n"
     + "static const char *const chaos_dcvs_voter = \"chaos_soc\";\n"
     + "static bool chaos_dcvs_reg;\n"
     + "static u32 chaos_ddr_min, chaos_ddr_max;\n"
@@ -93,7 +98,20 @@ hdr_add = (
     + "\tmutex_unlock(&chaos_dcvs_lock);\n"
     + "}\n"
 )
-edit_file("drivers/soc/qcom/dcvs/dcvs.c", hdr_anchor, hdr_add, MARK)
+# 自愈清理旧版 v1 注入块（若 src/soc 未 reset）
+_dcvs_p = os.path.join(S, "drivers/soc/qcom/dcvs/dcvs.c")
+if os.path.exists(_dcvs_p):
+    with open(_dcvs_p, encoding="utf-8", errors="surrogateescape", newline="") as _f:
+        _ds = _f.read()
+    if MARK in _ds and MARK_V2 not in _ds:
+        _i0 = _ds.index(MARK)
+        _end_tok = "\t\tmod_delayed_work(system_wq, &chaos_dcvs_decay_work, msecs_to_jiffies(45));\n\t}\n\tmutex_unlock(&chaos_dcvs_lock);\n}\n"
+        _i1 = _ds.index(_end_tok, _i0) + len(_end_tok)
+        _ds = _ds[:_i0] + _ds[_i1:]
+        with open(_dcvs_p, "w", encoding="utf-8", errors="surrogateescape", newline="") as _f:
+            _f.write(_ds)
+edit_file("drivers/soc/qcom/dcvs/dcvs.c", hdr_anchor, hdr_inc, "#include <linux/chaos_soc.h>")
+edit_file("drivers/soc/qcom/dcvs/dcvs.c", body_anchor, body_add, MARK_V2)
 edit_file("drivers/soc/qcom/dcvs/dcvs.c",
           "\tdcvs_data->inited = true;\n",
           "\tdcvs_data->inited = true;\n\tWRITE_ONCE(chaos_dcvs_kick_fn, chaos_dcvs_apply_boost);\n",

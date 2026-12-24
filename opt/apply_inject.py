@@ -602,6 +602,23 @@ def patch_build_vendor():
     write(rel, s)
 
 
+def patch_build_tp():
+    """Inject KGSL lookahead & smcinvoke log noise fixes into scripts/build_tp.sh."""
+    rel = "scripts/build_tp.sh"
+    s = read(rel)
+    line = (
+        'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only governor_msm_adreno_tz "$TP"\n'
+        'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only smcinvoke "$TP"\n'
+    )
+    if "governor_msm_adreno_tz" in s:
+        return
+    anchor = 'python3 -I "$ROOT/scripts/tp_op13_fix.py" "$TP"\n'
+    if s.count(anchor) != 1:
+        raise SystemExit("[opt] build_tp.sh: tp_op13_fix.py anchor count != 1")
+    write(rel, s.replace(anchor, anchor + line, 1))
+    print("[opt] build_tp.sh: 注入 KGSL 前瞻提频 + smcinvoke 日志降噪")
+
+
 def patch_build_soc():
     """Inject opt/soc_fix.py into scripts/build_soc.sh (qcom-dcvs x chaos proactive boost)."""
     rel = "scripts/build_soc.sh"
@@ -742,6 +759,7 @@ if __name__ == "__main__":
     patch_build_gki()
     patch_prep_common()
     patch_perf_tune()
+    patch_build_tp()
     patch_build_soc()
     patch_build_vendor()
     patch_build_walt()

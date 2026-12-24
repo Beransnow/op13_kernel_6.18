@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """按 opt/pins.conf 解析外部源码最新提交并临时改写 scripts/fetch.sh。"""
+import atexit
 import fnmatch
 import json
 import os
@@ -74,7 +75,10 @@ def resolve_branch(url, branch):
 
 
 def resolve_tag(url, pattern):
-    refs = ls_remote(url, "refs/tags/*")
+    pats = ["refs/tags/" + pattern]
+    if not pattern.endswith("*"):
+        pats.append("refs/tags/" + pattern + "^{}")
+    refs = ls_remote(url, *pats)
     tags = [r[len("refs/tags/"):] for r in refs if fnmatch.fnmatch(r[len("refs/tags/"):], pattern)]
     if not tags:
         return None, None
@@ -82,18 +86,57 @@ def resolve_tag(url, pattern):
     return refs["refs/tags/" + best], best
 
 
-def provenance(url, sha, path, key):
-    """a revision recorded in a JSON file of the reference port at sha (fetched blobless, just that file)"""
-    with tempfile.TemporaryDirectory() as d:
-        # a named remote: a filtered fetch makes it the promisor that `git show` fetches the blob from
+_prov_cache = {}
+
+
+def _provenance_text(url, sha, path):
+    key = (url, sha, path)
+    if key in _prov_cache:
+        return _prov_cache[key]
+    local_ref = os.path.join(root, "ref_8550")
+    if os.path.isdir(os.path.join(local_ref, ".git")):
+        r = git("-C", local_ref, "show", f"{sha}:{path}", timeout=15)
+        if r.returncode == 0:
+            _prov_cache[key] = r.stdout
+            return r.stdout
+    m = re.fullmatch(r"https://github\.com/([^/]+/[^/]+?)(?:\.git)?/?", url)
+    if m:
+        raw_url = f"https://raw.githubusercontent.com/{m.group(1)}/{sha}/{path}"
+        try:
+            with urllib.request.urlopen(raw_url, timeout=15) as resp:
+                txt = resp.read().decode("utf-8")
+            _prov_cache[key] = txt
+            return txt
+        except Exception:
+            pass
+    repo_key = ("_repo", url, sha)
+    d = _prov_cache.get(repo_key)
+    if not d:
+        tmp = tempfile.TemporaryDirectory()
+        d = tmp.name
+        ok = True
         for a in (("init", "-q"), ("remote", "add", "origin", url),
                   ("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", sha)):
             if git("-C", d, *a, timeout=180).returncode:
-                return None
-        r = git("-C", d, "show", f"{sha}:{path}", timeout=180)
-        if r.returncode:
+                ok = False
+                break
+        if not ok:
+            tmp.cleanup()
             return None
-    data = json.loads(r.stdout)
+        _prov_cache[repo_key] = d
+        atexit.register(tmp.cleanup)
+    r = git("-C", d, "show", f"{sha}:{path}", timeout=180)
+    if r.returncode:
+        return None
+    _prov_cache[key] = r.stdout
+    return r.stdout
+
+
+def provenance(url, sha, path, key):
+    txt = _provenance_text(url, sha, path)
+    if not txt:
+        return None
+    data = json.loads(txt)
     if isinstance(data, dict) and key in data:
         return data[key]
     entries = data if isinstance(data, list) else data.get("repositories", [])
@@ -126,6 +169,8 @@ for f in conf:
         continue
     name, how, rest = f[0], f[1], f[2:]
     if how == "watch":
+        if mode == "upstream":
+            continue
         url, branch, known = rest
         tip, _ = resolve_branch(url, branch)
         watches.append((name, url, branch, known, tip))
@@ -135,7 +180,9 @@ for f in conf:
         continue
     p = pins[name]
     sha = label = None
-    if how == "branch":
+    if mode == "upstream":
+        sha, label = p["sha"], "upstream"
+    elif how == "branch":
         sha, label = resolve_branch(p["url"], rest[0])
     elif how == "tag":
         sha, label = resolve_tag(p["url"], rest[0])

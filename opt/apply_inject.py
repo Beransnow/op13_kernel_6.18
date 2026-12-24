@@ -53,7 +53,8 @@ FGP_URL=https://github.com/aerath-stuff/fgetpriority.git
 FGP_SRC=$ROOT/src/fgetpriority/kernel
 if [ ! -f "$FGP_SRC/Kconfig" ]; then
 	if [ -d "$ROOT/src/fgetpriority/.git" ]; then
-		git -C "$ROOT/src/fgetpriority" fetch -q --depth 1 --no-tags origin master
+		git -C "$ROOT/src/fgetpriority" fetch -q --depth 1 --no-tags --negotiation-tip=HEAD origin master \
+			|| git -C "$ROOT/src/fgetpriority" fetch -q --depth 1 --no-tags origin master
 		git -C "$ROOT/src/fgetpriority" -c advice.detachedHead=false checkout -q FETCH_HEAD
 	else
 		mkdir -p "$ROOT/src"

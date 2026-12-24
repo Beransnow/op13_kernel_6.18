@@ -169,11 +169,22 @@ jobs:
           CUR_COMMON=$(git -C src/common rev-parse HEAD 2>/dev/null || true)
           echo "src/common: current=${CUR_COMMON:-<none>} want=$WANT_COMMON"
           if [ -d src/common/.git ] && [ "$CUR_COMMON" != "$WANT_COMMON" ]; then
-            echo "src/common 版本不匹配（跨分支切换），重置工作树、拉取 $WANT_COMMON 并清理 out/、dist/ 与 src/soc 产物"
+            echo "src/common 版本更新（${CUR_COMMON:0:12} -> ${WANT_COMMON:0:12}），原地增量拉取并清理 out/、dist/ 与 src/soc 产物"
             git -C src/common checkout -- .
             git -C src/common clean -fdq
-            git -C src/common fetch -q --depth 1 --no-tags origin "$WANT_COMMON"
-            git -C src/common -c advice.detachedHead=false checkout -q FETCH_HEAD
+            if git -C src/common cat-file -e "$WANT_COMMON^{commit}" 2>/dev/null; then
+              git -C src/common -c advice.detachedHead=false checkout -q "$WANT_COMMON"
+            else
+              if [ -n "$CUR_COMMON" ]; then
+                git -C src/common fetch -q --depth 1 --no-tags --negotiation-tip=HEAD origin "$WANT_COMMON" \
+                  || git -C src/common fetch -q --depth 1 --no-tags origin "$WANT_COMMON"
+              else
+                git -C src/common fetch -q --depth 1 --no-tags origin "$WANT_COMMON"
+              fi
+              git -C src/common -c advice.detachedHead=false checkout -q FETCH_HEAD
+            fi
+            [ "$(git -C src/common rev-parse HEAD)" = "$WANT_COMMON" ] \
+              || { echo "::error::src/common 检出不匹配：$(git -C src/common rev-parse HEAD) != $WANT_COMMON"; exit 1; }
             rm -rf out dist
             git -C src/soc clean -fdq 2>/dev/null || true
           fi

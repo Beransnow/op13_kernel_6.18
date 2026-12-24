@@ -35,5 +35,5 @@ for old in chaos_sched chaos_runtime chaos_xray; do
   fi
 done
 
-ui_print "- Installed Chaos Suite v6.4 (sched_ext + chaos-xray + runtime, zero-daemon)"
+ui_print "- Installed Chaos Suite v6.5 (sched_ext + chaos-xray + runtime, zero-daemon)"
 ui_print "- CLI: chaos status|config|profile|verify, chaos-xray snap|watch|report|verify"

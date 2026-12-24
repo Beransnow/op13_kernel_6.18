@@ -31,7 +31,7 @@ else
   "$BIN" start "$NEXT"
 fi
 
-echo "=== Chaos Suite v6.4 ==="
+echo "=== Chaos Suite v6.5 ==="
 "$BIN" status | head -n 5
 THP=/sys/kernel/mm/transparent_hugepage
 echo "runtime: 16k=$(cat $THP/hugepages-16kB/enabled 2>/dev/null) mglru=$(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null) gpu_min=$(cat /sys/class/kgsl/kgsl-3d0/min_clock_mhz 2>/dev/null)MHz qdisc=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null)"

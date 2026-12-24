@@ -86,4 +86,55 @@ edit("scripts/Makefile.autofdo",
      "  endif\n",
      done="    KBUILD_LDFLAGS += -plugin-opt=thinlto\n")
 
+# C + Rust 跨语言 LTO（同源 LLVM 22.1.2）与热符号排序支持
+edit("Makefile",
+     "ifdef CONFIG_LTO\n"
+     "KBUILD_CFLAGS\t+= -fno-lto $(CC_FLAGS_LTO)\n"
+     "KBUILD_AFLAGS\t+= -fno-lto\n"
+     "export CC_FLAGS_LTO\n"
+     "endif\n",
+     "ifdef CONFIG_LTO\n"
+     "KBUILD_CFLAGS\t+= -fno-lto $(CC_FLAGS_LTO)\n"
+     "KBUILD_AFLAGS\t+= -fno-lto\n"
+     "export CC_FLAGS_LTO\n"
+     "# op13 fork: cross-language C+Rust LTO + hot symbol ordering (opt/thinlto.py)\n"
+     "ifdef CONFIG_LTO_CLANG\n"
+     "ifdef CONFIG_RUSTC_CLANG_LLVM_COMPATIBLE\n"
+     "KBUILD_RUSTFLAGS := $(filter-out -Cembed-bitcode=n -Clto=n,$(KBUILD_RUSTFLAGS))\n"
+     "KBUILD_RUSTFLAGS_KERNEL += -Cembed-bitcode=y -Clinker-plugin-lto\n"
+     "KBUILD_RUSTFLAGS_MODULE += -Cembed-bitcode=n -Clto=n\n"
+     "endif\n"
+     "ifneq ($(OP13_SYM_ORDER),)\n"
+     "KBUILD_LDFLAGS += $(if $(KBUILD_EXTMOD),,--symbol-ordering-file=$(OP13_SYM_ORDER) --no-warn-symbol-ordering)\n"
+     "endif\n"
+     "endif\n"
+     "endif\n",
+     done="# op13 fork: cross-language C+Rust LTO")
+
+# core.o / compiler_builtins.o 需要 llvm-objcopy 重命名内建符号，保持原生 ELF
+edit("rust/Makefile",
+     "$(obj)/core.o: private skip_flags = --edition=2021 -Wunreachable_pub\n",
+     "$(obj)/core.o: private skip_flags = --edition=2021 -Wunreachable_pub -Cembed-bitcode=y -Clinker-plugin-lto\n"
+     "$(obj)/core.o: private rustc_target_flags += -Cembed-bitcode=n -Clto=n\n",
+     done="-Cembed-bitcode=y -Clinker-plugin-lto")
+edit("rust/Makefile",
+     "$(obj)/compiler_builtins.o: private rustc_objcopy = -w -W '__*'\n",
+     "$(obj)/compiler_builtins.o: private skip_flags = -Cembed-bitcode=y -Clinker-plugin-lto\n"
+     "$(obj)/compiler_builtins.o: private rustc_target_flags += -Cembed-bitcode=n -Clto=n\n"
+     "$(obj)/compiler_builtins.o: private rustc_objcopy = -w -W '__*'\n",
+     done="$(obj)/compiler_builtins.o: private skip_flags = -Cembed-bitcode=y -Clinker-plugin-lto")
+# RUST_INLINE_HELPERS 合并 helpers.bc 后的 clang 步为内置目标保留 $(CC_FLAGS_LTO)（产出真 LLVM IR bitcode）
+edit("rust/Makefile",
+     "\t\t$(CC) $(CLANG_FLAGS) $(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS)) \\\n"
+     "\t\t$(CC_FLAGS_RUST_INLINE_HELPERS) -Wno-override-module -c $(patsubst %.o,%.m.bc,$@) -o $@ \\\n",
+     "\t\t$(CC) $(CLANG_FLAGS) $(if $(part-of-module),$(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS)),$(KBUILD_CFLAGS)) \\\n"
+     "\t\t$(CC_FLAGS_RUST_INLINE_HELPERS) -Wno-override-module -c $(patsubst %.o,%.m.bc,$@) -o $@ \\\n",
+     done="$(if $(part-of-module),$(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS)),$(KBUILD_CFLAGS))")
+edit("scripts/Makefile.build",
+     "\t\t$(CC) $(CLANG_FLAGS) $(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS)) \\\n"
+     "\t\t$(CC_FLAGS_RUST_INLINE_HELPERS) -Wno-override-module -c $(patsubst %.o,%.m.bc,$@) -o $@ \\\n",
+     "\t\t$(CC) $(CLANG_FLAGS) $(if $(part-of-module),$(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS)),$(KBUILD_CFLAGS)) \\\n"
+     "\t\t$(CC_FLAGS_RUST_INLINE_HELPERS) -Wno-override-module -c $(patsubst %.o,%.m.bc,$@) -o $@ \\\n",
+     done="$(if $(part-of-module),$(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS)),$(KBUILD_CFLAGS))")
+
 print(f"thinlto: {len(changed)} changes" + (f" ({', '.join(changed)})" if changed else ""))

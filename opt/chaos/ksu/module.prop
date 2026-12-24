@@ -1,6 +1,6 @@
 id=chaos
 name=Chaos Suite (Sched + XRay + Runtime)
-version=v6.4
+version=v6.5
 versionCode=640
 author=whats_up
-description=Unified SM8750 zero-daemon suite: Rust sched_ext v6.4 (GPU/PMU/Binder synergy) + chaos-xray v2.0 (libgui uprobe true-jank eBPF blackbox) + runtime v2.3 (mTHP/MGLRU/memcomp/KGSL 160MHz/ART/HWUI/NoMount overlays).
+description=Unified SM8750 zero-daemon suite: Rust sched_ext v6.5 (Full-SoC ADIOS/KGSL/DCVS closed-loop + GPU/PMU/Binder synergy) + chaos-xray v2.0 + runtime v2.3.

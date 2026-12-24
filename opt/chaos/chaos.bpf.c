@@ -39,9 +39,16 @@ char _license[] SEC("license") = "GPL";
 #define VENDOR_THINT_TTL_NS	(4000000ULL)	/* 4 ms per-task vendor hint cache */
 #define VENDOR_FHINT_TTL_NS	(1000000ULL)	/* 1 ms per-CPU vendor frame hint cache */
 
-/* Weak vendor semantic sensor kfuncs (exported by Run #130+ 0026 patch). */
+/* Weak vendor semantic sensor kfuncs (exported by Run #130+ 0026/0034 patches). */
 extern u64 scx_bpf_chaos_task_hint(const struct task_struct *p) __ksym __weak;
 extern u64 scx_bpf_chaos_frame_hint(u32 cluster_id) __ksym __weak;
+extern void scx_bpf_chaos_soc_hint(u32 flags, u32 gpu_boost,
+				   u32 ddr_pct, u32 t0_tgid) __ksym __weak;
+
+#define CHAOS_SOC_EN_ADIOS	(1U << 0)
+#define CHAOS_SOC_EN_KGSL	(1U << 1)
+#define CHAOS_SOC_EN_DCVS	(1U << 2)
+#define CHAOS_SOC_HINT_MIN_NS	(8000000ULL)
 
 /* Per-CPU cpufreq & hardware thermal pressure symbols for Stage 3A. */
 extern struct cpufreq_policy *cpufreq_cpu_data __ksym;
@@ -220,6 +227,7 @@ struct cpu_ctx {
 	u64 pmu_base_cyc;
 	u64 pmu_base_inst;
 	u64 pmu_base_stall;
+	u64 last_soc_ts;
 } __attribute__((aligned(64)));
 
 /* 64B cacheline-isolated per-CPU contexts in .bss (zero map lookup). */
@@ -2246,6 +2254,37 @@ void BPF_STRUCT_OPS(chaos_dispatch, s32 cpu, struct task_struct *prev)
 	drop_cpuperf_idle(cpu, cctx, st, now);
 }
 
+static __always_inline void maybe_emit_soc_hint(const struct task_struct *p,
+						const struct task_ctx *tctx,
+						struct cpu_ctx *cctx, u64 now,
+						bool gpu_bound, bool memwall)
+{
+	u32 flags = 0, gpu_boost = 0, ddr_pct = 0, t0_tgid = 0;
+
+	if (!bpf_ksym_exists(scx_bpf_chaos_soc_hint) || !cctx || !tctx)
+		return;
+	if (cctx->last_soc_ts && now > cctx->last_soc_ts &&
+	    (now - cctx->last_soc_ts) < CHAOS_SOC_HINT_MIN_NS)
+		return;
+
+	if (tctx->tier == TIER_INTERACTIVE && tctx->t0_direct) {
+		flags |= CHAOS_SOC_EN_ADIOS;
+		t0_tgid = (u32)p->tgid;
+	}
+	if (gpu_bound || (tctx->vendor_heavy && tctx->util_ewma >= 520U)) {
+		flags |= CHAOS_SOC_EN_KGSL;
+		gpu_boost = gpu_bound ? 2U : 1U;
+	}
+	if (memwall) {
+		flags |= CHAOS_SOC_EN_DCVS;
+		ddr_pct = (tctx->util_ewma >= 760U) ? 80U : 60U;
+	}
+	if (flags) {
+		cctx->last_soc_ts = now;
+		scx_bpf_chaos_soc_hint(flags, gpu_boost, ddr_pct, t0_tgid);
+	}
+}
+
 void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 {
 	const struct chaos_cfg *c = get_cfg();
@@ -2343,6 +2382,7 @@ void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 
 			update_cpuperf(cpu, c, cctx, st, now, tctx->util_ewma, umin, umax,
 				       tctx->tier, frame_elig, gpu_bound, memwall);
+			maybe_emit_soc_hint(p, tctx, cctx, now, gpu_bound, memwall);
 		}
 	} else {
 		update_cpuperf(cpu, c, cctx, st, now, 64, umin, umax, TIER_NORMAL, umin > 0, false, false);
@@ -2498,6 +2538,7 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 
 			update_cpuperf(cpu, c, cctx, st, now, tctx->util_ewma, umin, umax,
 				       tctx->tier, frame_elig, gpu_bound, memwall);
+			maybe_emit_soc_hint(p, tctx, cctx, now, gpu_bound, memwall);
 		}
 	}
 

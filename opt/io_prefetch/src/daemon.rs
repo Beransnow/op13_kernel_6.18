@@ -156,6 +156,9 @@ impl DaemonCtx {
             self.clear_if_idle();
             return None;
         }
+        if !refine {
+            let _ = fs::write("/proc/coldstart_prefetch", format!("REC {tgid} 3500\n"));
+        }
         self.slots[idx] = Some(RecSlot {
             confirmed,
             refine,

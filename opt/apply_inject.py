@@ -295,6 +295,7 @@ vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c|chaos-sensor: frame_grou
 vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c|chaos-sensor: frame_group register
 vendor/oplus/kernel/synchronize/sched_assist_locking.c|chaos-gate: sched_assist_locking header
 vendor/oplus/kernel/synchronize/sched_assist_locking.c|chaos-gate: sched_assist_locking time
+vendor/qcom/opensource/graphics-kernel/governor_msm_adreno_tz.c|chaos-soc kgsl lookahead
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"
@@ -353,6 +354,9 @@ else
 	KBUILD_BUILD_TIMESTAMP=$(LC_ALL=C date -u)
 fi
 export KBUILD_BUILD_TIMESTAMP
+if [ -z "${OP13_SYM_ORDER:-}" ] && [ -f "$ROOT/opt/pgo/hot_syms.order" ]; then
+	export OP13_SYM_ORDER="$ROOT/opt/pgo/hot_syms.order"
+fi
 mkdir -p "$O/.."
 printf '%s\n' "$KBUILD_BUILD_TIMESTAMP" > "$O/../.build_timestamp"
 '''
@@ -594,6 +598,20 @@ def patch_build_vendor():
     write(rel, s)
 
 
+def patch_build_soc():
+    """Inject opt/soc_fix.py into scripts/build_soc.sh (qcom-dcvs x chaos proactive boost)."""
+    rel = "scripts/build_soc.sh"
+    s = read(rel)
+    line = 'python3 -I "$ROOT/opt/soc_fix.py" "$S"\n'
+    if line in s:
+        return
+    anchor = 'python3 -I "$ROOT/scripts/soc_fix.py" "$S" "$C"\n'
+    if s.count(anchor) != 1:
+        raise SystemExit("[opt] build_soc.sh: soc_fix.py anchor count != 1")
+    write(rel, s.replace(anchor, anchor + line, 1))
+    print("[opt] build_soc.sh: 注入 opt/soc_fix.py（qcom-dcvs × chaos 主动提频）")
+
+
 def patch_build_walt():
     """Inject native scx_switched_all() ownership gating into sched-walt and sched-penalty."""
     rel = "scripts/build_walt.sh"
@@ -714,6 +732,7 @@ if __name__ == "__main__":
     patch_build_gki()
     patch_prep_common()
     patch_perf_tune()
+    patch_build_soc()
     patch_build_vendor()
     patch_build_walt()
     patch_build_bootimg()

@@ -1,0 +1,241 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] sched_ext/adios: Full-SoC chaos synergy bus and T0 I/O preemption
+
+diff --git a/block/adios.c b/block/adios.c
+index 06cd534..af6bd95 100644
+--- a/block/adios.c
++++ b/block/adios.c
+@@ -39,6 +39,7 @@
+ #include <linux/bio.h>
+ #include <linux/blk-cgroup.h>
+ #include <linux/blkdev.h>
++#include <linux/chaos_soc.h>
+ #include <linux/cgroup.h>
+ #include <linux/hash.h>
+ #include <linux/hrtimer.h>
+@@ -772,7 +773,12 @@ static void adios_add(struct adios_data *ad, struct request *rq, u64 now)
+ 	bool leftmost = true;
+ 	u64 key;
+ 
+-	if (adios_urgent(rq->cmd_flags)) {
++	bool t0_preempt = (op == ADIOS_READ) && chaos_soc_task_is_t0(current);
++
++	if (t0_preempt) {
++		key = rq->start_time_ns;
++		atomic64_inc(&chaos_soc_ctrl.adios_t0_hits);
++	} else if (adios_urgent(rq->cmd_flags)) {
+ 		/* Requests one issuer waits for keep their order. */
+ 		key = max(rq->start_time_ns, f->last_sync);
+ 		f->last_sync = key;
+@@ -811,9 +817,10 @@ static void adios_add(struct adios_data *ad, struct request *rq, u64 now)
+ 	}
+ 
+ 	if (!f->active) {
+-		u64 floor = ad->vclock[f->cls] - adios_credit(ad, f);
++		u64 credit = adios_credit(ad, f);
++		u64 floor = ad->vclock[f->cls] - (t0_preempt ? (credit << 1) : credit);
+ 
+-		if ((s64)(f->vtime - floor) < 0)
++		if (t0_preempt || (s64)(f->vtime - floor) < 0)
+ 			f->vtime = floor;
+ 		adios_flow_enqueue(ad, f);
+ 	}
+diff --git a/include/linux/chaos_soc.h b/include/linux/chaos_soc.h
+new file mode 100644
+index 0000000..c594b09
+--- /dev/null
++++ b/include/linux/chaos_soc.h
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_CHAOS_SOC_H
++#define _LINUX_CHAOS_SOC_H
++
++#include <linux/atomic.h>
++#include <linux/cache.h>
++#include <linux/types.h>
++
++struct task_struct;
++
++#define CHAOS_SOC_EN_ADIOS	(1U << 0)
++#define CHAOS_SOC_EN_KGSL	(1U << 1)
++#define CHAOS_SOC_EN_DCVS	(1U << 2)
++#define CHAOS_SOC_T0_SLOTS	8
++
++struct chaos_soc_ctrl {
++	u32 enable_mask;
++	u32 gpu_min_boost;
++	u64 gpu_boost_until_ns;
++	u32 ddr_boost_pct;
++	u64 ddr_boost_until_ns;
++	u32 t0_tgids[CHAOS_SOC_T0_SLOTS];
++	u64 t0_until_ns[CHAOS_SOC_T0_SLOTS];
++	atomic64_t adios_t0_hits;
++	atomic64_t kgsl_boosts;
++	atomic64_t dcvs_kicks;
++} ____cacheline_aligned;
++
++#ifdef CONFIG_SCHED_CLASS_EXT
++extern struct chaos_soc_ctrl chaos_soc_ctrl;
++extern void (*chaos_dcvs_kick_fn)(u32 ddr_boost_pct);
++bool chaos_soc_task_is_t0(const struct task_struct *p);
++#else
++static inline bool chaos_soc_task_is_t0(const struct task_struct *p)
++{
++	return false;
++}
++#endif
++
++#endif /* _LINUX_CHAOS_SOC_H */
+diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
+index d976639..aff90c0 100644
+--- a/kernel/sched/ext.c
++++ b/kernel/sched/ext.c
+@@ -53,6 +53,104 @@ EXPORT_SYMBOL_GPL(chaos_vendor_task_hint_fn);
+ u64 (*chaos_vendor_frame_hint_fn)(u32 cluster_id);
+ EXPORT_SYMBOL_GPL(chaos_vendor_frame_hint_fn);
+ 
++#include <linux/chaos_soc.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++
++struct chaos_soc_ctrl chaos_soc_ctrl = {
++	.enable_mask = CHAOS_SOC_EN_ADIOS | CHAOS_SOC_EN_KGSL | CHAOS_SOC_EN_DCVS,
++};
++EXPORT_SYMBOL_GPL(chaos_soc_ctrl);
++
++void (*chaos_dcvs_kick_fn)(u32 ddr_boost_pct);
++EXPORT_SYMBOL_GPL(chaos_dcvs_kick_fn);
++
++static atomic_t chaos_dcvs_pending_pct = ATOMIC_INIT(0);
++
++static void chaos_dcvs_wq_fn(struct work_struct *work)
++{
++	void (*fn)(u32) = READ_ONCE(chaos_dcvs_kick_fn);
++	int pct = atomic_xchg(&chaos_dcvs_pending_pct, 0);
++
++	if (fn && pct > 0)
++		fn((u32)pct);
++}
++static DECLARE_WORK(chaos_dcvs_work, chaos_dcvs_wq_fn);
++
++static void chaos_dcvs_irq_fn(struct irq_work *iw)
++{
++	schedule_work(&chaos_dcvs_work);
++}
++static DEFINE_IRQ_WORK(chaos_dcvs_irq_work, chaos_dcvs_irq_fn);
++
++bool chaos_soc_task_is_t0(const struct task_struct *p)
++{
++	u32 tgid;
++	u64 now;
++	int i;
++
++	if (!static_branch_unlikely(&__scx_enabled) || !p)
++		return false;
++	if (!(READ_ONCE(chaos_soc_ctrl.enable_mask) & CHAOS_SOC_EN_ADIOS))
++		return false;
++	tgid = (u32)p->tgid;
++	if (!tgid)
++		return false;
++	now = ktime_get_ns();
++	for (i = 0; i < CHAOS_SOC_T0_SLOTS; i++) {
++		if (READ_ONCE(chaos_soc_ctrl.t0_tgids[i]) == tgid &&
++		    now < READ_ONCE(chaos_soc_ctrl.t0_until_ns[i]))
++			return true;
++	}
++	return false;
++}
++EXPORT_SYMBOL_GPL(chaos_soc_task_is_t0);
++
++static int chaos_soc_proc_show(struct seq_file *m, void *v)
++{
++	u64 now = ktime_get_ns();
++	seq_printf(m, "enable=%u adios_t0=%lld kgsl_boosts=%lld dcvs_kicks=%lld gpu_active=%d ddr_active=%d\n",
++		   READ_ONCE(chaos_soc_ctrl.enable_mask),
++		   (long long)atomic64_read(&chaos_soc_ctrl.adios_t0_hits),
++		   (long long)atomic64_read(&chaos_soc_ctrl.kgsl_boosts),
++		   (long long)atomic64_read(&chaos_soc_ctrl.dcvs_kicks),
++		   now < READ_ONCE(chaos_soc_ctrl.gpu_boost_until_ns),
++		   now < READ_ONCE(chaos_soc_ctrl.ddr_boost_until_ns));
++	return 0;
++}
++
++static int chaos_soc_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, chaos_soc_proc_show, NULL);
++}
++
++static ssize_t chaos_soc_proc_write(struct file *file, const char __user *ubuf,
++				    size_t count, loff_t *ppos)
++{
++	u32 val;
++	int ret = kstrtou32_from_user(ubuf, count, 0, &val);
++
++	if (ret)
++		return ret;
++	WRITE_ONCE(chaos_soc_ctrl.enable_mask, val & 7U);
++	return count;
++}
++
++static const struct proc_ops chaos_soc_proc_ops = {
++	.proc_open    = chaos_soc_proc_open,
++	.proc_read    = seq_read,
++	.proc_write   = chaos_soc_proc_write,
++	.proc_lseek   = seq_lseek,
++	.proc_release = single_release,
++};
++
++static int __init chaos_soc_proc_init(void)
++{
++	proc_create("chaos_soc", 0644, NULL, &chaos_soc_proc_ops);
++	return 0;
++}
++late_initcall(chaos_soc_proc_init);
++
+ /*
+  * Tracks whether scx_enable() called scx_bypass(true). Used to balance bypass
+  * depth on enable failure. Will be removed when bypass depth is moved into the
+@@ -6999,6 +7097,35 @@ __bpf_kfunc u64 scx_bpf_chaos_frame_hint(u32 cluster_id)
+ 	return fn ? fn(cluster_id) : 0;
+ }
+ 
++__bpf_kfunc void scx_bpf_chaos_soc_hint(u32 flags, u32 gpu_boost,
++					u32 ddr_pct, u32 t0_tgid)
++{
++	u32 en = READ_ONCE(chaos_soc_ctrl.enable_mask);
++	u64 now = ktime_get_ns();
++
++	if ((flags & CHAOS_SOC_EN_ADIOS) && (en & CHAOS_SOC_EN_ADIOS) && t0_tgid) {
++		u32 slot = t0_tgid & (CHAOS_SOC_T0_SLOTS - 1);
++		WRITE_ONCE(chaos_soc_ctrl.t0_tgids[slot], t0_tgid);
++		WRITE_ONCE(chaos_soc_ctrl.t0_until_ns[slot], now + 80000000ULL);
++	}
++	if ((flags & CHAOS_SOC_EN_KGSL) && (en & CHAOS_SOC_EN_KGSL) && gpu_boost) {
++		if (gpu_boost > 2)
++			gpu_boost = 2;
++		WRITE_ONCE(chaos_soc_ctrl.gpu_min_boost, gpu_boost);
++		WRITE_ONCE(chaos_soc_ctrl.gpu_boost_until_ns, now + 28000000ULL);
++	}
++	if ((flags & CHAOS_SOC_EN_DCVS) && (en & CHAOS_SOC_EN_DCVS) && ddr_pct) {
++		if (ddr_pct > 85)
++			ddr_pct = 85;
++		WRITE_ONCE(chaos_soc_ctrl.ddr_boost_pct, ddr_pct);
++		WRITE_ONCE(chaos_soc_ctrl.ddr_boost_until_ns, now + 45000000ULL);
++		if (READ_ONCE(chaos_dcvs_kick_fn)) {
++			atomic_set(&chaos_dcvs_pending_pct, (int)ddr_pct);
++			irq_work_queue(&chaos_dcvs_irq_work);
++		}
++	}
++}
++
+ /**
+  * scx_bpf_cpu_rq - Fetch the rq of a CPU
+  * @cpu: CPU of the rq
+@@ -7242,6 +7369,7 @@ BTF_ID_FLAGS(func, scx_bpf_task_running, KF_RCU)
+ BTF_ID_FLAGS(func, scx_bpf_task_cpu, KF_RCU)
+ BTF_ID_FLAGS(func, scx_bpf_chaos_task_hint, KF_RCU)
+ BTF_ID_FLAGS(func, scx_bpf_chaos_frame_hint)
++BTF_ID_FLAGS(func, scx_bpf_chaos_soc_hint)
+ BTF_ID_FLAGS(func, scx_bpf_cpu_rq)
+ BTF_ID_FLAGS(func, scx_bpf_locked_rq, KF_RET_NULL)
+ BTF_ID_FLAGS(func, scx_bpf_cpu_curr, KF_RET_NULL | KF_RCU_PROTECTED)

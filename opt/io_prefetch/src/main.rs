@@ -25,6 +25,7 @@ use sys::{
 use uring::{IoUring, IpSqe};
 
 const INST_NAME: &str = "io_prefetch";
+const KERNEL_PREFETCH_PROC: &str = "/proc/coldstart_prefetch";
 const SQ_BATCH: usize = 64;
 const FD_CACHE_MAX: usize = 256;
 const RING_ENTRIES: u32 = 128;
@@ -302,6 +303,44 @@ impl FdCache {
     }
 }
 
+fn try_kernel_prefetch(extents: &[profile::Pext], budget: u64) -> Option<(u64, u64, usize)> {
+    if !std::path::Path::new(KERNEL_PREFETCH_PROC).exists() {
+        return None;
+    }
+    let mut queued = 0u64;
+    let mut queued_bytes = 0u64;
+    let mut unique: HashSet<&str> = HashSet::new();
+    let mut chunk = String::with_capacity(32768);
+
+    for ext in extents {
+        if queued_bytes >= budget {
+            break;
+        }
+        if !ext.path.starts_with('/') || ext.path.contains('\n') {
+            continue;
+        }
+        let len = ext.len.min(budget - queued_bytes);
+        let start_pg = ext.off >> 12;
+        let nr_pg = (len + 4095) >> 12;
+        if nr_pg == 0 {
+            continue;
+        }
+        let line = format!("PREFETCH {start_pg} {nr_pg} {}\n", ext.path);
+        if chunk.len() + line.len() > 60000 {
+            fs::write(KERNEL_PREFETCH_PROC, &chunk).ok()?;
+            chunk.clear();
+        }
+        chunk.push_str(&line);
+        unique.insert(ext.path.as_str());
+        queued += 1;
+        queued_bytes += nr_pg << 12;
+    }
+    if !chunk.is_empty() {
+        fs::write(KERNEL_PREFETCH_PROC, &chunk).ok()?;
+    }
+    Some((queued, queued_bytes, unique.len()))
+}
+
 fn cmd_replay(args: &[String]) -> i32 {
     if args.is_empty() {
         eprintln!("usage: io_prefetch replay <pkg> [--profile-dir <d>]");
@@ -351,6 +390,20 @@ fn cmd_replay(args: &[String]) -> i32 {
         budget = 16 << 20;
     }
 
+    let t0 = now_ms();
+    if let Some((queued, queued_bytes, ntried)) = try_kernel_prefetch(&pf.extents, budget) {
+        let el = now_ms().saturating_sub(t0);
+        println!(
+            "replay pkg={pkg} mode=kernel_ra files={ntried} unique_files={nup} extents={} bytes={total} ({:.2} MB) elapsed_ms={el} failed_sqe=0 open_fail=0 tried_unique={ntried} budget={budget} queued_extents={queued} queued_bytes={queued_bytes} psi={psimode}",
+            pf.extents.len(),
+            total as f64 / 1_048_576.0
+        );
+        if queued > 0 {
+            touch_mtime(&prof_path);
+        }
+        return 0;
+    }
+
     let mut ring = IoUring::setup(RING_ENTRIES).ok();
     let mode = if ring.is_some() { "io_uring" } else { "fallback" };
 
@@ -359,7 +412,6 @@ fn cmd_replay(args: &[String]) -> i32 {
     let mut failed = 0u64;
     let mut open_fail = 0u64;
     let mut batch: Vec<IpSqe> = Vec::with_capacity(SQ_BATCH);
-    let t0 = now_ms();
     let mut queued = 0u64;
     let mut queued_bytes = 0u64;
     let mut tried: HashSet<&str> = HashSet::new();
@@ -461,17 +513,18 @@ fn cmd_confirm() -> i32 {
     let (_, psi_ok) = read_psi_state();
     let rec_s = if rec.is_ok() { "ok" } else { "fallback" };
     let psi_s = if psi_ok { "ok" } else { "fallback" };
+    let kra_s = if std::path::Path::new(KERNEL_PREFETCH_PROC).exists() { "ok" } else { "absent" };
 
     match eb {
         Ok(t) => {
             println!(
-                "confirm mode=io_uring ring_entries={RING_ENTRIES} sqe_rc={rc} failed={failed} elapsed_ms={el} ebpf=ok tp_id={} ebpf_trigger=ok ebpf_record={rec_s} psi={psi_s}",
+                "confirm mode=io_uring ring_entries={RING_ENTRIES} sqe_rc={rc} failed={failed} elapsed_ms={el} ebpf=ok tp_id={} ebpf_trigger=ok ebpf_record={rec_s} kernel_prefetch={kra_s} psi={psi_s}",
                 t.tp_id
             );
         }
         Err(ref e) => {
             println!(
-                "confirm mode=io_uring ring_entries={RING_ENTRIES} sqe_rc={rc} failed={failed} elapsed_ms={el} ebpf=fallback reason={e} ebpf_trigger=fallback ebpf_record={rec_s} psi={psi_s}"
+                "confirm mode=io_uring ring_entries={RING_ENTRIES} sqe_rc={rc} failed={failed} elapsed_ms={el} ebpf=fallback reason={e} ebpf_trigger=fallback ebpf_record={rec_s} kernel_prefetch={kra_s} psi={psi_s}"
             );
         }
     }
@@ -484,7 +537,7 @@ fn cmd_confirm() -> i32 {
 fn usage() {
     let _ = writeln!(
         io::stdout(),
-        "io_prefetch v2 (Rust) - pure eBPF self-learning cold-start I/O engine\n\
+        "io_prefetch v3 (Rust) - kernel ContPTE + eBPF self-learning cold-start I/O engine\n\
          usage:\n\
          \x20 io_prefetch record <pkg> [duration_ms] [--profile-dir <d>] [--discard-weak] [--no-ebpf]\n\
          \x20 io_prefetch replay <pkg> [--profile-dir <d>]\n\

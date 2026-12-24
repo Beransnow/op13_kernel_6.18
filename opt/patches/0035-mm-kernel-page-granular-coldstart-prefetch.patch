@@ -1,0 +1,397 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] mm: kernel page-granular cold-start fault recorder and async ContPTE prefetch
+
+diff --git a/include/linux/coldstart_prefetch.h b/include/linux/coldstart_prefetch.h
+new file mode 100644
+index 0000000..aca8845
+--- /dev/null
++++ b/include/linux/coldstart_prefetch.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_COLDSTART_PREFETCH_H
++#define _LINUX_COLDSTART_PREFETCH_H
++
++#include <linux/jump_label.h>
++#include <linux/types.h>
++
++struct file;
++
++DECLARE_STATIC_KEY_FALSE(coldstart_rec_key);
++void __coldstart_record_fault(struct file *file, pgoff_t index);
++
++static inline void coldstart_record_major_fault(struct file *file, pgoff_t index)
++{
++	if (static_branch_unlikely(&coldstart_rec_key))
++		__coldstart_record_fault(file, index);
++}
++
++#endif /* _LINUX_COLDSTART_PREFETCH_H */
+diff --git a/mm/Makefile b/mm/Makefile
+index 176c85e..f4d64b6 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -48,7 +48,7 @@ ifdef CONFIG_64BIT
+ mmu-$(CONFIG_MMU)	+= mseal.o
+ endif
+ 
+-obj-y			:= filemap.o mempool.o oom_kill.o fadvise.o \
++obj-y			:= filemap.o coldstart_prefetch.o mempool.o oom_kill.o fadvise.o \
+ 			   maccess.o page-writeback.o folio-compat.o \
+ 			   readahead.o swap.o truncate.o vmscan.o shrinker.o \
+ 			   shmem.o util.o mmzone.o vmstat.o backing-dev.o \
+diff --git a/mm/coldstart_prefetch.c b/mm/coldstart_prefetch.c
+new file mode 100644
+index 0000000..a50f681
+--- /dev/null
++++ b/mm/coldstart_prefetch.c
+@@ -0,0 +1,330 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Page-granular cold-start fault recorder and async 64KB ContPTE prefetch engine. */
++#include <linux/atomic.h>
++#include <linux/coldstart_prefetch.h>
++#include <linux/dcache.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/jiffies.h>
++#include <linux/mm.h>
++#include <linux/pagemap.h>
++#include <linux/path.h>
++#include <linux/proc_fs.h>
++#include <linux/sched.h>
++#include <linux/seq_file.h>
++#include "internal.h"
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/workqueue.h>
++
++#define CS_MAX_EXTENTS		512
++#define CS_CONTPTE_PAGES	16UL		/* 64KB ARM64 ContPTE alignment */
++#define CS_MAX_EXTENT_PAGES	128UL		/* 512KB max coalesced extent */
++#define CS_MAX_BATCH_PAGES	16384UL		/* 64MB per prefetch burst */
++#define CS_PATH_MAX		256
++
++DEFINE_STATIC_KEY_FALSE(coldstart_rec_key);
++
++struct cs_extent {
++	dev_t dev;
++	unsigned long ino;
++	pgoff_t start;
++	u32 nr_pages;
++	char path[CS_PATH_MAX];
++};
++
++static DEFINE_SPINLOCK(cs_rec_lock);
++static pid_t cs_rec_tgid;
++static u64 cs_rec_until_ns;
++static u32 cs_rec_count;
++static struct cs_extent cs_extents[CS_MAX_EXTENTS];
++static atomic64_t cs_stat_recorded = ATOMIC64_INIT(0);
++static atomic64_t cs_stat_prefetched = ATOMIC64_INIT(0);
++static atomic64_t cs_stat_skipped = ATOMIC64_INIT(0);
++static struct workqueue_struct *cs_ra_wq;
++
++static void cs_disarm_work_fn(struct work_struct *work)
++{
++	unsigned long flags;
++	bool disable = false;
++
++	spin_lock_irqsave(&cs_rec_lock, flags);
++	if (cs_rec_tgid && ktime_get_ns() >= cs_rec_until_ns) {
++		cs_rec_tgid = 0;
++		disable = true;
++	}
++	spin_unlock_irqrestore(&cs_rec_lock, flags);
++	if (disable)
++		static_branch_disable(&coldstart_rec_key);
++}
++static DECLARE_DELAYED_WORK(cs_disarm_work, cs_disarm_work_fn);
++
++void __coldstart_record_fault(struct file *file, pgoff_t index)
++{
++	struct inode *inode;
++	unsigned long flags;
++	pgoff_t aligned;
++	dev_t dev;
++	unsigned long ino;
++	char tmp[CS_PATH_MAX];
++	char *pstr = NULL;
++	u32 i;
++
++	if (!file || READ_ONCE(cs_rec_tgid) != current->tgid)
++		return;
++	if (ktime_get_ns() >= READ_ONCE(cs_rec_until_ns))
++		return;
++
++	inode = file_inode(file);
++	if (!S_ISREG(inode->i_mode))
++		return;
++
++	dev = inode->i_sb->s_dev;
++	ino = inode->i_ino;
++	aligned = index & ~(CS_CONTPTE_PAGES - 1);
++
++	spin_lock_irqsave(&cs_rec_lock, flags);
++	if (cs_rec_tgid != current->tgid) {
++		spin_unlock_irqrestore(&cs_rec_lock, flags);
++		return;
++	}
++	for (i = 0; i < cs_rec_count; i++) {
++		struct cs_extent *e = &cs_extents[i];
++		pgoff_t end = e->start + e->nr_pages;
++
++		if (e->dev != dev || e->ino != ino)
++			continue;
++		if (aligned >= e->start && aligned < end) {
++			spin_unlock_irqrestore(&cs_rec_lock, flags);
++			return;
++		}
++		if (aligned == end && e->nr_pages + CS_CONTPTE_PAGES <= CS_MAX_EXTENT_PAGES) {
++			e->nr_pages += CS_CONTPTE_PAGES;
++			atomic64_inc(&cs_stat_recorded);
++			spin_unlock_irqrestore(&cs_rec_lock, flags);
++			return;
++		}
++		if (aligned + CS_CONTPTE_PAGES == e->start &&
++		    e->nr_pages + CS_CONTPTE_PAGES <= CS_MAX_EXTENT_PAGES) {
++			e->start = aligned;
++			e->nr_pages += CS_CONTPTE_PAGES;
++			atomic64_inc(&cs_stat_recorded);
++			spin_unlock_irqrestore(&cs_rec_lock, flags);
++			return;
++		}
++	}
++	if (cs_rec_count >= CS_MAX_EXTENTS) {
++		spin_unlock_irqrestore(&cs_rec_lock, flags);
++		return;
++	}
++	spin_unlock_irqrestore(&cs_rec_lock, flags);
++
++	pstr = file_path(file, tmp, sizeof(tmp));
++	if (IS_ERR(pstr))
++		return;
++
++	spin_lock_irqsave(&cs_rec_lock, flags);
++	if (cs_rec_tgid == current->tgid && cs_rec_count < CS_MAX_EXTENTS) {
++		struct cs_extent *e = &cs_extents[cs_rec_count++];
++
++		e->dev = dev;
++		e->ino = ino;
++		e->start = aligned;
++		e->nr_pages = CS_CONTPTE_PAGES;
++		strscpy(e->path, pstr, sizeof(e->path));
++		atomic64_inc(&cs_stat_recorded);
++	}
++	spin_unlock_irqrestore(&cs_rec_lock, flags);
++}
++
++struct cs_ra_job {
++	struct work_struct work;
++	pgoff_t start;
++	unsigned long nr_pages;
++	char path[CS_PATH_MAX];
++};
++
++static void cs_ra_job_fn(struct work_struct *work)
++{
++	struct cs_ra_job *job = container_of(work, struct cs_ra_job, work);
++	struct file *filp;
++	struct address_space *mapping;
++	pgoff_t cur, end, max_idx;
++
++	filp = filp_open(job->path, O_RDONLY | O_LARGEFILE, 0);
++	if (IS_ERR(filp))
++		goto out_free;
++
++	mapping = filp->f_mapping;
++	if (!S_ISREG(file_inode(filp)->i_mode) ||
++	    (!mapping->a_ops->readahead && !mapping->a_ops->read_folio))
++		goto out_close;
++
++	max_idx = DIV_ROUND_UP(i_size_read(file_inode(filp)), PAGE_SIZE);
++	cur = job->start;
++	end = min_t(pgoff_t, cur + job->nr_pages, max_idx);
++
++	while (cur < end) {
++		struct folio *folio = filemap_get_folio(mapping, cur);
++		unsigned long chunk;
++
++		if (!IS_ERR(folio)) {
++			unsigned long step = folio_nr_pages(folio) - (cur - folio->index);
++
++			folio_put(folio);
++			atomic64_add(min_t(unsigned long, step, end - cur), &cs_stat_skipped);
++			cur += step;
++			continue;
++		}
++		chunk = min_t(unsigned long, end - cur, CS_MAX_EXTENT_PAGES);
++		{
++			DEFINE_READAHEAD(ractl, filp, &filp->f_ra, mapping, cur);
++			force_page_cache_ra(&ractl, chunk);
++		}
++		atomic64_add(chunk, &cs_stat_prefetched);
++		cur += chunk;
++	}
++
++out_close:
++	fput(filp);
++out_free:
++	kfree(job);
++}
++
++static int cs_proc_show(struct seq_file *m, void *v)
++{
++	unsigned long flags;
++	u32 i;
++
++	seq_printf(m, "# rec_tgid=%d count=%u recorded=%lld prefetched=%lld skipped=%lld\n",
++		   READ_ONCE(cs_rec_tgid), READ_ONCE(cs_rec_count),
++		   (long long)atomic64_read(&cs_stat_recorded),
++		   (long long)atomic64_read(&cs_stat_prefetched),
++		   (long long)atomic64_read(&cs_stat_skipped));
++
++	spin_lock_irqsave(&cs_rec_lock, flags);
++	for (i = 0; i < cs_rec_count; i++) {
++		struct cs_extent *e = &cs_extents[i];
++
++		seq_printf(m, "%lu %u %s\n", (unsigned long)e->start, e->nr_pages, e->path);
++	}
++	spin_unlock_irqrestore(&cs_rec_lock, flags);
++	return 0;
++}
++
++static int cs_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, cs_proc_show, NULL);
++}
++
++static void cs_handle_line(char *line, unsigned long *budget)
++{
++	if (!strncmp(line, "REC ", 4)) {
++		pid_t tgid = 0;
++		u32 ms = 1800;
++		unsigned long flags;
++		bool enable = false;
++
++		if (sscanf(line + 4, "%d %u", &tgid, &ms) < 1 || tgid <= 0)
++			return;
++		if (ms < 100)
++			ms = 100;
++		if (ms > 5000)
++			ms = 5000;
++		spin_lock_irqsave(&cs_rec_lock, flags);
++		enable = (cs_rec_tgid == 0);
++		cs_rec_tgid = tgid;
++		cs_rec_count = 0;
++		cs_rec_until_ns = ktime_get_ns() + (u64)ms * 1000000ULL;
++		spin_unlock_irqrestore(&cs_rec_lock, flags);
++		if (enable)
++			static_branch_enable(&coldstart_rec_key);
++		mod_delayed_work(system_wq, &cs_disarm_work, msecs_to_jiffies(ms + 50));
++		return;
++	}
++	if (!strncmp(line, "STOP", 4)) {
++		unsigned long flags;
++		bool disable = false;
++
++		spin_lock_irqsave(&cs_rec_lock, flags);
++		if (cs_rec_tgid) {
++			cs_rec_tgid = 0;
++			disable = true;
++		}
++		spin_unlock_irqrestore(&cs_rec_lock, flags);
++		if (disable)
++			static_branch_disable(&coldstart_rec_key);
++		return;
++	}
++	if (!strncmp(line, "PREFETCH ", 9) && cs_ra_wq && *budget > 0) {
++		unsigned long start = 0, nr = 0;
++		char *p = line + 9, *sp1, *sp2;
++		struct cs_ra_job *job;
++
++		sp1 = strchr(p, ' ');
++		if (!sp1)
++			return;
++		*sp1++ = '\0';
++		sp2 = strchr(sp1, ' ');
++		if (!sp2)
++			return;
++		*sp2++ = '\0';
++		if (kstrtoul(p, 10, &start) || kstrtoul(sp1, 10, &nr) || !nr || *sp2 != '/')
++			return;
++		nr = min_t(unsigned long, nr, *budget);
++		*budget -= nr;
++		job = kmalloc(sizeof(*job), GFP_KERNEL);
++		if (!job)
++			return;
++		INIT_WORK(&job->work, cs_ra_job_fn);
++		job->start = start & ~(CS_CONTPTE_PAGES - 1);
++		job->nr_pages = ALIGN(nr, CS_CONTPTE_PAGES);
++		strscpy(job->path, sp2, sizeof(job->path));
++		queue_work(cs_ra_wq, &job->work);
++	}
++}
++
++static ssize_t cs_proc_write(struct file *file, const char __user *ubuf,
++			     size_t count, loff_t *ppos)
++{
++	char *kbuf, *cur, *nl;
++	unsigned long budget = CS_MAX_BATCH_PAGES;
++
++	if (!count || count > 65536)
++		return -EINVAL;
++	kbuf = memdup_user_nul(ubuf, count);
++	if (IS_ERR(kbuf))
++		return PTR_ERR(kbuf);
++
++	cur = kbuf;
++	while (cur && *cur) {
++		nl = strchr(cur, '\n');
++		if (nl)
++			*nl++ = '\0';
++		if (*cur)
++			cs_handle_line(cur, &budget);
++		cur = nl;
++	}
++	kfree(kbuf);
++	return count;
++}
++
++static const struct proc_ops cs_proc_ops = {
++	.proc_open    = cs_proc_open,
++	.proc_read    = seq_read,
++	.proc_write   = cs_proc_write,
++	.proc_lseek   = seq_lseek,
++	.proc_release = single_release,
++};
++
++static int __init coldstart_prefetch_init(void)
++{
++	cs_ra_wq = alloc_workqueue("coldstart_ra", WQ_UNBOUND | WQ_HIGHPRI, 4);
++	if (!cs_ra_wq)
++		return -ENOMEM;
++	proc_create("coldstart_prefetch", 0600, NULL, &cs_proc_ops);
++	return 0;
++}
++late_initcall(coldstart_prefetch_init);
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 5146a44..04605cc 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -26,6 +26,7 @@
+ #include <linux/mman.h>
+ #include <linux/pagemap.h>
+ #include <linux/file.h>
++#include <linux/coldstart_prefetch.h>
+ #include <linux/uio.h>
+ #include <linux/error-injection.h>
+ #include <linux/hash.h>
+@@ -3619,6 +3620,7 @@ vm_fault_t filemap_fault(struct vm_fault *vmf)
+ 		count_vm_event(PGMAJFAULT);
+ 		count_memcg_event_mm(vmf->vma->vm_mm, PGMAJFAULT);
+ 		ret = VM_FAULT_MAJOR;
++		coldstart_record_major_fault(file, index);
+ 		fpin = do_sync_mmap_readahead(vmf);
+ retry_find:
+ 		/*

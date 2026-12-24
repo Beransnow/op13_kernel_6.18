@@ -20,6 +20,59 @@ T = os.path.abspath(args[0])
 
 # (文件 glob, 旧文本, 新文本, 已修标记)
 FIXES = [
+    # 0) Adreno 830 governor_msm_adreno_tz: chaos 帧截止时间前瞻 GPU 提频/保频
+    ("**/graphics-kernel/governor_msm_adreno_tz.c",
+     "#include \"msm_adreno_devfreq.h\"\n",
+     "#include \"msm_adreno_devfreq.h\"\n"
+     "#include <linux/static_key.h>\n"
+     "#include <linux/chaos_soc.h>\n"
+     "/* op13 fork: chaos-soc kgsl header (opt/vendor_fix.py) */\n"
+     "extern struct static_key_false __scx_enabled;\n",
+     "chaos-soc kgsl header"),
+    ("**/graphics-kernel/governor_msm_adreno_tz.c",
+     "\tif ((stats->total_time == 0) ||\n"
+     "\t\t(priv->bin.total_time < FLOOR) ||\n"
+     "\t\t(unsigned int) priv->bin.busy_time < MIN_BUSY) {\n"
+     "\t\treturn 0;\n"
+     "\t}\n",
+     "\t/* op13 fork: chaos-soc kgsl lookahead (opt/vendor_fix.py) */\n"
+     "\tif (static_branch_unlikely(&__scx_enabled) &&\n"
+     "\t    (READ_ONCE(chaos_soc_ctrl.enable_mask) & CHAOS_SOC_EN_KGSL) &&\n"
+     "\t    ktime_get_ns() < READ_ONCE(chaos_soc_ctrl.gpu_boost_until_ns)) {\n"
+     "\t\tu32 step = READ_ONCE(chaos_soc_ctrl.gpu_min_boost);\n"
+     "\t\tint cur_lv = devfreq_get_freq_level(devfreq, stats->current_frequency);\n"
+     "\t\tif (step && cur_lv > 0) {\n"
+     "\t\t\tint dst_lv = max(0, cur_lv - (int)step);\n"
+     "\t\t\t*freq = devfreq->profile->freq_table[dst_lv];\n"
+     "\t\t\tatomic64_inc(&chaos_soc_ctrl.kgsl_boosts);\n"
+     "\t\t\treturn 0;\n"
+     "\t\t}\n"
+     "\t}\n"
+     "\tif ((stats->total_time == 0) ||\n"
+     "\t\t(priv->bin.total_time < FLOOR) ||\n"
+     "\t\t(unsigned int) priv->bin.busy_time < MIN_BUSY) {\n"
+     "\t\treturn 0;\n"
+     "\t}\n",
+     "chaos-soc kgsl lookahead"),
+    ("**/graphics-kernel/governor_msm_adreno_tz.c",
+     "\tif (val) {\n"
+     "\t\tlevel += val;\n"
+     "\t\tlevel = max(level, 0);\n"
+     "\t\tlevel = min_t(int, level, devfreq->profile->max_state - 1);\n"
+     "\t}\n",
+     "\t/* op13 fork: chaos-soc kgsl hold (opt/vendor_fix.py) */\n"
+     "\tif (val > 0 && static_branch_unlikely(&__scx_enabled) &&\n"
+     "\t    (READ_ONCE(chaos_soc_ctrl.enable_mask) & CHAOS_SOC_EN_KGSL) &&\n"
+     "\t    ktime_get_ns() < READ_ONCE(chaos_soc_ctrl.gpu_boost_until_ns)) {\n"
+     "\t\tval = 0;\n"
+     "\t\tatomic64_inc(&chaos_soc_ctrl.kgsl_boosts);\n"
+     "\t}\n"
+     "\tif (val) {\n"
+     "\t\tlevel += val;\n"
+     "\t\tlevel = max(level, 0);\n"
+     "\t\tlevel = min_t(int, level, devfreq->profile->max_state - 1);\n"
+     "\t}\n",
+     "chaos-soc kgsl hold"),
     # 5) sched_assist_locking: chaos 接管时跳过全机 mutex/rwsem 锁耗时写回（WALT 下为单条 NOP）
     ("**/synchronize/sched_assist_locking.c",
      "#include <trace/hooks/sched.h>\n",

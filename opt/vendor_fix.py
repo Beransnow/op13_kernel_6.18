@@ -618,46 +618,6 @@ FIXES = [
      "pr_err(\"%s: invalid scenario\\n\", __func__);",
      "pr_debug(\"%s: invalid scenario\\n\", __func__);",
      "pr_debug(\"%s: invalid scenario\\n\", __func__);"),
-    # 6.18.70 socinfo.h dropped SOCINFO_FC_UNKNOWN; its value is 0
-    ('**/graphics-kernel/adreno.c', '\tfeature_code = max_t(int, socinfo_get_feature_code(), SOCINFO_FC_UNKNOWN);\n', '\tfeature_code = max_t(int, socinfo_get_feature_code(), 0);\t/* op13: SOCINFO_FC_UNKNOWN missing in 6.18.70 socinfo.h */\n', 'SOCINFO_FC_UNKNOWN missing in 6.18.70 socinfo.h'),
-    # msm_adreno_tz_set_dcvs_boost has no implementation in any 6.18.70 tree; use the existing no-op fallback
-    ('**/graphics-kernel/adreno_sysfs.c', '#include "kgsl_sysfs.h"\n', '#include "kgsl_sysfs.h"\n\n/* op13: the graphics tree calls this newer devfreq helper, but neither its\n * local msm_adreno_devfreq.h nor the 6.18 header defines it.  Match the\n * non-CONFIG_DEVFREQ_GOV_QCOM_ADRENO_TZ fallback (success, no-op) so the\n * dcvs_boost sysfs toggle remains writable without an unresolved symbol. */\nstatic inline int msm_adreno_tz_set_dcvs_boost(struct devfreq *devfreq, bool val)\n{\n\treturn 0;\n}\n', 'dcvs_boost sysfs toggle remains writable'),
-    # kgsl.c: declare exported mm_get_unmapped_area
-    ('**/graphics-kernel/kgsl.c', '#include <linux/mm_types.h>\n', '#include <linux/mm_types.h>\n#include <linux/sched/mm.h>\t/* op13: mm_get_unmapped_area used below */\n', 'op13: mm_get_unmapped_area used below'),
-    # kgsl.c: mm_struct::get_unmapped_area was removed; call exported helper #1
-    ('**/graphics-kernel/kgsl.c', '\tret = current->mm->get_unmapped_area(file, addr, len, 0,\n', '\tret = mm_get_unmapped_area(current->mm, file, addr, len, 0,\t/* op13: get_unmapped_area#1 */\n', 'op13: get_unmapped_area#1'),
-    # kgsl.c: mm_struct::get_unmapped_area was removed; call exported helper #2
-    ('**/graphics-kernel/kgsl.c', '\t\tval = current->mm->get_unmapped_area(file, addr, len, 0, flags);\n', '\t\tval = mm_get_unmapped_area(current->mm, file, addr, len, 0, flags);\t/* op13: get_unmapped_area#2 */\n', 'op13: get_unmapped_area#2'),
-    # kgsl_gmu_core.c: include iommu.h
-    ('**/graphics-kernel/kgsl_gmu_core.c', '#include <linux/platform_device.h>\n', '#include <linux/platform_device.h>\n#include <linux/iommu.h>\t/* op13: iommu_paging_domain_alloc */\n', 'op13: iommu_paging_domain_alloc'),
-    # kgsl_gmu_core.c: iommu_domain_alloc(platform_bus_type) was removed; use device-based paging allocator
-    ('**/graphics-kernel/kgsl_gmu_core.c', '\tdevice->gmu_core.domain = iommu_domain_alloc(&platform_bus_type);\n', '\tdevice->gmu_core.domain = iommu_paging_domain_alloc(gmu_pdev_dev);\t/* op13: iommu_paging_domain_alloc */\n', 'gmu_core.domain = iommu_paging_domain_alloc'),
-    # kgsl_iommu.c: include iommu.h
-    ('**/graphics-kernel/kgsl_iommu.c', '#include <linux/platform_device.h>\n', '#include <linux/platform_device.h>\n#include <linux/iommu.h>\t/* op13: iommu_paging_domain_alloc */\n', 'op13: iommu_paging_domain_alloc'),
-    # kgsl_iommu.c: iommu_domain_alloc(platform_bus_type) was removed (name context)
-    ('**/graphics-kernel/kgsl_iommu.c', '\tcontext->name = name;\n\tcontext->kgsldev = device;\n\tcontext->pdev = pdev;\n\tratelimit_default_init(&context->ratelimit);\n\n\t/* Set the adreno_smmu priv data for the device */\n\tdev_set_drvdata(&pdev->dev, &context->adreno_smmu);\n\n\t/* Create a new context */\n\tcontext->domain = iommu_domain_alloc(&platform_bus_type);\n', '\tcontext->name = name;\n\tcontext->kgsldev = device;\n\tcontext->pdev = pdev;\n\tratelimit_default_init(&context->ratelimit);\n\n\t/* Set the adreno_smmu priv data for the device */\n\tdev_set_drvdata(&pdev->dev, &context->adreno_smmu);\n\n\t/* Create a new context */\n\tcontext->domain = iommu_paging_domain_alloc(&pdev->dev);\t/* op13: iommu_paging_domain_alloc #1 */\n', 'op13: iommu_paging_domain_alloc #1'),
-    # kgsl_iommu.c: iommu_domain_alloc(platform_bus_type) was removed (gfx3d_secure context)
-    ('**/graphics-kernel/kgsl_iommu.c', '\tcontext->name = "gfx3d_secure";\n\tcontext->kgsldev = device;\n\tcontext->pdev = pdev;\n\tratelimit_default_init(&context->ratelimit);\n\n\tcontext->domain = iommu_domain_alloc(&platform_bus_type);\n', '\tcontext->name = "gfx3d_secure";\n\tcontext->kgsldev = device;\n\tcontext->pdev = pdev;\n\tratelimit_default_init(&context->ratelimit);\n\n\tcontext->domain = iommu_paging_domain_alloc(&pdev->dev);\t/* op13: iommu_paging_domain_alloc #2 */\n', 'op13: iommu_paging_domain_alloc #2'),
-    # kgsl_sharedmem.c: vmap/vunmap/VM_IOREMAP need vmalloc.h
-    ('**/graphics-kernel/kgsl_sharedmem.c', '#include <linux/highmem.h>\n', '#include <linux/highmem.h>\n#include <linux/vmalloc.h>\t/* op13: vmap/vunmap/VM_IOREMAP (6.18) */\n', 'op13: vmap/vunmap/VM_IOREMAP (6.18)'),
-    # kgsl_timeline.c: 6.18 dma_fence_ops has no use_64bit_seqno
-    ('**/graphics-kernel/kgsl_timeline.c', '\t.use_64bit_seqno = true,\n', '\t/* op13: use_64bit_seqno was removed from dma_fence_ops */\n', 'use_64bit_seqno was removed from dma_fence_ops'),
-    # kgsl_timeline.c: provide the kgsl_timeline_fence_value_str() declared in its header
-    ('**/graphics-kernel/kgsl_timeline.c', 'static void timeline_get_value_str(struct dma_fence *fence,\n', 'void kgsl_timeline_fence_value_str(struct dma_fence *fence,\n', 'void kgsl_timeline_fence_value_str(struct dma_fence *fence,'),
-    # adreno_gen7_coresight.c: match const void *data callback argument
-    ('**/graphics-kernel/adreno_gen7_coresight.c', '\tchar *child_name = data;\n', '\tconst char *child_name = data;\t/* op13: data is const void * */\n', 'op13: data is const void *'),
-    # adreno_gen8_coresight.c: match const void *data callback argument
-    ('**/graphics-kernel/adreno_gen8_coresight.c', '\tchar *child_name = data;\n', '\tconst char *child_name = data;\t/* op13: data is const void * */\n', 'op13: data is const void *'),
-    # kgsl_pwrscale.h: use kernel header; governor is a separate module
-    ('**/graphics-kernel/kgsl_pwrscale.h', '#if IS_ENABLED(CONFIG_DEVFREQ_GOV_QCOM_ADRENO_TZ)\n#include <linux/soc/qcom/msm_adreno_devfreq.h>\n', '#if 1\t/* op13: external governor .ko; kernel-provided header path */\n#include <linux/soc/qcom/msm_adreno_devfreq.h>\n', 'op13: external governor .ko; kernel-provided header path'),
-    # kgsl_pwrscale.h: use inline tz init/exit stubs
-    ('**/graphics-kernel/kgsl_pwrscale.h', '#if IS_ENABLED(CONFIG_DEVFREQ_GOV_QCOM_ADRENO_TZ)\nstatic inline int msm_adreno_tz_init(void)\n', '#if 1\t/* op13: external governor .ko; inline init/exit, not exported */\nstatic inline int msm_adreno_tz_init(void)\n', 'op13: external governor .ko; inline init/exit, not exported'),
-    # kgsl_pwrscale.h: use inline gpubw init/exit stubs
-    ('**/graphics-kernel/kgsl_pwrscale.h', '#if IS_ENABLED(CONFIG_DEVFREQ_GOV_QCOM_GPUBW_MON)\nstatic inline int devfreq_gpubw_init(void)\n', '#if 1\t/* op13: external gpubw_mon.ko; inline init/exit, not exported */\nstatic inline int devfreq_gpubw_init(void)\n', 'op13: external gpubw_mon.ko; inline init/exit, not exported'),
-    # msm8750 dcvs.c: 6.18 needs of_platform.h for of_platform_populate
-    ('**/msm8750/drivers/soc/qcom/dcvs/dcvs.c', '#include <linux/of_address.h>\n', '#include <linux/of_address.h>\n#include <linux/of_platform.h>\t/* op13: of_platform_populate (6.18) */\n', 'op13: of_platform_populate (6.18)'),
-    # msm8750 memlat.c: 6.18 needs of_platform.h for of_platform_populate
-    ('**/msm8750/drivers/soc/qcom/dcvs/memlat.c', '#include <linux/of_address.h>\n', '#include <linux/of_address.h>\n#include <linux/of_platform.h>\t/* op13: of_platform_populate (6.18) */\n', 'op13: of_platform_populate (6.18)'),
 ]
 
 RL_MARK = "/* op13 fork: rate-limited (opt/vendor_fix.py) */"

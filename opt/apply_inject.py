@@ -78,7 +78,11 @@ echo "fgetpriority: $(git -C "$ROOT/src/fgetpriority" rev-parse --short HEAD) as
 CONFIG_FORK = r'''# ---- op13 fork: opt/gki.conf 开关 ----
 OP13_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 OP13_FORK_CONF=("$OP13_ROOT/opt/gki.conf")
-[ "${OP13_MEMCOMP:-0}" = 1 ] && OP13_FORK_CONF+=("$OP13_ROOT/opt/memcomp/gki.conf")
+if [ "${OP13_MEMCOMP:-0}" = 1 ]; then
+	OP13_FORK_CONF+=("$OP13_ROOT/opt/memcomp/gki.conf")
+else
+	printf -- '-e BLK_DEV_RUST_ZRAM\n' > "$O/../rzram-gki.conf"; OP13_FORK_CONF+=("$O/../rzram-gki.conf")
+fi
 _OP13_FW=3072
 [ "${OP13_PGO:-off}" = csgen ] && _OP13_FW=4096
 case "${OP13_LTO:-thin}" in

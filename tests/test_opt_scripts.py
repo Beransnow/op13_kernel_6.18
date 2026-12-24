@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+"""Frozen behavioral baseline test suite for opt/*.py (invoked under python3 -I)."""
+import os
+import pathlib
+import py_compile
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+OPT = REPO / "opt"
+
+
+def run_opt(script, *args, env=None, check=True):
+    e = os.environ.copy()
+    if env:
+        e.update(env)
+    return subprocess.run(
+        [sys.executable, "-I", str(OPT / script), *map(str, args)],
+        capture_output=True, text=True, env=e, check=check,
+    )
+
+
+def write_tree(base: pathlib.Path, files: dict[str, str]):
+    for rel, content in files.items():
+        p = base / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content.encode("utf-8"))
+
+
+def make_stub_bin(tmpdir: pathlib.Path, scripts: dict[str, str]) -> str:
+    bdir = tmpdir / "bin"
+    bdir.mkdir(exist_ok=True)
+    for name, body in scripts.items():
+        p = bdir / name
+        p.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        p.chmod(p.stat().st_mode | stat.S_IEXEC)
+    return str(bdir) + os.pathsep + os.environ.get("PATH", "")
+
+
+class TestKsuRc(unittest.TestCase):
+    def test_inject_idempotent_and_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            f = root / "kernel/runtime/ksud_integration.c"
+            f.parent.mkdir(parents=True)
+            f.write_text(
+                'const char KERNEL_SU_RC[] =\n'
+                '    "    exec u:r:" KERNEL_SU_DOMAIN ":s0 root -- " KSUD_PATH " boot-completed\\n"\n'
+                ';\n', encoding="utf-8",
+            )
+            r1 = run_opt("ksu_rc.py", root)
+            self.assertIn("keeps the HMBird manager off", r1.stdout)
+            after1 = f.read_text(encoding="utf-8")
+            self.assertIn("setprop sys.oplus.hmbird.manager.enable 0", after1)
+            r2 = run_opt("ksu_rc.py", root)
+            self.assertIn("already in KERNEL_SU_RC", r2.stdout)
+            self.assertEqual(f.read_text(encoding="utf-8"), after1)
+
+            f.write_text("no anchor here\n", encoding="utf-8")
+            r3 = run_opt("ksu_rc.py", root, check=False)
+            self.assertNotEqual(r3.returncode, 0)
+
+
+class TestThinLto(unittest.TestCase):
+    def _fixture(self, root: pathlib.Path):
+        write_tree(root, {
+            "init/Kconfig": "config RUST\n\tdepends on !DEBUG_INFO_BTF || (PAHOLE_HAS_LANG_EXCLUDE && !LTO)\n",
+            "Makefile": (
+                "# Limit inlining across translation units to reduce binary size\n"
+                "KBUILD_LDFLAGS += -mllvm -import-instr-limit=5\n"
+                "ifdef CONFIG_LTO\n"
+                "KBUILD_CFLAGS\t+= -fno-lto $(CC_FLAGS_LTO)\n"
+                "KBUILD_AFLAGS\t+= -fno-lto\n"
+                "export CC_FLAGS_LTO\n"
+                "endif\n"
+            ),
+            "kernel/Makefile": "obj-$(CONFIG_IKCONFIG) += configs.o\n",
+            "scripts/Makefile.autofdo": (
+                "ifdef CONFIG_LTO_CLANG_THIN\n"
+                "  ifdef CLANG_AUTOFDO_PROFILE\n"
+                "  KBUILD_LDFLAGS += --mllvm=-enable-fs-discriminator=true --mllvm=-improved-fs-discriminator=true -plugin-opt=thinlto\n"
+                "  endif\n"
+                "endif\n"
+            ),
+            "rust/Makefile": (
+                "$(obj)/core.o: private skip_flags = --edition=2021 -Wunreachable_pub\n"
+                "$(obj)/compiler_builtins.o: private rustc_objcopy = -w -W '__*'\n"
+                "\t\t$(CC) $(CLANG_FLAGS) $(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS)) \\\n"
+                "\t\t$(CC_FLAGS_RUST_INLINE_HELPERS) -Wno-override-module -c $(patsubst %.o,%.m.bc,$@) -o $@ \\\n"
+            ),
+            "scripts/Makefile.build": (
+                "\t\t$(CC) $(CLANG_FLAGS) $(filter-out $(CC_FLAGS_LTO),$(KBUILD_CFLAGS)) \\\n"
+                "\t\t$(CC_FLAGS_RUST_INLINE_HELPERS) -Wno-override-module -c $(patsubst %.o,%.m.bc,$@) -o $@ \\\n"
+            ),
+        })
+
+    def test_default_and_rust_lto_and_idempotency(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            self._fixture(root)
+            r1 = run_opt("thinlto.py", root, env={"OP13_RUST_LTO": "0"})
+            self.assertIn("thinlto: 4 changes", r1.stdout)
+            mk = (root / "Makefile").read_text()
+            self.assertIn("CONFIG_LTO_CLANG_THIN", mk)
+            self.assertIn("--lto-partitions=$(or $(OP13_LTO_PARTITIONS),1)", mk)
+            self.assertNotIn("cross-language C+Rust LTO", mk)
+
+            r2 = run_opt("thinlto.py", root, env={"OP13_RUST_LTO": "0"})
+            self.assertIn("thinlto: 0 changes", r2.stdout)
+
+            r3 = run_opt("thinlto.py", root, env={"OP13_RUST_LTO": "1"})
+            self.assertIn("thinlto: 3 changes", r3.stdout)
+            self.assertIn("cross-language C+Rust LTO", (root / "Makefile").read_text())
+            self.assertIn("-Clinker-plugin-lto", (root / "rust/Makefile").read_text())
+            self.assertIn("$(if $(part-of-module),", (root / "scripts/Makefile.build").read_text())
+
+            r4 = run_opt("thinlto.py", root, env={"OP13_RUST_LTO": "1"})
+            self.assertIn("thinlto: 0 changes", r4.stdout)
+
+    def test_legacy_partition_migration(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            self._fixture(root)
+            (root / "Makefile").write_text(
+                "# op13 fork: LTO link flags (opt/thinlto.py)\n"
+                "KBUILD_LDFLAGS += $(if $(KBUILD_EXTMOD),,--lto-O3 --lto-CGO3 --lto-partitions=$(or $(OP13_LTO_PARTITIONS),4)) "
+                "-mllvm -partial-unrolling-threshold=16 -mllvm -enable-ext-tsp-block-placement=1\n"
+            )
+            run_opt("thinlto.py", root, env={"OP13_RUST_LTO": "0"})
+            mk = (root / "Makefile").read_text()
+            self.assertIn("--lto-partitions=$(or $(OP13_LTO_PARTITIONS),1)", mk)
+            self.assertIn("-mllvm -enable-load-pre -mllvm -enable-constraint-elimination", mk)
+
+
+class TestSocFix(unittest.TestCase):
+    def _fixture(self, root: pathlib.Path, v1_legacy=False):
+        v1 = ""
+        if v1_legacy:
+            v1 = (
+                "/* op13 fork: chaos-soc dcvs proactive DDR/LLCC boost (opt/soc_fix.py) */\n"
+                "static void old(void) {\n"
+                "\t\tmod_delayed_work(system_wq, &chaos_dcvs_decay_work, msecs_to_jiffies(45));\n\t}\n\tmutex_unlock(&chaos_dcvs_lock);\n}\n"
+            )
+        write_tree(root, {
+            "drivers/soc/qcom/dcvs/dcvs.c": (
+                "#include <soc/qcom/dcvs.h>\n"
+                "static struct qcom_dcvs_data\t*dcvs_data;\n"
+                + v1 +
+                "int init(void) {\n\tdcvs_data->inited = true;\n\treturn 0;\n}\n"
+            ),
+            "drivers/clk/qcom/gdsc.c": "\tif (sc->flags & ALWAYS_ON)\n\t\tsc->pd.flags |= GENPD_FLAG_ALWAYS_ON;\n",
+            "drivers/remoteproc/qcom_q6v5_pas.c": (
+                "\t\tif (!node) {\n"
+                "\t\t\tdev_err(adsp->dev, \"missing shareable memory-region %d\\n\", offset);\n"
+                "\t\t\treturn -EINVAL;\n"
+                "\t\t}\n\n"
+                "\t\tret = of_address_to_resource(node, 0, &r);\n"
+                "\tfor (offset = 0; offset < adsp->region_assign_count; ++offset) {\n"
+                "\t\tperm.vmid = QCOM_SCM_VMID_HLOS;\n"
+            ),
+            "drivers/input/misc/qcom-hv-haptics.c": (
+                "#ifdef OPLUS_FEATURE_CHG_BASIC\n#undef dev_dbg\n#define dev_dbg dev_err\n#endif\n"
+                "\t\tdev_err(chip->dev, \"aac fill time %d\\n\", fill);\n"
+            ),
+        })
+
+    def test_apply_idempotent_and_v1_upgrade(self):
+        for legacy in (False, True):
+            with tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td)
+                self._fixture(root, v1_legacy=legacy)
+                r1 = run_opt("soc_fix.py", root)
+                self.assertIn("soc_fix: 8 edits applied", r1.stdout)
+                dcvs = (root / "drivers/soc/qcom/dcvs/dcvs.c").read_text()
+                self.assertIn("chaos-soc dcvs v2", dcvs)
+                self.assertNotIn("proactive DDR/LLCC boost", dcvs)
+                self.assertIn("WRITE_ONCE(chaos_dcvs_kick_fn, chaos_dcvs_apply_boost);", dcvs)
+                self.assertIn("GENPD_FLAG_NO_STAY_ON", (root / "drivers/clk/qcom/gdsc.c").read_text())
+                self.assertIn("of_device_is_available(node)", (root / "drivers/remoteproc/qcom_q6v5_pas.c").read_text())
+                self.assertIn("dev_dbg(chip->dev,", (root / "drivers/input/misc/qcom-hv-haptics.c").read_text())
+
+                r2 = run_opt("soc_fix.py", root)
+                self.assertIn("soc_fix: 0 edits applied", r2.stdout)
+
+
+class TestWaltChaosGate(unittest.TestCase):
+    def test_walt_crlf_and_penalty(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            walt = root / "walt"
+            write_tree(walt, {
+                "input-boost.c": (
+                    "\tif (sched_boost_active) {\r\n\t\tsched_set_boost(0);\r\n\t\tsched_boost_active = false;\r\n\t}\r\n\r\n"
+                    "\t/* Set the input_boost_min for all CPUs in the system */\r\n"
+                    "static void inputboost_input_event(struct input_handle *handle,\r\n"
+                    "\t\tunsigned int type, unsigned int code, int value)\r\n{\r\n\tu64 now;\r\n\tint cpu;\r\n\tint enabled = 0;\r\n\r\n"
+                    "\tfor_each_possible_cpu(cpu) {\r\n"
+                ),
+                "walt_lb.c": (
+                    "void walt_lb_tick(struct rq *rq)\n{\n"
+                    "\tint prev_cpu = rq->cpu, new_cpu, ret, storage_balance = false;\n"
+                    "\tstruct task_struct *p = rq->curr;\n\tunsigned long flags;\n"
+                    "\tstruct walt_rq *prev_wrq = &per_cpu(walt_rq, cpu_of(rq));\n"
+                    "\tstruct walt_task_struct *wts = (struct walt_task_struct *)android_task_vendor_data(p);\n\n"
+                    "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_FRAME_BOOST)\n\tbool need_up_migrate = false;\n#endif\n"
+                    "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_LOADBALANCE)\n"
+                    "\tif (__oplus_newidle_balance(NULL, this_rq, rf, pulled_task, done))\n\t\treturn;\n#endif\n"
+                    "\tif (unlikely(walt_disabled))\n\t\treturn;\n"
+                ),
+                "walt.c": (
+                    "static void walt_do_sched_yield(void *unused, struct rq *rq)\n{\n"
+                    "\tstruct task_struct *curr = rq->curr;\n"
+                    "\tstruct walt_task_struct *wts = (struct walt_task_struct *)android_task_vendor_data(curr);\n\n"
+                    "\tif (unlikely(walt_disabled))\n\t\treturn;\n"
+                    "\tif (!wrq->window_start || wts->mark_start == wallclock)\n\t\treturn;\n\n"
+                    "\tif (unlikely(!raw_spin_is_locked(&rq->__lock))) {\n"
+                ),
+                "core_ctl.c": (
+                    "void sbt_ctl_check(u32 wakeup_ctr_sum)\n{\n\tstatic int prev_is_sbt_windows;\n"
+                    "\tnow_is_sbt = core_ctl_is_sbt(prev_is_sbt_windows, wakeup_ctr_sum);\n\tcpumask_t local_cpus;\n"
+                ),
+            })
+            r1 = run_opt("walt_chaos_gate.py", walt)
+            self.assertIn("walt: 7 fixes applied", r1.stdout)
+            ib_bytes = (walt / "input-boost.c").read_bytes()
+            self.assertIn(b"\r\n\tif (scx_enabled())\r\n", ib_bytes)
+            r2 = run_opt("walt_chaos_gate.py", walt)
+            self.assertIn("walt: 0 fixes applied", r2.stdout)
+
+            pen = root / "penalty"
+            write_tree(pen, {
+                "penalty.c": "#include <linux/sched.h>\n\tstruct\ttask_struct *p = current;\n\tframe_time_ns_ = atomic64_read(&frame_time_ns);\n",
+            })
+            rp1 = run_opt("walt_chaos_gate.py", "--penalty", pen)
+            self.assertIn("penalty: 2 fixes applied", rp1.stdout)
+            rp2 = run_opt("walt_chaos_gate.py", "--penalty", pen)
+            self.assertIn("penalty: 0 fixes applied", rp2.stdout)
+
+            bad = run_opt("walt_chaos_gate.py", check=False)
+            self.assertNotEqual(bad.returncode, 0)
+
+
+class TestCommonFix(unittest.TestCase):
+    def _fixture(self, root: pathlib.Path):
+        write_tree(root, {
+            "arch/arm64/kernel/cpufeature.c": "\t\tMIDR_ALL_VERSIONS(MIDR_AMPERE1A),\n\t\t{}\n\t};\n\n\t/* Does our cpu guarantee to never raise TLB conflict aborts? */\n",
+            "mm/Makefile": "# op13 perf: -O3 (tools/perf_tune.py)\n",
+            "mm/memcomp.c": "/* memcomp */\n",
+            "arch/arm64/mm/Makefile": "# op13 perf: -O3 (tools/perf_tune.py)\n",
+            "fs/file_table.c": (
+                "\t\t.freeptr_offset = offsetof(struct file, f_freeptr),\n\t};\n\n"
+                '\tfilp_cachep = kmem_cache_create("filp", sizeof(struct file), &args,\n'
+                "\t\t\t\tSLAB_HWCACHE_ALIGN | SLAB_PANIC |\n\t\t\t\tSLAB_ACCOUNT | SLAB_TYPESAFE_BY_RCU);\n\n"
+                "\targs.freeptr_offset = offsetof(struct backing_file, bf_freeptr);\n"
+            ),
+            "fs/dcache.c": "\tdentry_cache = KMEM_CACHE_USERCOPY(dentry,\n\t\tSLAB_RECLAIM_ACCOUNT|SLAB_PANIC|SLAB_ACCOUNT,\n\t\td_shortname.string);\n",
+            "net/core/skbuff.c": (
+                '\tnet_hotdata.skbuff_cache = kmem_cache_create_usercopy("skbuff_head_cache",\n'
+                "\t\t\t\t\t      sizeof(struct sk_buff),\n\t\t\t\t\t      0,\n"
+                "\t\t\t\t\t      SLAB_HWCACHE_ALIGN|SLAB_PANIC|\n\t\t\t\t\t\tFLAG_SKB_NO_MERGE,\n"
+                "\t\t\t\t\t      offsetof(struct sk_buff, cb),\n\t\t\t\t\t      sizeof_field(struct sk_buff, cb),\n"
+                "\t\t\t\t\t      NULL);\n"
+            ),
+            "mm/rmap.c": (
+                "\tanon_vma_cachep = kmem_cache_create(\"anon_vma\", sizeof(struct anon_vma),\n"
+                "\t\t\t0, SLAB_TYPESAFE_BY_RCU|SLAB_PANIC|SLAB_ACCOUNT,\n\t\t\tanon_vma_ctor);\n"
+                "\tanon_vma_chain_cachep = KMEM_CACHE(anon_vma_chain,\n\t\t\tSLAB_PANIC|SLAB_ACCOUNT);\n"
+            ),
+            "mm/zsmalloc.c": (
+                "static int create_cache(struct zs_pool *pool)\n{\n\tchar *name;\n\n"
+                "\tname = kasprintf(GFP_KERNEL, \"zs_handle-%s\", pool->name);\n\tif (!name)\n\t\treturn -ENOMEM;\n"
+                "\tpool->handle_cachep = kmem_cache_create(name, ZS_HANDLE_SIZE,\n\t\t\t\t\t\t0, 0, NULL);\n"
+            ),
+            "security/security.c": (
+                "\t/*\n\t * Create any kmem_caches needed for blobs\n\t */\n\tif (blob_sizes.lbs_file)\n"
+                "\t\tlsm_file_cache = kmem_cache_create(\"lsm_file_cache\",\n\t\t\t\t\t\t   blob_sizes.lbs_file, 0,\n\t\t\t\t\t\t   SLAB_PANIC, NULL);\n"
+            ),
+            "mm/vmalloc.c": (
+                "void __init vmalloc_init(void)\n{\n\tstruct shrinker *vmap_node_shrinker;\n\tstruct vmap_area *va;\n"
+                "\tstruct vmap_node *vn;\n\tstruct vm_struct *tmp;\n\tint i;\n\n"
+                "\t/*\n\t * Create the cache for vmap_area objects.\n\t */\n\tvmap_area_cachep = KMEM_CACHE(vmap_area, SLAB_PANIC);\n"
+                "static int __init set_nohugevmalloc(char *str)\n{\n\tvmap_allow_huge = false;\n\treturn 0;\n}\n"
+                "early_param(\"nohugevmalloc\", set_nohugevmalloc);\n"
+            ),
+            "kernel/pid.c": (
+                "void __init pid_idr_init(void)\n{\n\t/* Verify no one has done anything silly: */\n"
+                "\tBUILD_BUG_ON(PID_MAX_LIMIT >= PIDNS_ADDING);\n\n"
+                "\t/* bump default and minimum pid_max based on number of cpus */\n"
+                "\tinit_pid_ns.pid_max = min(pid_max_max, max_t(int, init_pid_ns.pid_max,\n"
+                "\t\t\t\t  PIDS_PER_CPU_DEFAULT * num_possible_cpus()));\n"
+                "\tpid_max_min = max_t(int, pid_max_min,\n\t\t\t\tPIDS_PER_CPU_MIN * num_possible_cpus());\n"
+                "\tpr_info(\"pid_max: default: %u minimum: %u\\n\", init_pid_ns.pid_max, pid_max_min);\n\n"
+                "\tidr_init(&init_pid_ns.idr);\n\n"
+                "\tinit_pid_ns.pid_cachep = kmem_cache_create(\"pid\",\n\t\t\tstruct_size_t(struct pid, numbers, 1),\n"
+                "\t\t\t__alignof__(struct pid),\n\t\t\tSLAB_HWCACHE_ALIGN | SLAB_PANIC | SLAB_ACCOUNT,\n\t\t\tNULL);\n"
+            ),
+            "lib/radix-tree.c": (
+                "\tint ret;\n\n\tBUILD_BUG_ON(RADIX_TREE_MAX_TAGS + __GFP_BITS_SHIFT > 32);\n"
+                "\tBUILD_BUG_ON(ROOT_IS_IDR & ~GFP_ZONEMASK);\n\tBUILD_BUG_ON(XA_CHUNK_SIZE > 255);\n"
+                "\tradix_tree_node_cachep = kmem_cache_create(\"radix_tree_node\",\n"
+                "\t\t\tsizeof(struct radix_tree_node), 0,\n\t\t\tSLAB_PANIC | SLAB_RECLAIM_ACCOUNT,\n\t\t\tradix_tree_node_ctor);\n"
+            ),
+            "lib/stackdepot.c": (
+                "static int __init disable_stack_depot(char *str)\n{\n\treturn kstrtobool(str, &stack_depot_disabled);\n}\n"
+                "early_param(\"stack_depot_disable\", disable_stack_depot);\n"
+            ),
+            "include/asm-generic/vmlinux.lds.h": "\t\tTEXT_UNLIKELY\t\t\t\t\t\t\\\n\t\t. = ALIGN(PAGE_SIZE);\t\t\t\t\t\\\n\t\tTEXT_HOT\t\t\t\t\t\t\\\n",
+            "drivers/android/binder.c": (
+                "static __printf(2, 3) void binder_debug(int mask, const char *format, ...)\n{\n"
+                "\tstruct va_format vaf;\n\tva_list args;\n\n\tif (binder_debug_mask & mask) {\n"
+                "\t\tva_start(args, format);\n\t\tvaf.va = &args;\n\t\tvaf.fmt = format;\n"
+                "\t\tpr_info_ratelimited(\"%pV\", &vaf);\n\t\tva_end(args);\n\t}\n}\n"
+            ),
+            "drivers/android/binder_alloc.c": (
+                "#define binder_alloc_debug(mask, x...) \\\n\tdo { \\\n\t\tif (binder_alloc_debug_mask & mask) \\\n"
+                "\t\t\tpr_info_ratelimited(x); \\\n\t} while (0)\n"
+            ),
+            "Makefile": "KBUILD_RUSTFLAGS += \\\n\t\t    -Zomit-crate-disambiguators=y \\\n\t\t    -Zomit-impl-disambiguators=y \\\n\t\t    -Cpanic=abort\n",
+            "arch/arm64/Makefile": (
+                "ifeq ($(call rustc-min-version, 108500),y)\n"
+                "KBUILD_RUSTFLAGS += --target=aarch64-unknown-none-softfloat\nelse\n"
+                "KBUILD_RUSTFLAGS += --target=aarch64-unknown-none -Ctarget-feature=\"-neon\"\nendif\n"
+            ),
+            "drivers/android/binder/Makefile": "obj-y += rust_binder_main.o\n",
+            "rust/Makefile": "obj-y += kernel.o\n",
+        })
+
+    def test_all_edits_and_idempotency(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            self._fixture(root)
+            r1 = run_opt("common_fix.py", root)
+            self.assertIn("common_fix: 21 changes", r1.stdout)
+            self.assertIn("CFLAGS_memcomp.o += -O3 -mno-global-merge", (root / "mm/Makefile").read_text())
+            self.assertNotIn("-Zomit-crate-disambiguators=y", (root / "Makefile").read_text())
+            self.assertIn("-Ctarget-cpu=oryon-1", (root / "arch/arm64/Makefile").read_text())
+            self.assertIn("ALIGN(SZ_2M)", (root / "include/asm-generic/vmlinux.lds.h").read_text())
+            r2 = run_opt("common_fix.py", root)
+            self.assertIn("common_fix: 0 changes", r2.stdout)
+
+
+class TestVendorFix(unittest.TestCase):
+    def _fixture(self, root: pathlib.Path):
+        write_tree(root, {
+            "vendor/qcom/opensource/graphics-kernel/governor_msm_adreno_tz.c": (
+                "#include \"msm_adreno_devfreq.h\"\n"
+                "\tif ((stats->total_time == 0) ||\n\t\t(priv->bin.total_time < FLOOR) ||\n"
+                "\t\t(unsigned int) priv->bin.busy_time < MIN_BUSY) {\n\t\treturn 0;\n\t}\n"
+                "\tif (val) {\n\t\tlevel += val;\n\t\tlevel = max(level, 0);\n\t\tlevel = min_t(int, level, devfreq->profile->max_state - 1);\n\t}\n"
+            ),
+            "vendor/oplus/kernel/synchronize/sched_assist_locking.c": (
+                "#include <trace/hooks/sched.h>\n"
+                "static void update_locking_time(unsigned long time, bool in_cs)\n{\n\tstruct oplus_task_struct *ots;\n"
+            ),
+            "vendor/oplus/kernel/mm/mm_osvelte/lowmem-dbg.c": (
+                "static int iter_ashmem(const void *p, struct file *file, unsigned fd)\n{\n"
+                "\tstruct files_acct *acct = (struct files_acct*)p;\n\tstruct ashmem_area *asma;\n\n"
+                "\tif (!file || !file->private_data || !is_ashmem_file(file))\n\t\treturn 0;\n\n"
+                "\tasma = file->private_data;\n\tif (!asma->size || !asma->file)\n\t\treturn 0;\n\n"
+                "\tif (acct->show) {\n\t\tosvelte_info(\"inode: %8ld sz: %8zu name: %s\",\n"
+                "\t\t\t     file_inode(asma->file)->i_ino, asma->size / SZ_1K,\n"
+                "\t\t\t     asma->name[ASHMEM_NAME_PREFIX_LEN] != '\\0' ?\n"
+                "\t\t\t     asma->name + ASHMEM_NAME_PREFIX_LEN : ASHMEM_NAME_DEF);\n\t\treturn 0;\n\t}\n\n"
+                "\tacct->sz += asma->size;\n\treturn 0;\n}\n"
+            ),
+            "vendor/oplus/kernel/mm/mm_osvelte/proc-memstat.c": (
+                "#ifdef CONFIG_ASHMEM\n\tif (is_ashmem_file(file)) {\n\t\tstruct ashmem_area *ashmem_data = file->private_data;\n\n"
+                "\t\tif (ashmem_data->file && ashmem_data->size)\n\t\t\tms->ashmem += SIZE_TO_PAGES(ashmem_data->size);\n\t\treturn 0;\n\t}\n#endif /* CONFIG_ASHMEM */\n"
+            ),
+            "vendor/oplus/kernel/cpu/cpufreq_bouncing/cpufreq_bouncing.c": (
+                "#include <linux/cpufreq_bouncing.h>\n"
+                "\tif (unlikely(!cb))\n\t\treturn;\n\n\t/* check isolated status */\n"
+                "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_CEILING_FREE)\n\tif (atomic_read(&is_cb_ceiling_free))\n"
+                "\t\ttarget = FREQ_QOS_MAX_DEFAULT_VALUE;\n#endif\n\n\tif (freq_qos_update_request(&cb->qos_req, target) < 0)\n"
+                "static int __init cb_init(void)\n{\n\tint ret = 0;\n\n\tinit_complete = false;\n"
+                "\tret = cpufreq_register_notifier(&cpufreq_bouncing_register_notifier,\n\t\t\t\t\tCPUFREQ_POLICY_NOTIFIER);\n"
+                "\tif (ret) {\n\t\tpr_info(\"cpufreq_bouncing register failed!\\n\");\n\t\treturn -EINVAL;\n\t}\n"
+                "\tpr_info(\"cpufreq bouncing init\\n\");\n\n\treturn 0;\n}\n\n"
+                "static void __exit cb_exit(void)\n{\n\tinit_complete = false;\n"
+                "\tcpufreq_unregister_notifier(&cpufreq_bouncing_register_notifier,\n\t\t\t\t\tCPUFREQ_POLICY_NOTIFIER);\n"
+                "\tpr_info(\"cpufreq bouncing exit\\n\");\n}\n"
+            ),
+            "vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c": (
+                "\tint sf_freq_gpu = 0, sf_freq_nongpu = 0, sf_migr_gpu = 0, sf_migr_nongpu = 0;\n\n"
+                "\tif (!__frame_boost_enabled())\n\t\treturn false;\n\n#if IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_CFBT)\n"
+                "\trcu_read_lock();\n\tif (need_update_prev_freq) {\n\t\trq = cpu_rq(prev_cpu);\n"
+                "\t\tif (fbg_hook.update_freq)\n\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
+                "\t\telse\n\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n\t}\n\n"
+                "\tif (need_update_next_freq) {\n\t\trq = cpu_rq(next_cpu);\n"
+                "\t\tif (fbg_hook.update_freq)\n\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n"
+                "\t\telse\n\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_DEF_FRAMEBOOST);\n\t}\n\trcu_read_unlock();\n"
+                "\tif (need_update) {\n\t\trq = task_rq(tsk);\n\t\tif (fbg_hook.update_freq)\n"
+                "\t\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_SF_FRAMEBOOST);\n\t\telse\n"
+                "\t\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_SF_FRAMEBOOST);\n\t}\n"
+                "\traw_spin_unlock_irqrestore(&grp->lock, flags);\n\n\trq = task_rq(tsk);\n"
+                "\tif (fbg_hook.update_freq)\n\t\tfbg_hook.update_freq(rq, SCHED_CPUFREQ_IMS_FRAMEBOOST);\n"
+                "\telse\n\t\tcpufreq_update_util_wrap(rq, SCHED_CPUFREQ_IMS_FRAMEBOOST);\n"
+                "\tif (unlikely(fbg_hook.update_freq == NULL))\n\t\treturn;\n\n\tif (fbg_is_ed_task(next, fbg_wall_clock)) {\n"
+                "int frame_group_init(void)\n{\n\tif (!build_clusters()) {\n\t\tret = -1;\n"
+                "\t\tofb_err(\"failed to build sched cluster\\n\");\n\t\tgoto out;\n\t}\n}\n"
+            ),
+            "vendor/oplus/kernel/cpu/sched/frame_boost/cfbt_boost.c": (
+                "inline void notify_update_freq(void)\n{\n\tstruct oplus_sched_cluster *cluster;\n\tint cpu;\n"
+                "\tstruct rq *rq = NULL;\n\n\trcu_read_lock();\n"
+                "bool cfbt_select_task_rq(struct task_struct *p, int *target_cpu)\n{\n\tstruct oplus_task_struct *ots;\n"
+                "\tint orig_cls_id = -1;\n\tint cpu;\n\tstruct oplus_sched_cluster *cluster;\n\tstruct rq *rq;\n\n\tif (!is_cfbt_enabled())\n"
+            ),
+            "vendor/oplus/kernel/cpu/sched/sched_assist/sa_balance.c": (
+                "bool __oplus_tick_balance(void *data, struct rq *rq)\n{\n\tif (unlikely(!lb_enable))\n\t\treturn false;\n"
+                "\tif (unlikely(!lb_enable))\n\t\treturn false;\n\t/*\n\t * Do not pull tasks towards unavailable cpus.\n"
+            ),
+            "vendor/oplus/kernel/cpu/sched/sched_assist/sa_fair.c": (
+                "\tif (unlikely(!global_sched_assist_enabled))\n\t\treturn;\n\n\tspin_lock_irqsave(orq->ux_list_lock, irqflag);\n"
+                "\t/* this cpu is running in this function, no rcu primitives needed*/\n\tcurr = rq->curr;\n"
+                "void android_rvh_can_migrate_task_handler(void *unused, struct task_struct *p, int dst_cpu, int *can_migrate)\n{\n"
+                "\tif (should_ux_task_skip_cpu(p, dst_cpu))\n"
+            ),
+            "vendor/oplus/kernel/cpu/sched/sched_assist/sched_assist.c": (
+                "#include \"sa_common.h\"\n\tux_debug(\"sched assist init succeed!\\n\");\n\treturn 0;\n"
+            ),
+            "vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h": (
+                "#else\nstatic inline void hdd_wiphy_lock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+                "{\n\twiphy_lock(wiphy);\n}\n\n"
+                "static inline void hdd_wiphy_unlock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+                "{\n\twiphy_unlock(wiphy);\n}\n#endif\n"
+            ),
+            "vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c": (
+                "\t\tgsi_dump_ch_info(chan_hdl);\n\t\tGSI_ASSERT();\n\t}\n\n\tGSIDBG(\"GSI Channel=%lu Start success\\n\", chan_hdl);\n"
+            ),
+            "vendor/oplus/kernel/charger/v2/charger_ic/oplus_hal_adsp.c": (
+                "#define MODEL_DEBUG_BOARD\t\"Debug_Board\"\nstatic void handle_message(struct battery_chg_dev *bcdev, void *data,\n"
+                "\tcase BC_USB_STATUS_GET:\n\t\tpst = &bcdev->psy_list[PSY_TYPE_USB];\n"
+                "\t\tif (validate_message(bcdev, resp_msg, len) &&\n\t\t    resp_msg->property_id < pst->prop_count) {\n"
+                "\t\t\tpst->prop[resp_msg->property_id] = resp_msg->value;\n"
+                "\tcase OPLUS_OPCODE_GET_REQ:\n\t\tpst = &bcdev->oplus_psy;\n"
+                "\t\tif (validate_message(bcdev, resp_msg, len) &&\n\t\t    resp_msg->property_id < pst->prop_count) {\n"
+                "\t\t\tpst->prop[resp_msg->property_id] = resp_msg->value;\n"
+            ),
+            "vendor/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c": (
+                "pr_err(\"%s: invalid scenario\\n\", __func__);\n"
+            ),
+        })
+
+    def test_all_fixes_only_if_present_and_idempotency(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            self._fixture(root)
+            r_only = run_opt("vendor_fix.py", "--only", "smcinvoke", root)
+            self.assertIn("vendor_fix: 1 fixes applied", r_only.stdout)
+            r1 = run_opt("vendor_fix.py", root)
+            self.assertIn("vendor_fix: 32 fixes applied", r1.stdout)
+            r2 = run_opt("vendor_fix.py", root)
+            self.assertIn("vendor_fix: 0 fixes applied", r2.stdout)
+
+        with tempfile.TemporaryDirectory() as empty:
+            r_ifp = run_opt("vendor_fix.py", "--if-present", "--only", "smcinvoke", empty)
+            self.assertIn("vendor_fix: 0 fixes applied", r_ifp.stdout)
+            r_miss = run_opt("vendor_fix.py", "--only", "smcinvoke", empty, check=False)
+            self.assertNotEqual(r_miss.returncode, 0)
+            r_bad = run_opt("vendor_fix.py", "--bogus", empty, check=False)
+            self.assertNotEqual(r_bad.returncode, 0)
+
+
+class TestPgo(unittest.TestCase):
+    def _fixture(self, root: pathlib.Path):
+        write_tree(root, {
+            "Makefile": (
+                "KBUILD_CFLAGS += -O2\n\n"
+                "# op13 fork: PGO csgen (opt/pgo.py)\n"
+                "ifndef KBUILD_EXTMOD\n"
+                "KBUILD_LDFLAGS += --lto-cs-profile-generate\n"
+                "endif\n"
+            ),
+            "scripts/Makefile.pgo": "CFLAGS_PGO_CLANG := -fprofile-generate\n",
+            "kernel/pgo/pgo.h": "#define PGO_RAW_VERSION_IR\t(PGO_RAW_VERSION | (1ULL << 56))\n",
+            "kernel/pgo/Makefile": "PGO_PROFILE := n\n\nobj-y += instrument.o\n",
+            "arch/arm64/kvm/hyp/nvhe/Makefile": "# Clang PGO: EL2 execution environment\nPGO_PROFILE := n\n",
+            "arch/arm64/kvm/hyp/vhe/Makefile": "# Clang PGO: EL2 execution environment\nPGO_PROFILE := n\n",
+            "arch/arm64/kernel/Makefile": "PGO_PROFILE_head.o := n\nPGO_PROFILE_idreg-override.o := n\nPGO_PROFILE_kaslr.o := n\n",
+            "arch/arm64/mm/Makefile": "# Clang PGO: KASAN init runs too early\nPGO_PROFILE_kasan_init.o := n\n",
+            "scripts/Makefile.vmlinux_o": "vmlinux-o-ld-args-$(CONFIG_BUILTIN_MODULE_RANGES)\t+= -Map=$@.map\n",
+        })
+
+    def test_off_csgen_and_use_modes(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            root = tmp / "common"
+            prof = tmp / "kernel.profdata"
+            prof.write_text("dummy-profdata\n")
+            path_env = make_stub_bin(tmp, {
+                "clang": "exit 0\n",
+                "ld.lld": 'if [ "$1" = "--help" ]; then echo "--call-graph-profile-sort"; fi; exit 0\n',
+                "llvm-profdata": 'echo "Total functions: 42"; exit 0\n',
+            })
+
+            self._fixture(root)
+            r_off = run_opt("pgo.py", root, env={"OP13_PGO": "off"})
+            self.assertIn("nothing to do", r_off.stdout)
+
+            r_cs = run_opt("pgo.py", root, env={"OP13_PGO": "csgen", "OP13_PGO_PROFILE": str(prof), "PATH": path_env})
+            self.assertIn("removed legacy top-level Makefile csgen LDFLAGS block", r_cs.stdout)
+            self.assertIn("(1ULL << 57)", (root / "kernel/pgo/pgo.h").read_text())
+            self.assertIn("--lto-cs-profile-generate", (root / "scripts/Makefile.vmlinux_o").read_text())
+            self.assertNotIn("PGO csgen", (root / "Makefile").read_text())
+            # idempotent csgen
+            r_cs2 = run_opt("pgo.py", root, env={"OP13_PGO": "csgen", "OP13_PGO_PROFILE": str(prof), "PATH": path_env})
+            self.assertIn("already carries CS-PGO flags", r_cs2.stdout)
+
+            # use mode (fresh tree)
+            root2 = tmp / "common2"
+            self._fixture(root2)
+            r_use = run_opt("pgo.py", root2, env={
+                "OP13_PGO": "use", "OP13_PGO_PROFILE": str(prof),
+                "OP13_PGO_DISABLE_VP": "1", "PATH": path_env,
+            })
+            self.assertIn("value profiling disabled", r_use.stdout)
+            self.assertIn("CS-PGO LTO profile enabled", r_use.stdout)
+            self.assertIn("-fsplit-machine-functions", (root2 / "Makefile").read_text())
+            self.assertIn("--lto-cs-profile-file=" + str(prof), (root2 / "scripts/Makefile.vmlinux_o").read_text())
+            r_use2 = run_opt("pgo.py", root2, env={"OP13_PGO": "use", "OP13_PGO_PROFILE": str(prof), "PATH": path_env})
+            self.assertIn("already carries the profile-use flags", r_use2.stdout)
+
+
+class TestPins(unittest.TestCase):
+    def test_upstream_and_follow_with_stub_git(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            root = tmp / "repo"
+            shutil.copytree(REPO / "scripts", root / "scripts")
+            (root / "opt").mkdir()
+            shutil.copy2(OPT / "pins.conf", root / "opt/pins.conf")
+            summary = tmp / "summary.md"
+
+            r_up = run_opt("pins.py", "--mode", "upstream", root, env={"GITHUB_STEP_SUMMARY": str(summary)})
+            self.assertIn("pins: mode upstream:", r_up.stdout)
+            self.assertIn("0 past upstream's pin", r_up.stdout)
+            self.assertTrue((root / "src/pins.lock").is_file())
+            self.assertIn("pins=upstream", summary.read_text(encoding="utf-8"))
+
+            # follow mode with deterministic stub git returning a known SHA for ls-remote
+            fake_sha = "1" * 40
+            path_env = make_stub_bin(tmp, {
+                "git": (
+                    'if [ "$1" = "ls-remote" ]; then\n'
+                    '  ref="$3"\n'
+                    '  case "$ref" in\n'
+                    '    refs/tags/*) echo "' + fake_sha + '\trefs/tags/v99.0" ;;\n'
+                    '    *) echo "' + fake_sha + '\t$ref" ;;\n'
+                    '  esac\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'exit 1\n'
+                ),
+            })
+            r_fl = run_opt("pins.py", "--mode", "follow", root, env={"PATH": path_env})
+            self.assertIn("pins: mode follow:", r_fl.stdout)
+            self.assertIn(fake_sha, (root / "scripts/fetch.sh").read_text(encoding="utf-8"))
+
+
+class TestApplyInjectAndFastRelink(unittest.TestCase):
+    def _stage_repo(self, dst: pathlib.Path):
+        for d in ("scripts", "tools", "opt"):
+            shutil.copytree(REPO / d, dst / d, ignore=shutil.ignore_patterns("chaos", "chaos_xray", "io_prefetch", "scx_oryon", "memcomp", "patches"))
+        # keep memcomp/gki.conf and mods-drop.txt if present
+        for rel in ("opt/memcomp/mods-drop.txt", "opt/pgo/mods-drop.txt"):
+            if (REPO / rel).is_file():
+                (dst / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO / rel, dst / rel)
+        write_tree(dst, {
+            "src/common/usr/Makefile": "obj-$(CONFIG_BLK_DEV_INITRD) := initramfs_data.o\n",
+            "src/common/scripts/link-vmlinux.sh": '\tobjs="${objs} init/version-timestamp.o"\n',
+            "src/common/scripts/Makefile.vmlinux": (
+                "vmlinux.unstripped: scripts/link-vmlinux.sh vmlinux.o .vmlinux.export.o $(KBUILD_LDS) FORCE\n"
+                "\t+$(call if_changed_dep,link_vmlinux)\n"
+            ),
+            "out/gki/include/generated/utsversion.h": '#define UTS_VERSION "#1 SMP PREEMPT Mon Jan 12 03:04:05 UTC 2026"\n',
+        })
+
+    def test_fetch_only_full_apply_idempotency_and_syntax(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "repo"
+            self._stage_repo(root)
+
+            r_fo = run_opt("apply_inject.py", "--fetch-only", root)
+            self.assertIn("src/fgetpriority", r_fo.stdout)
+            self.assertIn("src/fgetpriority|", (root / "scripts/fetch.sh").read_text())
+
+            r1 = run_opt("apply_inject.py", root, env={"KBUILD_BUILD_TIMESTAMP": ""})
+            self.assertIn("[opt] apply_inject 完成", r1.stdout)
+            self.assertEqual((root / "out/.build_timestamp").read_text().strip(), "Mon Jan 12 03:04:05 UTC 2026")
+
+            # Verify every patched shell script parses cleanly with bash -n and perf_tune.py compiles
+            for sh in (
+                "scripts/fetch.sh", "scripts/env.sh", "tools/config_gki.sh",
+                "scripts/build_gki.sh", "tools/prep_common.sh", "scripts/build_vendor.sh",
+                "scripts/build_tp.sh", "scripts/build_soc.sh", "scripts/build_walt.sh",
+                "scripts/build_bootimg.sh",
+            ):
+                chk = subprocess.run(["bash", "-n", str(root / sh)], capture_output=True, text=True)
+                self.assertEqual(chk.returncode, 0, f"bash -n failed for {sh}: {chk.stderr}")
+            py_compile.compile(str(root / "tools/perf_tune.py"), doraise=True)
+
+            # Snapshot after pass 1 and verify pass 2 is strictly idempotent byte-for-byte
+            tracked = [
+                "scripts/fetch.sh", "scripts/env.sh", "tools/config_gki.sh",
+                "scripts/build_gki.sh", "tools/prep_common.sh", "tools/perf_tune.py",
+                "scripts/build_vendor.sh", "scripts/build_tp.sh", "scripts/build_soc.sh",
+                "scripts/build_walt.sh", "scripts/build_bootimg.sh",
+                "src/common/usr/Makefile", "src/common/scripts/link-vmlinux.sh",
+                "src/common/scripts/Makefile.vmlinux",
+            ]
+            snap1 = {rel: (root / rel).read_bytes() for rel in tracked}
+            run_opt("apply_inject.py", root)
+            for rel in tracked:
+                self.assertEqual((root / rel).read_bytes(), snap1[rel], f"not idempotent: {rel}")
+
+
+if __name__ == "__main__":
+    unittest.main()

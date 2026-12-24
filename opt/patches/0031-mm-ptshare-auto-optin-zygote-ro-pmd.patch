@@ -179,7 +179,7 @@ index 4db5152..2e7b8e9 100644
  static struct lock_class_key ptshare_mmap_lock_key;
  
 +/* 0=off, 1=Zygote/USAP RO >=2MB auto-opt-in, 2=all CAP_SYS_ADMIN creators */
-+int sysctl_ptshare_auto __read_mostly = 1;
++int sysctl_ptshare_auto __read_mostly = 0;
 +static atomic_long_t ptshare_auto_vmas_cnt = ATOMIC_LONG_INIT(0);
 +
 +void ptshare_auto_account(void)

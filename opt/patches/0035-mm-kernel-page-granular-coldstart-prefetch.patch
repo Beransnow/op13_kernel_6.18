@@ -44,7 +44,7 @@ new file mode 100644
 index 0000000..a50f681
 --- /dev/null
 +++ b/mm/coldstart_prefetch.c
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,340 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* Page-granular cold-start fault recorder and async 64KB ContPTE prefetch engine. */
 +#include <linux/atomic.h>
@@ -54,6 +54,7 @@ index 0000000..a50f681
 +#include <linux/fs.h>
 +#include <linux/jiffies.h>
 +#include <linux/mm.h>
++#include <linux/mutex.h>
 +#include <linux/pagemap.h>
 +#include <linux/path.h>
 +#include <linux/proc_fs.h>
@@ -83,6 +84,7 @@ index 0000000..a50f681
 +};
 +
 +static DEFINE_SPINLOCK(cs_rec_lock);
++static DEFINE_MUTEX(cs_ctrl_lock);
 +static pid_t cs_rec_tgid;
 +static u64 cs_rec_until_ns;
 +static u32 cs_rec_count;
@@ -97,6 +99,7 @@ index 0000000..a50f681
 +	unsigned long flags;
 +	bool disable = false;
 +
++	mutex_lock(&cs_ctrl_lock);
 +	spin_lock_irqsave(&cs_rec_lock, flags);
 +	if (cs_rec_tgid && ktime_get_ns() >= cs_rec_until_ns) {
 +		cs_rec_tgid = 0;
@@ -105,6 +108,7 @@ index 0000000..a50f681
 +	spin_unlock_irqrestore(&cs_rec_lock, flags);
 +	if (disable)
 +		static_branch_disable(&coldstart_rec_key);
++	mutex_unlock(&cs_ctrl_lock);
 +}
 +static DECLARE_DELAYED_WORK(cs_disarm_work, cs_disarm_work_fn);
 +
@@ -211,7 +215,9 @@ index 0000000..a50f681
 +
 +	max_idx = DIV_ROUND_UP(i_size_read(file_inode(filp)), PAGE_SIZE);
 +	cur = job->start;
-+	end = min_t(pgoff_t, cur + job->nr_pages, max_idx);
++	if (cur >= max_idx)
++		goto out_close;
++	end = cur + min_t(pgoff_t, job->nr_pages, max_idx - cur);
 +
 +	while (cur < end) {
 +		struct folio *folio = filemap_get_folio(mapping, cur);
@@ -280,6 +286,7 @@ index 0000000..a50f681
 +			ms = 100;
 +		if (ms > 5000)
 +			ms = 5000;
++		mutex_lock(&cs_ctrl_lock);
 +		spin_lock_irqsave(&cs_rec_lock, flags);
 +		enable = (cs_rec_tgid == 0);
 +		cs_rec_tgid = tgid;
@@ -289,12 +296,14 @@ index 0000000..a50f681
 +		if (enable)
 +			static_branch_enable(&coldstart_rec_key);
 +		mod_delayed_work(system_wq, &cs_disarm_work, msecs_to_jiffies(ms + 50));
++		mutex_unlock(&cs_ctrl_lock);
 +		return;
 +	}
 +	if (!strncmp(line, "STOP", 4)) {
 +		unsigned long flags;
 +		bool disable = false;
 +
++		mutex_lock(&cs_ctrl_lock);
 +		spin_lock_irqsave(&cs_rec_lock, flags);
 +		if (cs_rec_tgid) {
 +			cs_rec_tgid = 0;
@@ -303,6 +312,7 @@ index 0000000..a50f681
 +		spin_unlock_irqrestore(&cs_rec_lock, flags);
 +		if (disable)
 +			static_branch_disable(&coldstart_rec_key);
++		mutex_unlock(&cs_ctrl_lock);
 +		return;
 +	}
 +	if (!strncmp(line, "PREFETCH ", 9) && cs_ra_wq && *budget > 0) {

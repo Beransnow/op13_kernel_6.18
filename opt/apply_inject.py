@@ -296,6 +296,10 @@ vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c|chaos-sensor: frame_grou
 vendor/oplus/kernel/synchronize/sched_assist_locking.c|chaos-gate: sched_assist_locking header
 vendor/oplus/kernel/synchronize/sched_assist_locking.c|chaos-gate: sched_assist_locking time
 vendor/qcom/opensource/graphics-kernel/governor_msm_adreno_tz.c|chaos-soc kgsl lookahead
+vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h|wdev->wiphy fallback
+vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|error instead of BUG
+vendor/oplus/kernel/charger/v2/charger_ic/oplus_hal_adsp.c|op13_fw_usb_type(resp_msg->value) : resp_msg->value;
+vendor/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c|pr_debug("%s: invalid scenario\n", __func__);
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"
@@ -366,7 +370,7 @@ CONFIG_CMDLINE_FREEZE = r'''
 _OP13_RAMOOPS="op13_ramoops=0x240000@0x880000000 ramoops.mem_address=0x880000000 ramoops.mem_size=0x240000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x200000 ramoops.record_size=0 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.ecc=0"
 _OP13_RAMOOPS="$_OP13_RAMOOPS loglevel=7"
 _OP13_RAMOOPS="$_OP13_RAMOOPS ramoops.console_pin=98304"
-_OP13_CMDLINE_BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"
+_OP13_CMDLINE_BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0 fw_devlink=on"
 if [ "${OP13_PERF:-1}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE kasan=off hardened_usercopy=off"; fi
 if [ "${OP13_LOGGER:-0}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE $_OP13_RAMOOPS"; fi
 _OP13_CMDLINE_FULL="op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $_OP13_CMDLINE_BASE"
@@ -640,6 +644,12 @@ def patch_build_walt():
 def patch_build_bootimg():
     rel = "scripts/build_bootimg.sh"
     s = read(rel)
+    if "fw_devlink=on" not in s:
+        b_anchor = 'BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"\n'
+        if s.count(b_anchor) != 1:
+            raise SystemExit("[opt] build_bootimg.sh: BASE cmdline anchor count != 1")
+        s = s.replace(b_anchor, b_anchor + 'BASE="$BASE fw_devlink=on"\n', 1)
+        print("[opt] build_bootimg.sh: 注入 fw_devlink=on（待机功耗修复）")
     drop = mods_drop()
     if "OP13_MODS_DROP" not in s and drop:
         anchor = 'for d in $DROP; do rm -f "$K/$d.ko"; done\n'

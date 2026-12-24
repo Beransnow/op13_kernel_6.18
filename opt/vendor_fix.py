@@ -568,6 +568,55 @@ FIXES = [
      "\t/* op13 fork: chaos-sensor: frame_group register (opt/vendor_fix.py) */\n"
      "\tWRITE_ONCE(chaos_vendor_frame_hint_fn, chaos_fbg_frame_hint);\n",
      "chaos-sensor: frame_group register"),
+    # 8) 上游实机修复：热点切信道 panic / IPA GSI 超时防 BUG / 非原装线 100W 充电 / smcinvoke 日志降噪
+    ("**/hdd/inc/wlan_hdd_main.h",
+     "#else\nstatic inline void hdd_wiphy_lock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+     "{\n\twiphy_lock(wiphy);\n}\n\n"
+     "static inline void hdd_wiphy_unlock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+     "{\n\twiphy_unlock(wiphy);\n}\n#endif",
+     "#else\nstatic inline void hdd_wiphy_lock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+     "{\n\tif (!wiphy && dev_ptr)\t/* op13: wdev->wiphy fallback (opt/vendor_fix.py) */\n"
+     "\t\twiphy = dev_ptr->wiphy;\n\tif (wiphy)\n\t\twiphy_lock(wiphy);\n}\n\n"
+     "static inline void hdd_wiphy_unlock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+     "{\n\tif (!wiphy && dev_ptr)\n\t\twiphy = dev_ptr->wiphy;\n\tif (wiphy)\n\t\twiphy_unlock(wiphy);\n}\n#endif",
+     "wdev->wiphy fallback"),
+    ("**/gsi/gsi.c",
+     "\t\tgsi_dump_ch_info(chan_hdl);\n\t\tGSI_ASSERT();\n\t}\n\n\tGSIDBG(\"GSI Channel=%lu Start success\\n\", chan_hdl);\n",
+     "\t\tgsi_dump_ch_info(chan_hdl);\n"
+     "\t\tmutex_unlock(&gsi_ctx->mlock);\t/* op13: error instead of BUG (opt/vendor_fix.py) */\n"
+     "\t\treturn -GSI_STATUS_ERROR;\n\t}\n\n\tGSIDBG(\"GSI Channel=%lu Start success\\n\", chan_hdl);\n",
+     "error instead of BUG"),
+    ("**/v2/charger_ic/oplus_hal_adsp.c",
+     "#define MODEL_DEBUG_BOARD\t\"Debug_Board\"\nstatic void handle_message(struct battery_chg_dev *bcdev, void *data,\n",
+     "#define MODEL_DEBUG_BOARD\t\"Debug_Board\"\n"
+     "/* op13: remap ADSP 6.6 APPLE_BRICK_ID(9) -> 6.18 (opt/vendor_fix.py) */\n"
+     "#define OP13_FW_USB_TYPE_APPLE_BRICK_ID\t9\n"
+     "static inline u32 op13_fw_usb_type(u32 v)\n"
+     "{\n\treturn v == OP13_FW_USB_TYPE_APPLE_BRICK_ID ? POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID : v;\n}\n\n"
+     "static void handle_message(struct battery_chg_dev *bcdev, void *data,\n",
+     "op13_fw_usb_type"),
+    ("**/v2/charger_ic/oplus_hal_adsp.c",
+     "\tcase BC_USB_STATUS_GET:\n\t\tpst = &bcdev->psy_list[PSY_TYPE_USB];\n"
+     "\t\tif (validate_message(bcdev, resp_msg, len) &&\n\t\t    resp_msg->property_id < pst->prop_count) {\n"
+     "\t\t\tpst->prop[resp_msg->property_id] = resp_msg->value;\n",
+     "\tcase BC_USB_STATUS_GET:\n\t\tpst = &bcdev->psy_list[PSY_TYPE_USB];\n"
+     "\t\tif (validate_message(bcdev, resp_msg, len) &&\n\t\t    resp_msg->property_id < pst->prop_count) {\n"
+     "\t\t\tpst->prop[resp_msg->property_id] = resp_msg->property_id == USB_ADAP_TYPE ?\n"
+     "\t\t\t\top13_fw_usb_type(resp_msg->value) : resp_msg->value;\t/* op13 */\n",
+     "resp_msg->property_id == USB_ADAP_TYPE"),
+    ("**/v2/charger_ic/oplus_hal_adsp.c",
+     "\tcase OPLUS_OPCODE_GET_REQ:\n\t\tpst = &bcdev->oplus_psy;\n"
+     "\t\tif (validate_message(bcdev, resp_msg, len) &&\n\t\t    resp_msg->property_id < pst->prop_count) {\n"
+     "\t\t\tpst->prop[resp_msg->property_id] = resp_msg->value;\n",
+     "\tcase OPLUS_OPCODE_GET_REQ:\n\t\tpst = &bcdev->oplus_psy;\n"
+     "\t\tif (validate_message(bcdev, resp_msg, len) &&\n\t\t    resp_msg->property_id < pst->prop_count) {\n"
+     "\t\t\tpst->prop[resp_msg->property_id] = resp_msg->property_id == OPLUS_USB_TYPE ?\n"
+     "\t\t\t\top13_fw_usb_type(resp_msg->value) : resp_msg->value;\t/* op13 */\n",
+     "resp_msg->property_id == OPLUS_USB_TYPE"),
+    ("**/smcinvoke/compat/smcinvoke.c",
+     "pr_err(\"%s: invalid scenario\\n\", __func__);",
+     "pr_debug(\"%s: invalid scenario\\n\", __func__);",
+     "pr_debug(\"%s: invalid scenario\\n\", __func__);"),
 ]
 
 RL_MARK = "/* op13 fork: rate-limited (opt/vendor_fix.py) */"

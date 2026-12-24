@@ -425,13 +425,22 @@ index a101896..9f24b4c 100644
  			if (young)
  				referenced++;
  		} else if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)) {
-@@ -914,7 +927,8 @@ static bool folio_referenced_one(struct folio *folio,
+@@ -914,7 +927,17 @@ static bool folio_referenced_one(struct folio *folio,
  			WARN_ON_ONCE(1);
  		}
  
 -		pra->mapcount--;
 +		ptes += nr;
 +		pra->mapcount -= nr;
++		/* the whole folio in this batch: done */
++		if (ptes == pvmw.nr_pages) {
++			page_vma_mapped_walk_done(&pvmw);
++			break;
++		}
++
++		/* skip the batched PTEs */
++		pvmw.pte += nr - 1;
++		pvmw.address += (nr - 1) * PAGE_SIZE;
  	}
  
  	if (referenced)

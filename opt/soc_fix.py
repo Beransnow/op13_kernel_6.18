@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
-"""SoC 驱动构建期注入（qcom-dcvs × chaos 内存墙 DDR/LLCC 主动提频；幂等）。"""
+"""SoC 驱动构建期注入（chaos DCVS + 6.18 功耗/Modem/马达上游修复；幂等）。"""
 import os
 import sys
 
 S = os.path.abspath(sys.argv[1])
-p = os.path.join(S, "drivers", "soc", "qcom", "dcvs", "dcvs.c")
-if not os.path.exists(p):
-    sys.exit(f"soc_fix: missing {p}")
+applied = 0
 
-with open(p, encoding="utf-8", errors="surrogateescape", newline="") as f:
-    s = f.read()
 
+def edit_file(rel, old, new, done):
+    global applied
+    p = os.path.join(S, rel)
+    if not os.path.exists(p):
+        sys.exit(f"soc_fix: missing {p}")
+    with open(p, encoding="utf-8", errors="surrogateescape", newline="") as f:
+        s = f.read()
+    if done in s:
+        return
+    if s.count(old) != 1:
+        sys.exit(f"soc_fix: {rel}: anchor found {s.count(old)} times: {old.strip()[:70]!r}")
+    with open(p, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+        f.write(s.replace(old, new, 1))
+    applied += 1
+
+
+# 1) qcom-dcvs × chaos 主动 DDR/LLCC 提频
 MARK = "/* op13 fork: chaos-soc dcvs proactive DDR/LLCC boost (opt/soc_fix.py) */"
-if MARK in s:
-    print("soc_fix: already applied")
-    sys.exit(0)
-
 hdr_anchor = "#include <soc/qcom/dcvs.h>\n"
-if s.count(hdr_anchor) != 1:
-    sys.exit("soc_fix: dcvs.c header anchor not unique")
-
 hdr_add = (
     hdr_anchor
     + "#include <linux/workqueue.h>\n"
@@ -87,17 +93,53 @@ hdr_add = (
     + "\tmutex_unlock(&chaos_dcvs_lock);\n"
     + "}\n"
 )
+edit_file("drivers/soc/qcom/dcvs/dcvs.c", hdr_anchor, hdr_add, MARK)
+edit_file("drivers/soc/qcom/dcvs/dcvs.c",
+          "\tdcvs_data->inited = true;\n",
+          "\tdcvs_data->inited = true;\n\tWRITE_ONCE(chaos_dcvs_kick_fn, chaos_dcvs_apply_boost);\n",
+          "WRITE_ONCE(chaos_dcvs_kick_fn, chaos_dcvs_apply_boost);")
 
-init_anchor = "\tdcvs_data->inited = true;\n"
-if s.count(init_anchor) != 1:
-    sys.exit("soc_fix: dcvs.c inited anchor not unique")
+# 2) GDSC 禁用 6.18 stay_on，恢复熄屏深度休眠 (upstream 70e74d7)
+edit_file("drivers/clk/qcom/gdsc.c",
+          "\tif (sc->flags & ALWAYS_ON)\n\t\tsc->pd.flags |= GENPD_FLAG_ALWAYS_ON;\n",
+          "\tsc->pd.flags |= GENPD_FLAG_NO_STAY_ON;\t/* op13: 6.18 stay_on fix */\n"
+          "\tif (sc->flags & ALWAYS_ON)\n\t\tsc->pd.flags |= GENPD_FLAG_ALWAYS_ON;\n",
+          "GENPD_FLAG_NO_STAY_ON")
 
-init_add = (
-    init_anchor
-    + "\tWRITE_ONCE(chaos_dcvs_kick_fn, chaos_dcvs_apply_boost);\n"
-)
+# 3) Modem 跳过 disabled reserved-memory（ColorOS 17.0.2.300 开机修复，upstream e4456c2）
+edit_file("drivers/remoteproc/qcom_q6v5_pas.c",
+          "\t\tif (!node) {\n"
+          "\t\t\tdev_err(adsp->dev, \"missing shareable memory-region %d\\n\", offset);\n"
+          "\t\t\treturn -EINVAL;\n"
+          "\t\t}\n\n"
+          "\t\tret = of_address_to_resource(node, 0, &r);\n",
+          "\t\tif (!node) {\n"
+          "\t\t\tdev_err(adsp->dev, \"missing shareable memory-region %d\\n\", offset);\n"
+          "\t\t\treturn -EINVAL;\n"
+          "\t\t}\n\n"
+          "\t\tif (!of_device_is_available(node)) {\n"
+          "\t\t\tof_node_put(node);\n"
+          "\t\t\tcontinue;\n"
+          "\t\t}\n\n"
+          "\t\tret = of_address_to_resource(node, 0, &r);\n",
+          "of_device_is_available(node)")
+edit_file("drivers/remoteproc/qcom_q6v5_pas.c",
+          "\tfor (offset = 0; offset < adsp->region_assign_count; ++offset) {\n"
+          "\t\tperm.vmid = QCOM_SCM_VMID_HLOS;\n",
+          "\tfor (offset = 0; offset < adsp->region_assign_count; ++offset) {\n"
+          "\t\tif (!adsp->region_assign_size[offset])\n"
+          "\t\t\tcontinue;\n"
+          "\t\tperm.vmid = QCOM_SCM_VMID_HLOS;\n",
+          "if (!adsp->region_assign_size[offset])")
 
-s = s.replace(hdr_anchor, hdr_add, 1).replace(init_anchor, init_add, 1)
-with open(p, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
-    f.write(s)
-print("soc_fix: injected chaos-soc proactive DDR/LLCC boost into dcvs.c")
+# 4) 马达驱动日志降噪 (upstream f536d17)
+edit_file("drivers/input/misc/qcom-hv-haptics.c",
+          "#ifdef OPLUS_FEATURE_CHG_BASIC\n#undef dev_dbg\n#define dev_dbg dev_err\n#endif",
+          "/* op13: dev_dbg stays debug (opt/soc_fix.py) */",
+          "dev_dbg stays debug")
+edit_file("drivers/input/misc/qcom-hv-haptics.c",
+          "\t\tdev_err(chip->dev, \"aac fill time %d\\n\", fill);",
+          "\t\tdev_dbg(chip->dev, \"aac fill time %d\\n\", fill);",
+          "dev_dbg(chip->dev, \"aac fill time %d\\n\", fill);")
+
+print(f"soc_fix: {applied} edits applied to {S}")

@@ -131,23 +131,10 @@ diff --git a/include/linux/mmu_notifier.h b/include/linux/mmu_notifier.h
 index 89f9d5f..3ca1143 100644
 --- a/include/linux/mmu_notifier.h
 +++ b/include/linux/mmu_notifier.h
-@@ -525,54 +525,6 @@ static inline void mmu_notifier_range_init_owner(
- 	range->owner = owner;
- }
+@@ -538,41 +538,6 @@ static inline void mmu_notifier_range_init_owner(
+ 	__young;							\
+ })
  
--#define ptep_clear_flush_young_notify(__vma, __address, __ptep)		\
--({									\
--	int __young;							\
--	struct vm_area_struct *___vma = __vma;				\
--	unsigned long ___address = __address;				\
--	__young = ptep_clear_flush_young(___vma, ___address, __ptep);	\
--	__young |= mmu_notifier_clear_flush_young(___vma->vm_mm,	\
--						  ___address,		\
--						  ___address +		\
--							PAGE_SIZE);	\
--	__young;							\
--})
--
 -#define pmdp_clear_flush_young_notify(__vma, __address, __pmdp)		\
 -({									\
 -	int __young;							\
@@ -186,15 +173,15 @@ index 89f9d5f..3ca1143 100644
  #else /* CONFIG_MMU_NOTIFIER */
  
  struct mmu_notifier_range {
-@@ -660,11 +612,6 @@ static inline void mmu_notifier_subscriptions_destroy(struct mm_struct *mm)
+@@ -660,11 +625,8 @@ static inline void mmu_notifier_subscriptions_destroy(struct mm_struct *mm)
  
  #define mmu_notifier_range_update_to_read_only(r) false
  
--#define ptep_clear_flush_young_notify ptep_clear_flush_young
+ #define ptep_clear_flush_young_notify ptep_clear_flush_young
 -#define pmdp_clear_flush_young_notify pmdp_clear_flush_young
 -#define ptep_clear_young_notify ptep_test_and_clear_young
 -#define pmdp_clear_young_notify pmdp_test_and_clear_young
--
+ 
  static inline void mmu_notifier_synchronize(void)
  {
  }
@@ -394,12 +381,13 @@ index a101896..9f24b4c 100644
  	pte_t pteval;
  
  	while (page_vma_mapped_walk(&pvmw)) {
-@@ -887,9 +888,17 @@ static bool folio_referenced_one(struct folio *folio,
+@@ -887,24 +888,38 @@ static bool folio_referenced_one(struct folio *folio,
  		if (pvmw.pte)
  			pteval = ptep_get(pvmw.pte);
  
 +		nr = 1;
-+		if (pvmw.pte && folio_test_large(folio) && pte_present(pteval)) {
++		if (pvmw.pte && folio_test_large(folio) && pte_present(pteval) &&
++		    !vma_is_ptshare_shadow(vma)) {
 +			const unsigned long end_addr = pmd_addr_end(address, vma->vm_end);
 +			const unsigned int max_nr = (end_addr - address) >> PAGE_SHIFT;
 +
@@ -412,20 +400,32 @@ index a101896..9f24b4c 100644
 +			if (lru_gen_look_around(&pvmw, nr))
  				referenced++;
  		} else if (pvmw.pte) {
- 			bool young = false;
-@@ -900,9 +909,9 @@ static bool folio_referenced_one(struct folio *folio,
+ 			bool young;
+ 
+ 			/*
+ 			 * PFN swap PTEs, such as device-exclusive ones, that
+ 			 * actually map pages are "old" from a CPU perspective.
  			 * The MMU notifier takes care of any device aspects.
  			 */
- 			if (pte_present(pteval))
--				young = ptep_clear_flush_young(vma, address, pvmw.pte);
-+				young = clear_flush_young_ptes(vma, address, pvmw.pte, nr);
- 			young |= mmu_notifier_clear_flush_young(vma->vm_mm, address,
--							      address + PAGE_SIZE);
-+							      address + nr * PAGE_SIZE);
+-			if (pte_present(pteval))
+-				young = ptshare_ptep_clear_flush_young_notify(vma, address,
+-									      pvmw.pte);
+-			else
++			if (pte_present(pteval)) {
++				if (unlikely(vma_is_ptshare_shadow(vma)))
++					young = ptshare_ptep_clear_flush_young_notify(vma, address,
++										      pvmw.pte);
++				else
++					young = clear_flush_young_ptes_notify(vma, address,
++									      pvmw.pte, nr);
++			} else {
+ 				young = mmu_notifier_clear_flush_young(vma->vm_mm, address,
+ 								       address + PAGE_SIZE);
++			}
  			if (young)
  				referenced++;
  		} else if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)) {
-@@ -914,7 +923,8 @@ static bool folio_referenced_one(struct folio *folio,
+@@ -914,7 +927,8 @@ static bool folio_referenced_one(struct folio *folio,
  			WARN_ON_ONCE(1);
  		}
  

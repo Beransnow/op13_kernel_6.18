@@ -1,0 +1,186 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] f2fs: enable large folios for fs-verity and batch large-folio BIO reads
+
+diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
+index 8636a55..0dba649 100644
+--- a/fs/f2fs/data.c
++++ b/fs/f2fs/data.c
+@@ -155,8 +155,7 @@ static void f2fs_finish_read_bio(struct bio *bio, bool in_task)
+ 			spin_unlock_irqrestore(&ffs->state_lock, flags);
+ 		}
+ 
+-		while (nr_pages--)
+-			dec_cache_count(F2FS_F_SB(folio), F2FS_RD_DATA);
++		atomic_sub(nr_pages, &F2FS_F_SB(folio)->nr_caches[F2FS_RD_DATA]);
+ 
+ 		if (finished)
+ 			folio_end_read(folio, bio->bi_status == BLK_STS_OK);
+@@ -2831,7 +2830,8 @@ static int f2fs_read_data_large_folio(struct inode *inode,
+ 	int ret = 0;
+ 	bool folio_in_bio = false;
+ 
+-	if (!IS_IMMUTABLE(inode) || f2fs_compressed_file(inode)) {
++	if ((!IS_IMMUTABLE(inode) && !IS_VERITY(inode)) ||
++	    f2fs_compressed_file(inode)) {
+ 		if (folio)
+ 			folio_unlock(folio);
+ 		return -EOPNOTSUPP;
+@@ -2853,24 +2853,19 @@ next_folio:
+ 	ffs = NULL;
+ 	nrpages = folio_nr_pages(folio);
+ 
+-	for (; nrpages; nrpages--, max_nr_pages--, index++, offset++) {
++	while (nrpages) {
++		struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+ 		sector_t block_nr;
+-		/*
+-		 * Map blocks using the previous result first.
+-		 */
++		unsigned int run, j;
++
+ 		if (map.m_flags & F2FS_MAP_MAPPED) {
+-			if (index > map.m_lblk &&
++			if (index >= map.m_lblk &&
+ 				index < (map.m_lblk + map.m_len))
+ 				goto got_it;
+ 		} else if (index < next_pgofs) {
+-			/* hole case */
+ 			goto got_it;
+ 		}
+ 
+-		/*
+-		 * Then do more f2fs_map_blocks() calls until we are
+-		 * done with this page.
+-		 */
+ 		memset(&map, 0, sizeof(map));
+ 		map.m_next_pgofs = &next_pgofs;
+ 		map.m_seg_type = NO_CHECK_TYPE;
+@@ -2881,44 +2876,50 @@ next_folio:
+ 		if (ret)
+ 			goto err_out;
+ got_it:
+-		if ((map.m_flags & F2FS_MAP_MAPPED)) {
++		if (map.m_flags & F2FS_MAP_MAPPED) {
+ 			block_nr = map.m_pblk + index - map.m_lblk;
+-			if (!f2fs_is_valid_blkaddr(F2FS_I_SB(inode), block_nr,
++			run = min_t(unsigned int, nrpages,
++				    (unsigned int)(map.m_lblk + map.m_len - index));
++			for (j = 0; j < run; j++) {
++				if (!f2fs_is_valid_blkaddr(sbi, block_nr + j,
+ 						DATA_GENERIC_ENHANCE_READ)) {
+-				ret = -EFSCORRUPTED;
+-				goto err_out;
++					ret = -EFSCORRUPTED;
++					goto err_out;
++				}
+ 			}
+ 		} else {
++			run = next_pgofs > index ?
++			      min_t(unsigned int, nrpages, (unsigned int)(next_pgofs - index)) : 1;
+ 			size_t page_offset = offset << PAGE_SHIFT;
+-			folio_zero_range(folio, page_offset, PAGE_SIZE);
+-			if (vi && !fsverity_verify_blocks(vi, folio, PAGE_SIZE, page_offset)) {
++			size_t zero_len = (size_t)run << PAGE_SHIFT;
++
++			folio_zero_range(folio, page_offset, zero_len);
++			if (vi && !fsverity_verify_blocks(vi, folio, zero_len, page_offset)) {
+ 				ret = -EIO;
+ 				goto err_out;
+ 			}
++			nrpages -= run;
++			max_nr_pages -= run;
++			index += run;
++			offset += run;
+ 			continue;
+ 		}
+ 
+-		/* We must increment read_pages_pending before possible BIOs submitting
+-		 * to prevent from premature folio_end_read() call on folio
+-		 */
+ 		if (folio_test_large(folio)) {
+-			ffs = ffs_find_or_alloc(folio);
+-
+-			/* set the bitmap to wait */
++			if (!ffs)
++				ffs = ffs_find_or_alloc(folio);
+ 			spin_lock_irq(&ffs->state_lock);
+-			ffs->read_pages_pending++;
++			ffs->read_pages_pending += run;
+ 			spin_unlock_irq(&ffs->state_lock);
+ 		}
+ 
+-		/*
+-		 * This page will go to BIO.  Do we need to send this
+-		 * BIO off first?
+-		 */
+-		if (bio && (!page_is_mergeable(F2FS_I_SB(inode), bio,
+-						last_block_in_bio, block_nr) ||
++		for (j = 0; j < run; j++)
++			f2fs_wait_on_block_writeback(inode, block_nr + j);
++
++		if (bio && (!page_is_mergeable(sbi, bio, last_block_in_bio, block_nr) ||
+ 			!f2fs_crypt_mergeable_bio(bio, inode, index, NULL))) {
+ submit_and_realloc:
+-			f2fs_submit_read_bio(F2FS_I_SB(inode), bio, DATA);
++			f2fs_submit_read_bio(sbi, bio, DATA);
+ 			bio = NULL;
+ 		}
+ 		if (bio == NULL)
+@@ -2927,21 +2928,19 @@ submit_and_realloc:
+ 					f2fs_ra_op_flags(rac),
+ 					index, false);
+ 
+-		/*
+-		 * If the page is under writeback, we need to wait for
+-		 * its completion to see the correct decrypted data.
+-		 */
+-		f2fs_wait_on_block_writeback(inode, block_nr);
+-
+-		if (!bio_add_folio(bio, folio, F2FS_BLKSIZE(F2FS_I_SB(inode)),
++		if (!bio_add_folio(bio, folio, (size_t)run << PAGE_SHIFT,
+ 				offset << PAGE_SHIFT))
+ 			goto submit_and_realloc;
+ 
+ 		folio_in_bio = true;
+-		inc_cache_count(F2FS_I_SB(inode), F2FS_RD_DATA);
+-		f2fs_update_iostat(F2FS_I_SB(inode), NULL, FS_DATA_READ_IO,
+-				F2FS_BLKSIZE(F2FS_I_SB(inode)));
+-		last_block_in_bio = block_nr;
++		atomic_add(run, &sbi->nr_caches[F2FS_RD_DATA]);
++		f2fs_update_iostat(sbi, NULL, FS_DATA_READ_IO,
++				(u64)run * F2FS_BLKSIZE(sbi));
++		last_block_in_bio = block_nr + run - 1;
++		nrpages -= run;
++		max_nr_pages -= run;
++		index += run;
++		offset += run;
+ 	}
+ 	trace_f2fs_read_folio(folio, DATA);
+ err_out:
+diff --git a/fs/f2fs/inode.c b/fs/f2fs/inode.c
+index c923dc8..c2e4882 100644
+--- a/fs/f2fs/inode.c
++++ b/fs/f2fs/inode.c
+@@ -597,7 +597,8 @@ struct inode *f2fs_iget(struct super_block *sb, unsigned long ino)
+ 		inode->i_op = &f2fs_file_inode_operations;
+ 		inode->i_fop = &f2fs_file_operations;
+ 		inode->i_mapping->a_ops = &f2fs_dblock_aops;
+-		if (IS_IMMUTABLE(inode) && !f2fs_compressed_file(inode) &&
++		if ((IS_IMMUTABLE(inode) || IS_VERITY(inode)) &&
++		    !f2fs_compressed_file(inode) &&
+ 		    !f2fs_quota_file(sbi, inode->i_ino))
+ 			mapping_set_folio_min_order(inode->i_mapping, 0);
+ 	} else if (S_ISDIR(inode->i_mode)) {
+diff --git a/fs/f2fs/verity.c b/fs/f2fs/verity.c
+index 93f4ea0..2cd0dbf 100644
+--- a/fs/f2fs/verity.c
++++ b/fs/f2fs/verity.c
+@@ -189,6 +189,8 @@ static int f2fs_end_enable_verity(struct file *filp, const void *desc,
+ 	/* Finally, set the verity inode flag. */
+ 	file_set_verity(inode);
+ 	f2fs_set_inode_flags(inode);
++	if (!f2fs_compressed_file(inode) && !f2fs_quota_file(sbi, inode->i_ino))
++		mapping_set_folio_min_order(inode->i_mapping, 0);
+ 	f2fs_mark_inode_dirty_sync(inode, true);
+ 
+ 	clear_inode_flag(inode, FI_VERITY_IN_PROGRESS);

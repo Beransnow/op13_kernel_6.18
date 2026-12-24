@@ -1,0 +1,225 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] rust_binder: recyclable RBTree node cache and 32-entry binary-search array
+
+diff --git a/drivers/android/binder/range_alloc/array.rs b/drivers/android/binder/range_alloc/array.rs
+index 081d19b..2b9e9b4 100644
+--- a/drivers/android/binder/range_alloc/array.rs
++++ b/drivers/android/binder/range_alloc/array.rs
+@@ -181,12 +181,10 @@ impl<T> ArrayRangeAllocator<T> {
+     }
+ 
+     pub(crate) fn reservation_abort(&mut self, offset: usize) -> Result<FreedRange> {
+-        // This could use a binary search, but linear scans are usually faster for small arrays.
+         let i = self
+             .ranges
+-            .iter()
+-            .position(|range| range.offset == offset)
+-            .ok_or(EINVAL)?;
++            .binary_search_by_key(&offset, |range| range.offset)
++            .map_err(|_| EINVAL)?;
+         let range = &self.ranges[i];
+ 
+         if let DescriptorState::Allocated(_) = range.state {
+@@ -221,12 +219,11 @@ impl<T> ArrayRangeAllocator<T> {
+     }
+ 
+     pub(crate) fn reservation_commit(&mut self, offset: usize, data: &mut Option<T>) -> Result {
+-        // This could use a binary search, but linear scans are usually faster for small arrays.
+-        let range = self
++        let i = self
+             .ranges
+-            .iter_mut()
+-            .find(|range| range.offset == offset)
+-            .ok_or(ENOENT)?;
++            .binary_search_by_key(&offset, |range| range.offset)
++            .map_err(|_| ENOENT)?;
++        let range = &mut self.ranges[i];
+ 
+         let DescriptorState::Reserved(reservation) = &range.state else {
+             return Err(ENOENT);
+@@ -237,12 +234,11 @@ impl<T> ArrayRangeAllocator<T> {
+     }
+ 
+     pub(crate) fn reserve_existing(&mut self, offset: usize) -> Result<(usize, usize, Option<T>)> {
+-        // This could use a binary search, but linear scans are usually faster for small arrays.
+-        let range = self
++        let i = self
+             .ranges
+-            .iter_mut()
+-            .find(|range| range.offset == offset)
+-            .ok_or(ENOENT)?;
++            .binary_search_by_key(&offset, |range| range.offset)
++            .map_err(|_| ENOENT)?;
++        let range = &mut self.ranges[i];
+ 
+         let DescriptorState::Allocated(allocation) = &mut range.state else {
+             return Err(ENOENT);
+diff --git a/drivers/android/binder/range_alloc/mod.rs b/drivers/android/binder/range_alloc/mod.rs
+index 1f47344..daae371 100644
+--- a/drivers/android/binder/range_alloc/mod.rs
++++ b/drivers/android/binder/range_alloc/mod.rs
+@@ -76,7 +76,7 @@ impl<T> Allocation<T> {
+ 
+ /// The array implementation must switch to the tree if it wants to go beyond this number of
+ /// ranges.
+-const TREE_THRESHOLD: usize = 8;
++const TREE_THRESHOLD: usize = 32;
+ 
+ /// Represents a range of pages that have just become completely free.
+ #[derive(Copy, Clone)]
+@@ -199,7 +199,7 @@ impl<T> RangeAllocator<T> {
+                 }))
+             }
+             Impl::Tree(tree) => {
+-                let alloc = match args.tree_alloc {
++                let alloc = match args.tree_alloc.take().or_else(|| tree.pop_cached_alloc()) {
+                     Some(alloc) => alloc,
+                     None => {
+                         return Ok(ReserveNew::NeedAlloc(ReserveNewNeedAlloc {
+diff --git a/drivers/android/binder/range_alloc/tree.rs b/drivers/android/binder/range_alloc/tree.rs
+index 5f12734..e69e430 100644
+--- a/drivers/android/binder/range_alloc/tree.rs
++++ b/drivers/android/binder/range_alloc/tree.rs
+@@ -18,6 +18,52 @@ use crate::range_alloc::{DescriptorState, FreedRange, Range};
+ /// Each process has an mmap where the data for incoming transactions will be placed. This struct
+ /// keeps track of allocations made in the mmap. For each allocation, we store a descriptor that
+ /// has metadata related to the allocation. We also keep track of available free space.
++const NODE_CACHE_CAP: usize = 32;
++
++struct NodeCache<T> {
++    tree: [Option<RBTreeNodeReservation<usize, Descriptor<T>>>; NODE_CACHE_CAP],
++    tree_len: usize,
++    free: [Option<FreeNodeRes>; NODE_CACHE_CAP],
++    free_len: usize,
++}
++
++impl<T> NodeCache<T> {
++    fn new() -> Self {
++        Self {
++            tree: [const { None }; NODE_CACHE_CAP],
++            tree_len: 0,
++            free: [const { None }; NODE_CACHE_CAP],
++            free_len: 0,
++        }
++    }
++
++    fn push_tree(&mut self, res: RBTreeNodeReservation<usize, Descriptor<T>>) {
++        if self.tree_len < NODE_CACHE_CAP {
++            self.tree[self.tree_len] = Some(res);
++            self.tree_len += 1;
++        }
++    }
++
++    fn push_free(&mut self, res: FreeNodeRes) {
++        if self.free_len < NODE_CACHE_CAP {
++            self.free[self.free_len] = Some(res);
++            self.free_len += 1;
++        }
++    }
++
++    fn pop_alloc(&mut self) -> Option<ReserveNewTreeAlloc<T>> {
++        if self.tree_len == 0 || self.free_len == 0 {
++            return None;
++        }
++        self.tree_len -= 1;
++        self.free_len -= 1;
++        Some(ReserveNewTreeAlloc {
++            tree_node_res: self.tree[self.tree_len].take()?,
++            free_tree_node_res: self.free[self.free_len].take()?,
++        })
++    }
++}
++
+ pub(super) struct TreeRangeAllocator<T> {
+     /// This collection contains descriptors for *both* ranges containing an allocation, *and* free
+     /// ranges between allocations. The free ranges get merged, so there are never two free ranges
+@@ -26,6 +72,7 @@ pub(super) struct TreeRangeAllocator<T> {
+     /// Contains an entry for every free range in `self.tree`. This tree sorts the ranges by size,
+     /// letting us look up the smallest range whose size is at least some lower bound.
+     free_tree: RBTree<FreeKey, ()>,
++    cache: NodeCache<T>,
+     size: usize,
+     free_oneway_space: usize,
+ }
+@@ -39,6 +86,7 @@ impl<T> TreeRangeAllocator<T> {
+         let mut tree = TreeRangeAllocator {
+             tree: RBTree::new(),
+             free_tree: RBTree::new(),
++            cache: NodeCache::new(),
+             size,
+             free_oneway_space: size / 2,
+         };
+@@ -79,6 +127,13 @@ impl<T> TreeRangeAllocator<T> {
+                 .insert(tree_node.into_node(free_offset, Descriptor::new(free_offset, free_size)));
+         }
+ 
++        while let Some(res) = alloc.tree.pop() {
++            tree.cache.push_tree(res);
++        }
++        while let Some(res) = alloc.free_tree.pop() {
++            tree.cache.push_free(res);
++        }
++
+         tree
+     }
+ 
+@@ -96,6 +151,10 @@ impl<T> TreeRangeAllocator<T> {
+         first_value.state.is_none()
+     }
+ 
++    pub(crate) fn pop_cached_alloc(&mut self) -> Option<ReserveNewTreeAlloc<T>> {
++        self.cache.pop_alloc()
++    }
++
+     pub(crate) fn total_size(&self) -> usize {
+         self.size
+     }
+@@ -188,6 +247,9 @@ impl<T> TreeRangeAllocator<T> {
+             let (tree_node, free_tree_node) = alloc.initialize(remainder);
+             self.tree.insert(tree_node);
+             self.free_tree.insert(free_tree_node);
++        } else {
++            self.cache.push_tree(alloc.tree_node_res);
++            self.cache.push_free(alloc.free_tree_node_res);
+         }
+ 
+         // Start detecting spammers once we have less than 20%
+@@ -267,7 +329,9 @@ impl<T> TreeRangeAllocator<T> {
+                 if next.size >= add_next_page_needed {
+                     freed_range.end_page_idx += 1;
+                 }
+-                self.free_tree.remove(&(next.size, next.offset));
++                if let Some(node) = self.free_tree.remove_node(&(next.size, next.offset)) {
++                    self.cache.push_free(node.into_reservation());
++                }
+                 size += next.size;
+                 true
+             }
+@@ -277,7 +341,9 @@ impl<T> TreeRangeAllocator<T> {
+         if remove_next {
+             let (_, desc) = cursor.current_mut();
+             desc.size = size;
+-            cursor.remove_next();
++            if let Some(node) = cursor.remove_next() {
++                self.cache.push_tree(node.into_reservation());
++            }
+         }
+ 
+         // Merge current into prev if prev is free
+@@ -287,11 +353,14 @@ impl<T> TreeRangeAllocator<T> {
+                     freed_range.start_page_idx -= 1;
+                 }
+                 // merge previous with current, remove current
+-                self.free_tree.remove(&(prev.size, prev.offset));
++                if let Some(node) = self.free_tree.remove_node(&(prev.size, prev.offset)) {
++                    self.cache.push_free(node.into_reservation());
++                }
+                 offset = prev.offset;
+                 size += prev.size;
+                 prev.size = size;
+-                cursor.remove_current();
++                let (_, node) = cursor.remove_current();
++                self.cache.push_tree(node.into_reservation());
+             }
+             _ => {}
+         };

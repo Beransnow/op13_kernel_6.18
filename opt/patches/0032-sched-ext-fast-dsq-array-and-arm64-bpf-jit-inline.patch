@@ -1,0 +1,128 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] sched_ext/arm64-bpf: O(1) direct DSQ lookup and JIT inline hot helpers/kfuncs
+
+diff --git a/arch/arm64/net/bpf_jit_comp.c b/arch/arm64/net/bpf_jit_comp.c
+index cc06315..5758705 100644
+--- a/arch/arm64/net/bpf_jit_comp.c
++++ b/arch/arm64/net/bpf_jit_comp.c
+@@ -12,6 +12,10 @@
+ #include <linux/bpf.h>
+ #include <linux/cfi.h>
+ #include <linux/filter.h>
++#include <linux/jiffies.h>
++#ifdef CONFIG_SCHED_CLASS_EXT
++extern s32 scx_bpf_task_cpu(const struct task_struct *p);
++#endif
+ #include <linux/memory.h>
+ #include <linux/printk.h>
+ #include <linux/scs.h>
+@@ -1609,10 +1613,56 @@ emit_cond_jmp:
+ 			break;
+ 		}
+ 
++		/* Inline bpf_get_current_pid_tgid(): ((u64)tgid << 32) | (u32)pid */
++		if (insn->src_reg == 0 && insn->imm == BPF_FUNC_get_current_pid_tgid) {
++			u32 pid_off = offsetof(struct task_struct, pid);
++			u32 tgid_off = offsetof(struct task_struct, tgid);
++
++			emit(A64_MRS_TPIDRRO_EL0(tmp), ctx);
++			if (is_lsi_offset(pid_off, 2)) {
++				emit(A64_LDR32I(r0, tmp, pid_off), ctx);
++			} else {
++				emit_a64_mov_i(1, tmp2, pid_off, ctx);
++				emit(A64_LDR32(r0, tmp, tmp2), ctx);
++			}
++			if (is_lsi_offset(tgid_off, 2)) {
++				emit(A64_LDR32I(tmp2, tmp, tgid_off), ctx);
++			} else {
++				emit_a64_mov_i(1, tmp2, tgid_off, ctx);
++				emit(A64_LDR32(tmp2, tmp, tmp2), ctx);
++			}
++			emit(A64_LSL(1, tmp2, tmp2, 32), ctx);
++			emit(A64_ORR(1, r0, r0, tmp2), ctx);
++			break;
++		}
++
++		/* Inline bpf_jiffies64() */
++		if (insn->src_reg == 0 && insn->imm == BPF_FUNC_jiffies64) {
++			emit_addr_mov_i64(tmp, (u64)&jiffies_64, ctx);
++			emit(A64_LDR64I(r0, tmp, 0), ctx);
++			break;
++		}
++
+ 		ret = bpf_jit_get_func_addr(ctx->prog, insn, extra_pass,
+ 					    &func_addr, &func_addr_fixed);
+ 		if (ret < 0)
+ 			return ret;
++#ifdef CONFIG_SCHED_CLASS_EXT
++		/* Inline scx_bpf_task_cpu(p) -> p->thread_info.cpu */
++		if (insn->src_reg == BPF_PSEUDO_KFUNC_CALL &&
++		    func_addr == (u64)scx_bpf_task_cpu) {
++			const u8 r1 = bpf2a64[BPF_REG_1];
++
++			cpu_offset = offsetof(struct task_struct, thread_info.cpu);
++			if (is_lsi_offset(cpu_offset, 2)) {
++				emit(A64_LDR32I(r0, r1, cpu_offset), ctx);
++			} else {
++				emit_a64_mov_i(1, tmp, cpu_offset, ctx);
++				emit(A64_LDR32(r0, r1, tmp), ctx);
++			}
++			break;
++		}
++#endif
+ 		emit_call(func_addr, ctx);
+ 		/*
+ 		 * Call to arch_bpf_timed_may_goto() is emitted by the
+diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
+index 450e9bc..9428457 100644
+--- a/kernel/sched/ext.c
++++ b/kernel/sched/ext.c
+@@ -213,6 +213,9 @@ static struct scx_dispatch_q *find_global_dsq(struct scx_sched *sch,
+ 
+ struct scx_dispatch_q *find_user_dsq(struct scx_sched *sch, u64 dsq_id)
+ {
++	if (likely(dsq_id < SCX_FAST_DSQ_MAX))
++		return rcu_dereference_check(sch->fast_dsqs[dsq_id],
++			rcu_read_lock_held() || rcu_read_lock_sched_held());
+ 	return rhashtable_lookup_fast(&sch->dsq_hash, &dsq_id, dsq_hash_params);
+ }
+ EXPORT_SYMBOL_GPL(find_user_dsq);
+@@ -3594,6 +3597,8 @@ static void destroy_dsq(struct scx_sched *sch, u64 dsq_id)
+ 	if (rhashtable_remove_fast(&sch->dsq_hash, &dsq->hash_node,
+ 				   dsq_hash_params))
+ 		goto out_unlock_dsq;
++	if (dsq_id < SCX_FAST_DSQ_MAX)
++		RCU_INIT_POINTER(sch->fast_dsqs[dsq_id], NULL);
+ 
+ 	/*
+ 	 * Mark dead by invalidating ->id to prevent dispatch_enqueue() from
+@@ -6301,11 +6306,14 @@ __bpf_kfunc s32 scx_bpf_create_dsq(u64 dsq_id, s32 node)
+ 	rcu_read_lock();
+ 
+ 	sch = rcu_dereference(scx_root);
+-	if (sch)
++	if (sch) {
+ 		ret = rhashtable_lookup_insert_fast(&sch->dsq_hash, &dsq->hash_node,
+ 						    dsq_hash_params);
+-	else
++		if (!ret && dsq_id < SCX_FAST_DSQ_MAX)
++			rcu_assign_pointer(sch->fast_dsqs[dsq_id], dsq);
++	} else {
+ 		ret = -ENODEV;
++	}
+ 
+ 	rcu_read_unlock();
+ 	if (ret)
+diff --git a/kernel/sched/ext_internal.h b/kernel/sched/ext_internal.h
+index 07561e3..0bc7566 100644
+--- a/kernel/sched/ext_internal.h
++++ b/kernel/sched/ext_internal.h
+@@ -892,6 +892,8 @@ struct scx_sched {
+ 	 * dispatched to %SCX_DSQ_GLOBAL and all CPUs consume from it. If
+ 	 * per-node split isn't sufficient, it can be further split.
+ 	 */
++#define SCX_FAST_DSQ_MAX	16
++	struct scx_dispatch_q __rcu *fast_dsqs[SCX_FAST_DSQ_MAX];
+ 	struct rhashtable	dsq_hash;
+ 	struct scx_dispatch_q	**global_dsqs;
+ 	struct scx_sched_pcpu __percpu *pcpu;

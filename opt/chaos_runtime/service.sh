@@ -58,9 +58,11 @@ apply_overlays() {
 }
 
 apply_thp() {
+  local m64=madvise
+  [ -e /proc/sys/vm/compact_target_order ] && m64=always
   w "$THP/enabled" madvise
   w "$THP/defrag" defer
-  for spec in 16:always 64:madvise 2048:madvise 32:never 128:never 256:never 512:never 1024:never; do
+  for spec in 16:always "64:$m64" 2048:madvise 32:never 128:never 256:never 512:never 1024:never; do
     w "$THP/hugepages-${spec%%:*}kB/enabled" "${spec##*:}"
   done
 }
@@ -71,7 +73,13 @@ apply_mm() {
   w /proc/sys/vm/dirty_ratio 10
   w /proc/sys/vm/dirty_background_ratio 3
   w /proc/sys/vm/page-cluster 0
-  w /proc/sys/vm/compaction_proactiveness 10
+  if [ -e /proc/sys/vm/compact_target_order ]; then
+    w /proc/sys/vm/compact_target_order 4
+    w /proc/sys/vm/watermark_boost_factor 5000
+    w /proc/sys/vm/compaction_proactiveness 25
+  else
+    w /proc/sys/vm/compaction_proactiveness 10
+  fi
   w /proc/sys/vm/stat_interval 5
   w /proc/sys/vm/max_map_count 262144
   w /sys/kernel/mm/lru_gen/enabled 0x0003

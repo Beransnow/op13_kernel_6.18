@@ -56,12 +56,13 @@ index 450e9bc..9428457 100644
  	return rhashtable_lookup_fast(&sch->dsq_hash, &dsq_id, dsq_hash_params);
  }
  EXPORT_SYMBOL_GPL(find_user_dsq);
-@@ -3594,6 +3597,8 @@ static void destroy_dsq(struct scx_sched *sch, u64 dsq_id)
+@@ -3594,6 +3597,9 @@ static void destroy_dsq(struct scx_sched *sch, u64 dsq_id)
  	if (rhashtable_remove_fast(&sch->dsq_hash, &dsq->hash_node,
  				   dsq_hash_params))
  		goto out_unlock_dsq;
 +	if (dsq_id < SCX_FAST_DSQ_MAX)
-+		RCU_INIT_POINTER(sch->fast_dsqs[dsq_id], NULL);
++		cmpxchg((struct scx_dispatch_q __force **)&sch->fast_dsqs[dsq_id],
++			dsq, NULL);
  
  	/*
  	 * Mark dead by invalidating ->id to prevent dispatch_enqueue() from

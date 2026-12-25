@@ -1677,16 +1677,12 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 		if (lut) {
 			u32 lh = lut->headroom_pct[mc];
 
-			if (lh >= 100U && lh <= 135U)
-				headroom = lh;
-			if (lut->c0_t0_floor <= 480U)
-				c0_floor = lut->c0_t0_floor;
-			if (lut->c1_min_perf <= 420U)
-				c1_min = lut->c1_min_perf;
+			headroom = lh >= 100U ? lh : headroom;
+			c0_floor = lut->c0_t0_floor;
+			c1_min = lut->c1_min_perf;
 			c0_cap = lut->c0_perf_cap[mc];
 			c1_cap = lut->c1_perf_cap;
-			if (lut->dvfs_deadband >= 16U && lut->dvfs_deadband <= 72U)
-				cfg_deadband = lut->dvfs_deadband;
+			cfg_deadband = lut->dvfs_deadband ? lut->dvfs_deadband : cfg_deadband;
 		} else {
 			if (gpu_bound && c0 && umin < 720U) {
 				if (headroom > 104U)
@@ -1709,7 +1705,8 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 	barrier_var(c1_cap);
 	barrier_var(cfg_deadband);
 
-	if (c->profile_id == PROFILE_AUTO && c->use_vendor_hints &&
+	/* Respect MPC thermal/memwall/gpu caps: do not let legacy frame_hint override active caps. */
+	if (!(c0_cap | c1_cap) && c->profile_id == PROFILE_AUTO && c->use_vendor_hints &&
 	    tier != TIER_BACKGROUND && (frame_elig || demand >= 180)) {
 		u64 fhint = read_vendor_frame_hint(cpu, cctx, 0xffffffffU, now);
 		u32 factive = (u32)((fhint >> 16) & 0xffffU);
@@ -2039,6 +2036,7 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 		u32 e0 = CHAOS_READ_ONCE(c0_eff_cap);
 		u32 e1 = CHAOS_READ_ONCE(c1_eff_cap);
 		bool mpc_active = false;
+		bool mpc_therm_guard = false;
 
 		if (lut) {
 			u32 sib = c0_sib_bucket() & 3U;
@@ -2055,6 +2053,7 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 					loff = 180U;
 				demote_util = promo_util > loff ? (promo_util - loff) : 320U;
 				mpc_active = true;
+				mpc_therm_guard = (lut->flags & CHAOS_MPC_F_THERM_GUARD) != 0;
 				stat_inc(st, STAT_MPC_LUT_HIT);
 			}
 		} else {
@@ -2063,6 +2062,7 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 		barrier_var(promo_util);
 		barrier_var(demote_util);
 		barrier_var(mpc_active);
+		barrier_var(mpc_therm_guard);
 
 		if (e0 + 64U < topo_c0_cap) {
 			u32 dyn_promo = (e0 * 90U) / 100U;
@@ -2088,7 +2088,7 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 				stat_inc(st, STAT_PMU_MEMWALL_SAVE);
 			want_c1 = false;
 		} else {
-			if (vendor_heavy && c->use_vendor_hints) {
+			if (!mpc_therm_guard && vendor_heavy && c->use_vendor_hints) {
 				s32 cur_cpu = (s32)bpf_get_smp_processor_id();
 				struct cpu_ctx *cur_cctx = get_cctx_cpu(cur_cpu);
 				u64 fhint1 = read_vendor_frame_hint(cur_cpu, cur_cctx, 1, now);
@@ -2815,6 +2815,10 @@ static __always_inline void maybe_emit_soc_hint(const struct task_struct *p,
 		u32 en_fgate = (vsync_urgent || (en_adios && (tctx->vendor_hot || tctx->vendor_heavy || gpu_bound))) ? CHAOS_SOC_EN_FRAME_GATE : 0U;
 		u32 flags = en_adios | en_kgsl | en_dcvs | en_fgate;
 
+		/* Branchless 7/8 duty-cycle guard (235ms on, 33.5ms open breath):
+		 * w in 0..6 => (w+1)&8 == 0; w == 7 => (w+1)&8 == 8 == CHAOS_SOC_EN_FRAME_GATE.
+		 */
+		flags &= ~((((u32)(now >> 25) & 7U) + 1U) & CHAOS_SOC_EN_FRAME_GATE);
 		barrier_var(flags);
 		if (flags) {
 			u32 gpu_boost = en_kgsl ? ((gpu_bound || vsync_urgent) ? 2U : 1U) : 0U;
@@ -2836,7 +2840,11 @@ void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 	s32 cpu = scx_bpf_task_cpu(p);
 	u64 now = bpf_ktime_get_ns();
 	struct task_ctx *tctx = get_tctx(p);
-	struct cpu_ctx *cctx = get_cctx_cpu(cpu);
+	struct cpu_ctx *cctx;
+
+	if (cpu < 0 || cpu >= CHAOS_NR_CPUS)
+		return;
+	cctx = get_cctx_cpu(cpu);
 	u32 umin = p->uclamp[0].active ? p->uclamp[0].value
 				       : (tctx ? tctx->uclamp_min : 0);
 	u32 umax = p->uclamp[1].active ? p->uclamp[1].value
@@ -3031,7 +3039,11 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 	s32 cpu = scx_bpf_task_cpu(p);
 	u64 now = bpf_ktime_get_ns();
 	struct task_ctx *tctx = get_tctx(p);
-	struct cpu_ctx *cctx = get_cctx_cpu(cpu);
+	struct cpu_ctx *cctx;
+
+	if (cpu < 0 || cpu >= CHAOS_NR_CPUS)
+		return;
+	cctx = get_cctx_cpu(cpu);
 	u32 umin = p->uclamp[0].active ? p->uclamp[0].value
 				       : (tctx ? tctx->uclamp_min : 0);
 	u32 umax = p->uclamp[1].active ? p->uclamp[1].value

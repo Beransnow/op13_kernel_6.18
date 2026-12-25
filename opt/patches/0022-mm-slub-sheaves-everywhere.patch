@@ -120,13 +120,15 @@ index ee709d2f3..e71604dd9 100644
  /*
   * Workqueue used for flush_cpu_slab().
   */
-@@ -2657,7 +2665,14 @@ static void *setup_object(struct kmem_cache *s, void *object)
+@@ -2657,7 +2665,16 @@ static void *setup_object(struct kmem_cache *s, void *object)
  
  static struct slab_sheaf *alloc_empty_sheaf(struct kmem_cache *s, gfp_t gfp)
  {
 -	struct slab_sheaf *sheaf = kzalloc(struct_size(sheaf, objects,
 +	struct slab_sheaf *sheaf;
 +
++	/* Never charge shared global sheaf metadata to caller's obj_cgroup. */
++	gfp = (gfp & GFP_RECLAIM_MASK) | __GFP_NOWARN;
 +	if (s->sheaf_capacity == 32 && sheaf_cache_32)
 +		sheaf = kmem_cache_zalloc(sheaf_cache_32, gfp);
 +	else if (s->sheaf_capacity == 16 && sheaf_cache_16)
@@ -161,10 +163,10 @@ index ee709d2f3..e71604dd9 100644
 +
 +	sheaf_cache_32 = kmem_cache_create("slab_sheaf_32",
 +			struct_size_t(struct slab_sheaf, objects, 32), 0,
-+			SLAB_NO_MERGE | SLAB_PANIC, NULL);
++			SLAB_NO_MERGE | SLAB_PANIC | SLAB_NO_OBJ_EXT, NULL);
 +	sheaf_cache_16 = kmem_cache_create("slab_sheaf_16",
 +			struct_size_t(struct slab_sheaf, objects, 16), 0,
-+			SLAB_NO_MERGE | SLAB_PANIC, NULL);
++			SLAB_NO_MERGE | SLAB_PANIC | SLAB_NO_OBJ_EXT, NULL);
 +
 +	for (type = 0; type < NR_KMALLOC_TYPES; type++) {
 +		if (type != KMALLOC_NORMAL && type != KMALLOC_RECLAIM &&

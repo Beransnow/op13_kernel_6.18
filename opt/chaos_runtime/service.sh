@@ -135,7 +135,8 @@ apply_net() {
     w /proc/sys/net/core/default_qdisc fq
   fi
   w /proc/sys/net/ipv4/tcp_slow_start_after_idle 0
-  w /proc/sys/net/ipv4/tcp_ecn 3
+  # Keep passive ECN (2): active AccECN (3) adds 2x SYN timeout (~3s) on ECN-hostile cellular NATs.
+  w /proc/sys/net/ipv4/tcp_ecn 2
   w /proc/sys/net/ipv4/tcp_fastopen 3
   w /proc/sys/net/ipv4/tcp_notsent_lowat 131072
   w /proc/sys/net/core/rps_sock_flow_entries 32768

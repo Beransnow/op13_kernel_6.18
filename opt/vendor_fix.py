@@ -74,23 +74,21 @@ FIXES = [
          "extern struct static_key_false __scx_enabled;\n",
          "chaos-soc kgsl header"),
     _ins(_KGSL, "",
-         "\tif ((stats->total_time == 0) ||\n\t\t(priv->bin.total_time < FLOOR) ||\n"
-         "\t\t(unsigned int) priv->bin.busy_time < MIN_BUSY) {\n\t\treturn 0;\n\t}\n",
-         "\t/* op13 fork: chaos-soc kgsl lookahead (opt/vendor_fix.py) */\n"
-         f"\tif ({_KGSL_COND}) {{\n"
-         "\t\tu32 step = READ_ONCE(chaos_soc_ctrl.gpu_min_boost);\n"
-         "\t\tint cur_lv = devfreq_get_freq_level(devfreq, stats->current_frequency);\n"
-         "\t\tif (step && cur_lv > 0) {\n"
-         "\t\t\tint dst_lv = max(0, cur_lv - (int)step);\n"
-         "\t\t\t*freq = devfreq->profile->freq_table[dst_lv];\n"
-         "\t\t\tatomic64_inc(&chaos_soc_ctrl.kgsl_boosts);\n\t\t\treturn 0;\n\t\t}\n\t}\n",
-         "chaos-soc kgsl lookahead"),
-    _ins(_KGSL, "",
          "\tif (val) {\n\t\tlevel += val;\n\t\tlevel = max(level, 0);\n"
          "\t\tlevel = min_t(int, level, devfreq->profile->max_state - 1);\n\t}\n",
-         "\t/* op13 fork: chaos-soc kgsl hold (opt/vendor_fix.py) */\n"
-         f"\tif (val > 0 && {_KGSL_COND}) {{\n\t\tval = 0;\n\t\tatomic64_inc(&chaos_soc_ctrl.kgsl_boosts);\n\t}}\n",
-         "chaos-soc kgsl hold"),
+         "\t/* op13 fork: chaos-soc kgsl lookahead+hold v2 (opt/vendor_fix.py) */\n"
+         f"\tif ({_KGSL_COND}) {{\n"
+         "\t\tif (val > 0) {\n"
+         "\t\t\tval = 0;\n"
+         "\t\t\tatomic64_inc(&chaos_soc_ctrl.kgsl_boosts);\n"
+         "\t\t} else if (val == 0) {\n"
+         "\t\t\tu32 step = READ_ONCE(chaos_soc_ctrl.gpu_min_boost);\n"
+         "\t\t\tint mid_lv = (int)(devfreq->profile->max_state >> 1);\n"
+         "\t\t\tif (step && level > mid_lv) {\n"
+         "\t\t\t\tval = -min_t(int, (int)step, level - mid_lv);\n"
+         "\t\t\t\tatomic64_inc(&chaos_soc_ctrl.kgsl_boosts);\n"
+         "\t\t\t}\n\t\t}\n\t}\n",
+         "chaos-soc kgsl lookahead+hold v2"),
     # sched_assist_locking
     _ins(_LOCK, "#include <trace/hooks/sched.h>\n", "",
          "#include <linux/static_key.h>\n\n"

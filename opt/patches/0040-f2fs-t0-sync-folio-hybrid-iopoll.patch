@@ -20,7 +20,7 @@ index 8636a55de..c0340b839 100644
  
  #include "f2fs.h"
  #include "node.h"
-@@ -2968,6 +2968,34 @@ static int f2fs_read_data_large_folio(struct inode *inode,
+@@ -2968,6 +2968,39 @@ static int f2fs_read_data_large_folio(struct inode *inode,
   * This function was originally taken from fs/mpage.c, and customized for f2fs.
   * Major change was from block_size == page_size in f2fs by default.
   */
@@ -31,22 +31,27 @@ index 8636a55de..c0340b839 100644
 +
 +	/*
 +	 * SAFETY: HCTX_TYPE_POLL queues (UFS 4.0 MCQ poll_queues) raise no IRQ,
-+	 * so we hold a bio reference and poll until folio_end_read() unlocks
-+	 * the folio (yielding on need_resched() so higher-prio tasks run).
++	 * so we hold a bio reference (raising __bi_cnt to 2) and poll until
++	 * f2fs_read_end_io() drops its ref (__bi_cnt -> 1) after folio_end_read().
++	 * Tracking __bi_cnt instead of folio_test_locked(folio) prevents spinning
++	 * on an unrelated concurrent locker after our bio already finished, and
++	 * exiting immediately if dm/blk clears REQ_POLLED or bi_cookie avoids
++	 * 100% CPU busy-spin on IRQ/requeue fallback (caller sleeps in folio_wait_locked).
 +	 */
 +	bio->bi_opf |= REQ_POLLED;
 +	bio_get(bio);
 +	f2fs_submit_read_bio(sbi, bio, DATA);
 +
-+	while (folio_test_locked(folio)) {
++	while (atomic_read_acquire(&bio->__bi_cnt) > 1) {
++		if (READ_ONCE(bio->bi_cookie) == BLK_QC_T_NONE ||
++		    !(READ_ONCE(bio->bi_opf) & REQ_POLLED))
++			break;
 +		bio_poll(bio, NULL, BLK_POLL_ONESHOT);
 +		spins++;
-+		if (!folio_test_locked(folio))
++		if (atomic_read_acquire(&bio->__bi_cnt) <= 1)
 +			break;
-+		if (need_resched())
-+			cond_resched();
-+		else
-+			cpu_relax();
++		cond_resched();
++		cpu_relax();
 +	}
 +	chaos_soc_iopoll_record(spins);
 +	bio_put(bio);

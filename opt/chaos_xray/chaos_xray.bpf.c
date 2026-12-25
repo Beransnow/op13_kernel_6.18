@@ -197,19 +197,9 @@ int tp_sched_waking_prog(struct tp_sched_waking *ctx)
 	return 0;
 }
 
-struct tp_sched_switch {
-	u64 pad0;
-	char prev_comm[16];
-	s32 prev_pid;
-	s32 prev_prio;
-	s64 prev_state;
-	char next_comm[16];
-	s32 next_pid;
-	s32 next_prio;
-};
-
-SEC("tp/sched/sched_switch")
-int tp_sched_switch_prog(struct tp_sched_switch *ctx)
+SEC("raw_tp/sched_switch")
+int BPF_PROG(tp_sched_switch_prog, bool preempt, struct task_struct *prev,
+	     struct task_struct *next)
 {
 	u64 now = bpf_ktime_get_ns();
 	u32 zero = 0;
@@ -227,9 +217,19 @@ int tp_sched_switch_prog(struct tp_sched_switch *ctx)
 		}
 	}
 
-	s32 npid = ctx->next_pid;
+	s32 npid = BPF_CORE_READ(next, pid);
+	s32 ntgid = BPF_CORE_READ(next, tgid);
+	s32 nprio = BPF_CORE_READ(next, prio);
+	s32 ppid = BPF_CORE_READ(prev, pid);
+	char ncomm[16] = {};
+	char pcomm[16] = {};
+
+	BPF_CORE_READ_STR_INTO(&ncomm, next, comm);
+	BPF_CORE_READ_STR_INTO(&pcomm, prev, comm);
+
 	if (npid > 0) {
 		u32 nkey = (u32)npid;
+		u32 tgid_key = ntgid > 0 ? (u32)ntgid : nkey;
 		struct waking_info *wi = bpf_map_lookup_elem(&waking_map, &nkey);
 		if (wi && wi->ts_ns > 0 && now > wi->ts_ns) {
 			u32 delay_us = (u32)((now - wi->ts_ns) / 1000ULL);
@@ -237,7 +237,7 @@ int tp_sched_switch_prog(struct tp_sched_switch *ctx)
 			u32 thresh = (c && c->sched_thresh_us) ? c->sched_thresh_us : 4000U;
 			u32 filter = c ? c->filter_tgid : 0;
 
-			if (delay_us >= thresh && ctx->next_prio <= 125) {
+			if (delay_us >= thresh && nprio <= 125) {
 				struct xray_event *ev = bpf_ringbuf_reserve(&rb, sizeof(*ev), 0);
 				if (ev) {
 					__builtin_memset(ev, 0, sizeof(*ev));
@@ -245,15 +245,15 @@ int tp_sched_switch_prog(struct tp_sched_switch *ctx)
 					ev->kind = XRAY_EV_SCHED_STALL;
 					ev->delay_us = delay_us;
 					ev->pid = nkey;
-					ev->tgid = nkey;
+					ev->tgid = tgid_key;
 					ev->peer_pid = wi->waker_pid;
-					ev->hog_pid = ctx->prev_pid > 0 ? (u32)ctx->prev_pid : 0;
+					ev->hog_pid = ppid > 0 ? (u32)ppid : 0;
 					ev->cpu = bpf_get_smp_processor_id();
-					ev->aux0 = (u32)ctx->next_prio;
-					copy_comm(ev->comm, ctx->next_comm);
+					ev->aux0 = (u32)nprio;
+					copy_comm(ev->comm, ncomm);
 					copy_comm(ev->peer_comm, wi->waker_comm);
-					copy_comm(ev->hog_comm, ctx->prev_comm);
-					if (filter == 0 || filter == nkey) {
+					copy_comm(ev->hog_comm, pcomm);
+					if (filter == 0 || filter == tgid_key) {
 						bpf_ringbuf_submit(ev, 0);
 						if (st)
 							__sync_fetch_and_add(&st->ev_sched, 1);
@@ -263,7 +263,7 @@ int tp_sched_switch_prog(struct tp_sched_switch *ctx)
 				} else if (st) {
 					__sync_fetch_and_add(&st->rb_drops, 1);
 				}
-				struct xray_proc_stat *nps = get_or_init_proc(nkey, ctx->next_comm);
+				struct xray_proc_stat *nps = get_or_init_proc(tgid_key, ncomm);
 				if (nps)
 					__sync_fetch_and_add(&nps->sched_stalls, 1);
 			}
@@ -275,8 +275,8 @@ int tp_sched_switch_prog(struct tp_sched_switch *ctx)
 		cr->start_ns = now;
 		if (npid > 0) {
 			cr->pid = (u32)npid;
-			cr->tgid = (u32)npid;
-			copy_comm(cr->comm, ctx->next_comm);
+			cr->tgid = ntgid > 0 ? (u32)ntgid : (u32)npid;
+			copy_comm(cr->comm, ncomm);
 		} else {
 			cr->pid = 0;
 			cr->tgid = 0;

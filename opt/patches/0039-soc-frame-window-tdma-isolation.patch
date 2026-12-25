@@ -25,7 +25,7 @@ diff --git a/include/linux/chaos_soc.h b/include/linux/chaos_soc.h
  #define CHAOS_SOC_T0_SLOTS	8
  
  struct chaos_soc_ctrl {
-@@ -19,22 +22,53 @@
+@@ -19,22 +22,55 @@
  	u64 gpu_boost_until_ns;
  	u32 ddr_boost_pct;
  	u64 ddr_boost_until_ns;
@@ -41,6 +41,8 @@ diff --git a/include/linux/chaos_soc.h b/include/linux/chaos_soc.h
 +	atomic64_t tdma_kswapd_yields;
 +	atomic64_t iopoll_hits;
 +	atomic64_t iopoll_spins;
++	u64 frame_gate_epoch_ns;
++	u64 frame_gate_cool_until_ns;
  } ____cacheline_aligned;
  
 +enum chaos_tdma_kind {
@@ -91,7 +93,7 @@ diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
  };
  EXPORT_SYMBOL_GPL(chaos_soc_ctrl);
  
-@@ -106,16 +106,61 @@
+@@ -106,16 +106,81 @@
  }
  EXPORT_SYMBOL_GPL(chaos_soc_task_is_t0);
  
@@ -125,11 +127,31 @@ diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
 +}
 +EXPORT_SYMBOL_GPL(chaos_soc_tdma_yield);
 +
++static bool chaos_soc_t0_match(const struct task_struct *p)
++{
++	u32 tgid;
++	u64 now;
++	int i;
++
++	if (!static_branch_unlikely(&__scx_enabled) || !p)
++		return false;
++	tgid = (u32)p->tgid;
++	if (!tgid)
++		return false;
++	now = ktime_get_ns();
++	for (i = 0; i < CHAOS_SOC_T0_SLOTS; i++) {
++		if (READ_ONCE(chaos_soc_ctrl.t0_tgids[i]) == tgid &&
++		    now < READ_ONCE(chaos_soc_ctrl.t0_until_ns[i]))
++			return true;
++	}
++	return false;
++}
++
 +bool chaos_soc_iopoll_allowed(const struct task_struct *p)
 +{
 +	if (!(READ_ONCE(chaos_soc_ctrl.enable_mask) & CHAOS_SOC_EN_IOPOLL))
 +		return false;
-+	return chaos_soc_task_is_t0(p);
++	return chaos_soc_t0_match(p);
 +}
 +EXPORT_SYMBOL_GPL(chaos_soc_iopoll_allowed);
 +
@@ -164,13 +186,34 @@ diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
  	return count;
  }
  
-@@ -7124,6 +7169,10 @@
+@@ -7124,6 +7169,31 @@
  			irq_work_queue(&chaos_dcvs_irq_work);
  		}
  	}
++	if ((flags & CHAOS_SOC_EN_ADIOS) &&
++	    (en & (CHAOS_SOC_EN_ADIOS | CHAOS_SOC_EN_IOPOLL)) && t0_tgid) {
++		u32 slot = t0_tgid & (CHAOS_SOC_T0_SLOTS - 1);
++		WRITE_ONCE(chaos_soc_ctrl.t0_tgids[slot], t0_tgid);
++		WRITE_ONCE(chaos_soc_ctrl.t0_until_ns[slot], now + 80000000ULL);
++	}
 +	if ((flags & CHAOS_SOC_EN_FRAME_GATE) && (en & CHAOS_SOC_EN_FRAME_GATE)) {
-+		/* Bounded 12ms (~1.4 frames @ 120Hz) TDMA quiet window; self-expires on idle. */
-+		WRITE_ONCE(chaos_soc_ctrl.frame_gate_until_ns, now + 12000000ULL);
++		u64 cool = READ_ONCE(chaos_soc_ctrl.frame_gate_cool_until_ns);
++
++		/* Duty-cycle guard: max 160ms continuous gating, then 40ms open maintenance slot. */
++		if (!cool || now >= cool) {
++			u64 ep = READ_ONCE(chaos_soc_ctrl.frame_gate_epoch_ns);
++
++			if (!ep || now <= ep || (now - ep) > 200000000ULL) {
++				WRITE_ONCE(chaos_soc_ctrl.frame_gate_epoch_ns, now);
++				WRITE_ONCE(chaos_soc_ctrl.frame_gate_until_ns, now + 12000000ULL);
++			} else if ((now - ep) >= 160000000ULL) {
++				WRITE_ONCE(chaos_soc_ctrl.frame_gate_cool_until_ns, now + 40000000ULL);
++				WRITE_ONCE(chaos_soc_ctrl.frame_gate_epoch_ns, 0ULL);
++				WRITE_ONCE(chaos_soc_ctrl.frame_gate_until_ns, 0ULL);
++			} else {
++				WRITE_ONCE(chaos_soc_ctrl.frame_gate_until_ns, now + 12000000ULL);
++			}
++		}
 +	}
  }
  
@@ -218,11 +261,13 @@ index aed39084c..18965975c 100644
  
  #include "f2fs.h"
  #include "node.h"
-@@ -124,6 +125,13 @@ static int gc_thread_func(void *data)
+@@ -124,6 +125,15 @@ static int gc_thread_func(void *data)
  			goto next;
  		}
  
-+		if (chaos_soc_tdma_yield(CHAOS_TDMA_GC)) {
++		if (sbi->gc_mode == GC_NORMAL &&
++		    !has_not_enough_free_secs(sbi, 0, 0) &&
++		    chaos_soc_tdma_yield(CHAOS_TDMA_GC)) {
 +			increase_sleep_time(gc_th, &wait_ms);
 +			f2fs_up_write_trace(&sbi->gc_lock, &gc_control.lc);
 +			stat_io_skip_bggc_count(sbi);
@@ -244,17 +289,20 @@ index e59604391..71893947a 100644
  #include "internal.h"
  
  /*
-@@ -2246,6 +2247,16 @@ static long wb_writeback(struct bdi_writeback *wb,
+@@ -2246,6 +2247,19 @@ static long wb_writeback(struct bdi_writeback *wb,
  		if (work->for_background && !wb_over_bg_thresh(wb))
  			break;
  
 +		/*
 +		 * TDMA frame-window gate: yield non-sync background/kupdate
 +		 * dirty writeback during active display frame windows so UFS
-+		 * queues stay exclusive to foreground rendering.
++		 * queues stay exclusive to foreground rendering. Stop yielding
++		 * once dirty pages exceed 6.25% of RAM so writers never hit
++		 * dirty_ratio (10%) stalls in balance_dirty_pages().
 +		 */
 +		if ((work->for_background || work->for_kupdate) &&
 +		    work->sync_mode == WB_SYNC_NONE &&
++		    global_node_page_state(NR_FILE_DIRTY) < (totalram_pages() >> 4) &&
 +		    chaos_soc_tdma_yield(CHAOS_TDMA_WB))
 +			break;
 +

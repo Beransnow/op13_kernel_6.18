@@ -309,7 +309,7 @@ if [ -z "${KBUILD_BUILD_TIMESTAMP:-}" ]; then
 	fi
 fi
 export KBUILD_BUILD_TIMESTAMP
-if [ -z "${OP13_SYM_ORDER:-}" ] && [ -f "$ROOT/opt/pgo/hot_syms.order" ]; then
+if [ -z "${OP13_SYM_ORDER:-}" ] && [ "${OP13_PGO:-off}" != "use" ] && [ -f "$ROOT/opt/pgo/hot_syms.order" ]; then
 	export OP13_SYM_ORDER="$ROOT/opt/pgo/hot_syms.order"
 fi'''
 

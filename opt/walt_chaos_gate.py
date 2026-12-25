@@ -58,6 +58,16 @@ WALT_FIXES = [
           "\tif (!wrq->window_start || wts->mark_start == wallclock)\n\t\treturn;\n\n",
           "\tif (unlikely(!raw_spin_is_locked(&rq->__lock))) {\n",
           "walt ravg scx transition guard"),
+    _gate("walt_lb.c",
+          "static void walt_nohz_balancer_kick(void *unused, struct rq *rq,\n"
+          "\t\t\t\t    unsigned int *flags, int *done)\n{\n"
+          "\tif (unlikely(walt_disabled))\n\t\treturn;\n",
+          "\t*done = 1;\n",
+          "walt_lb nohz_balancer_kick", sep=""),
+    _gate("walt.c",
+          "\twalt_lb_tick(rq);\n\n",
+          "\t/* IPC based smart FMAX */\n",
+          "walt tick smart_fmax", sep=""),
 ]
 
 PENALTY_FIXES = [

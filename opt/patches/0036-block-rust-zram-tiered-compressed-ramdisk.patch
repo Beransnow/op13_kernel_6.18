@@ -377,7 +377,7 @@ new file mode 100644
 index 000000000..af0242a53
 --- /dev/null
 +++ b/drivers/block/rust_zram/rust_zram_main.rs
-@@ -0,0 +1,732 @@
+@@ -0,0 +1,729 @@
 +// SPDX-License-Identifier: GPL-2.0
 +//! Pure-Rust in-kernel tiered compressed RAM block device (`rust_zram`).
 +
@@ -869,7 +869,6 @@ index 000000000..af0242a53
 +    fn recompress_cold_sweep(&self, max_shards: usize) -> u64 {
 +        let mut promoted = 0u64;
 +        let start = self.recomp_cursor.fetch_add(max_shards, Ordering::Relaxed);
-+        let mut sc = self.scratches[0].lock();
 +
 +        for step in 0..max_shards {
 +            let si = (start + step) & (NR_SHARDS - 1);
@@ -891,47 +890,45 @@ index 000000000..af0242a53
 +                    continue;
 +                }
 +
-+                let Scratch {
-+                    ref mut out,
-+                    ref mut hc_head,
-+                    ref mut hc_prev,
-+                    ref mut tmp_page,
-+                    ..
-+                } = *sc;
++                /* Acquire scratch per page so we never hold a SpinLock across thousands of pages. */
++                let hc_chunk = {
++                    let mut sc = self.scratches[0].lock();
++                    let Scratch {
++                        ref mut out,
++                        ref mut hc_head,
++                        ref mut hc_prev,
++                        ref mut tmp_page,
++                        ..
++                    } = *sc;
 +
-+                let page_arr: &mut [u8; PAGE_BYTES] = match tmp_page.as_mut_slice().try_into() {
-+                    Ok(a) => a,
-+                    Err(_) => continue,
-+                };
-+                if !lz4::decompress_4k(&c.data, page_arr) {
-+                    continue;
-+                }
-+                let Some(hc_len) = lz4::compress_hc(
-+                    page_arr,
-+                    out.as_mut_slice(),
-+                    hc_head.as_mut_slice(),
-+                    hc_prev.as_mut_slice(),
-+                ) else {
-+                    continue;
-+                };
-+                if hc_len + HC_MIN_SAVING > old_len {
-+                    continue;
-+                }
-+
-+                let Ok(mut v) = KVec::with_capacity(hc_len, GFP_ATOMIC) else {
-+                    continue;
-+                };
-+                if v.extend_from_slice(&out[..hc_len], GFP_ATOMIC).is_err() {
-+                    continue;
-+                }
-+                let Ok(hc_chunk) = Arc::new(
-+                    Chunk {
-+                        hash: c.hash,
-+                        data: v,
-+                    },
-+                    GFP_ATOMIC,
-+                ) else {
-+                    continue;
++                    let page_arr: &mut [u8; PAGE_BYTES] = match tmp_page.as_mut_slice().try_into() {
++                        Ok(a) => a,
++                        Err(_) => continue,
++                    };
++                    if !lz4::decompress_4k(&c.data, page_arr) {
++                        continue;
++                    }
++                    let Some(hc_len) = lz4::compress_hc(
++                        page_arr,
++                        out.as_mut_slice(),
++                        hc_head.as_mut_slice(),
++                        hc_prev.as_mut_slice(),
++                    ) else {
++                        continue;
++                    };
++                    if hc_len + HC_MIN_SAVING > old_len {
++                        continue;
++                    }
++                    let Ok(mut v) = KVec::with_capacity(hc_len, GFP_ATOMIC) else {
++                        continue;
++                    };
++                    if v.extend_from_slice(&out[..hc_len], GFP_ATOMIC).is_err() {
++                        continue;
++                    }
++                    match Arc::new(Chunk { hash: c.hash, data: v }, GFP_ATOMIC) {
++                        Ok(ch) => ch,
++                        Err(_) => continue,
++                    }
 +                };
 +
 +                let old = {

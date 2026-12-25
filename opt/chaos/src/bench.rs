@@ -392,14 +392,36 @@ pub fn cmd_bench_abba(args: &[String]) -> i32 {
     let was_paused = Path::new(CHAOS_MPC_PAUSE_FILE).exists();
     let pw = read_battery_power(cell_mult);
 
+    let p0_max = fs::read_to_string("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let p6_max = fs::read_to_string("/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let batt_stat = fs::read_to_string("/sys/class/power_supply/battery/status")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+
     println!(
         "=== chaos v9.0 Zero-Unload ABBA Benchmark ({secs}s/workload, A=v8.0-static vs B=v9.0-MPC) ==="
     );
     println!(
-        "power_mode: {} | rls_updates={} | theta_c0={:.2} theta_c1={:.2}",
+        "env_check : p0_max={}kHz p6_max={}kHz batt_status={} power_mode={} | rls_updates={} theta=[c0={:.2},c1={:.2}]",
+        p0_max,
+        p6_max,
+        batt_stat,
         if pw.discharging { "battery_2s_live" } else { "usb_em_physics" },
         em.rls_updates, em.theta[0], em.theta[1]
     );
+    if p0_max.parse::<u64>().unwrap_or(0) < 3_000_000 || p6_max.parse::<u64>().unwrap_or(0) < 3_500_000 {
+        println!("  WARN: CPU scaling_max_freq is throttled/screen-off ({p0_max}/{p6_max}); results will be distorted!");
+    }
+    if !pw.discharging {
+        println!("  NOTE: USB/charging connected (status={batt_stat}); battery mW is not measured (using EM physics model only).");
+    }
 
     let a1 = run_one_phase("A1:static", false, &em, secs, cell_mult);
     let b1 = run_one_phase("B1:mpc   ", true, &em, secs, cell_mult);

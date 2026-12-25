@@ -120,7 +120,7 @@ new file mode 100644
 index 000000000..ac7dd70d0
 --- /dev/null
 +++ b/mm/memcomp/dedup.h
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,162 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _MM_MEMCOMP_DEDUP_H
 +#define _MM_MEMCOMP_DEDUP_H
@@ -233,10 +233,8 @@ index 000000000..ac7dd70d0
 +		entry->compr_len = compr_len;
 +		entry->compr_flags = compr_flags;
 +		refcount_set(&entry->refcnt, 1);
-+		hash_add(mc16_dedup_content_ht, &entry->hash_node,
-+			 hash_64(hash, MC16_DEDUP_HASH_BITS));
-+		hash_add(mc16_dedup_handle_ht, &entry->handle_node,
-+			 hash_long(handle, MC16_DEDUP_HASH_BITS));
++		hash_add(mc16_dedup_content_ht, &entry->hash_node, hash);
++		hash_add(mc16_dedup_handle_ht, &entry->handle_node, handle);
 +		mc16_dedup_entries++;
 +		inserted = true;
 +	}
@@ -263,8 +261,7 @@ index 000000000..ac7dd70d0
 +	struct mc16_dedup_entry *entry;
 +
 +	spin_lock(&mc16_dedup_lock);
-+	hash_for_each_possible(mc16_dedup_handle_ht, entry, handle_node,
-+			       hash_long(handle, MC16_DEDUP_HASH_BITS)) {
++	hash_for_each_possible(mc16_dedup_handle_ht, entry, handle_node, handle) {
 +		if (entry->handle != handle)
 +			continue;
 +		if (!refcount_dec_and_test(&entry->refcnt)) {
@@ -362,6 +359,16 @@ index 8b84a9089..08485f9f3 100644
  	u8 *hc_buf;
  	unsigned int level;
  	unsigned int tmpl_level;
+@@ -61,8 +62,8 @@ static struct memcomp_recomp memcomp_recomp = {
+ 
+ static inline bool memcomp_recomp_active(void)
+ {
+ 	return READ_ONCE(memcomp_recomp.ready) &&
+-	       READ_ONCE(memcomp_recomp.enabled) &&
++	       (READ_ONCE(memcomp_recomp.enabled) || mc16_dedup_active()) &&
+ 	       static_branch_likely(&memcomp_direct_lz4);
+ }
+ 
 @@ -83,7 +84,7 @@ static void memcomp_recomp_dict_refresh(unsigned int level)
  static inline void
  mc16_recomp_commit_locked(struct memcomp_ref *ref, struct mc16_view *view,
@@ -382,7 +389,7 @@ index 8b84a9089..08485f9f3 100644
  	if (view->member) {
  		if (view->member->payload_charge >= delta) {
  			view->member->payload_charge -= delta;
-@@ -122,17 +127,106 @@ static inline bool mc16_recomp_mark(struct memcomp_ref *ref,
+@@ -122,17 +127,107 @@ static inline bool mc16_recomp_mark(struct memcomp_ref *ref,
  	return marked;
  }
  
@@ -417,7 +424,7 @@ index 8b84a9089..08485f9f3 100644
 +		cand_flags = entry->compr_flags;
 +		tried[nr_tried++] = cand_handle;
 +		if (cand_handle == old_handle || !cand_len ||
-+		    cand_len > PAGE_SIZE) {
++		    cand_len > PAGE_SIZE || cand_len > old_bytes) {
 +			mc16_dedup_put(0, cand_handle);
 +			continue;
 +		}
@@ -463,6 +470,7 @@ index 8b84a9089..08485f9f3 100644
 +		if (freed) {
 +			memcomp_compressed_bytes_sub(old_bytes);
 +			atomic64_add(old_bytes, &rc->saved_bytes);
++			atomic64_add(old_bytes, &mc16_dedup_saved_bytes);
 +		}
 +		atomic64_inc(&mc16_dedup_hits);
 +		*outcome = MC16_RECOMP_DONE;
@@ -489,7 +497,7 @@ index 8b84a9089..08485f9f3 100644
  	void *src;
  
  	lock = memcomp_lock_of(ref->token);
-@@ -176,6 +270,13 @@ static enum mc16_recomp_outcome memcomp_recomp_slot(struct memcomp_ref *ref)
+@@ -176,6 +270,36 @@ static enum mc16_recomp_outcome memcomp_recomp_slot(struct memcomp_ref *ref)
  	if (ret)
  		return MC16_RECOMP_ABORTED;
  
@@ -498,6 +506,29 @@ index 8b84a9089..08485f9f3 100644
 +		if (memcomp_recomp_dedup(ref, rc, old_handle, old_bytes, hash,
 +					 &outcome))
 +			return outcome;
++		/* Dedup-only mode when recomp_enable=0: index existing block and skip LZ4HC. */
++		if (!READ_ONCE(rc->enabled)) {
++			entry = mc16_dedup_alloc();
++			if (entry) {
++				mutex_lock(lock);
++				if (mc16_view_locked(ref, &view) &&
++				    mc16_flags_valid(*view.flags) &&
++				    mc16_flags_state(*view.flags) == MC16_STORED &&
++				    *view.word == old_handle &&
++				    (u32)*view.length + 1 == old_bytes &&
++				    !(*view.flags & (MC16_F_REFRESH_PENDING | MC16_F_DEDUP))) {
++					u16 fl = (*view.flags & MC16_F_DICT) ? MC16_F_DICT : 0;
++
++					if (mc16_dedup_insert(entry, hash, old_handle, old_bytes, fl)) {
++						*view.flags |= MC16_F_DEDUP | MC16_F_RECOMPRESSED;
++						entry = NULL;
++					}
++				}
++				mutex_unlock(lock);
++				mc16_dedup_free(entry);
++			}
++			goto skip;
++		}
 +	}
 +
  	level = READ_ONCE(rc->level);

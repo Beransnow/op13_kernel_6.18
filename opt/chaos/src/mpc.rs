@@ -151,12 +151,16 @@ impl MpcController {
         } else {
             0.0
         };
-        let vsync_rescue_rate = if tel.d_vsync_pulses >= 2 {
-            (tel.d_vsync_rescues as f64 / tel.d_vsync_pulses as f64).min(1.0)
+        // v7.0 g_vsync.rescues counts per-task wakeups in the last 35% of a frame (normal smooth
+        // scrolling produces 0.3..0.6 rescues/pulse). Only treat VSYNC as overload when BOTH
+        // rescues/pulse > 1.5 (multi-thread frame squeeze) AND real T0 tail latency is rising.
+        let vsync_overload = if tel.d_vsync_pulses >= 3 && lat_violation > 0.005 {
+            let ratio = tel.d_vsync_rescues as f64 / tel.d_vsync_pulses as f64;
+            ((ratio - 1.5).max(0.0) * 0.04).min(0.08)
         } else {
             0.0
         };
-        let lat_err = (lat_violation + 0.5 * vsync_rescue_rate) - LAT_TARGET_RATE;
+        let lat_err = (lat_violation + vsync_overload) - LAT_TARGET_RATE;
         // Asymmetric step: fast boost on latency spike, smooth decay when calm.
         let lat_step = if lat_err > 0.0 { 1.6 } else { 0.35 };
         self.dual_lat = (self.dual_lat + lat_step * lat_err).clamp(0.0, 2.0);
@@ -563,5 +567,30 @@ mod tests {
         assert!(mpc.dual_therm > 0.5, "dual_therm did not react: {}", mpc.dual_therm);
         assert_ne!(therm_lut.flags & CHAOS_MPC_F_THERM_GUARD, 0);
         assert!(therm_lut.c1_perf_cap >= 640 && therm_lut.c1_perf_cap <= 960);
+    }
+
+    #[test]
+    fn test_smooth_ui_vsync_rescues_do_not_falsely_spike_dual_lat() {
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let mut mpc = MpcController::new(em);
+
+        // Simulate smooth 60/120Hz scrolling (e.g. X/Twitter): ~55% rescues/pulse, clean T0 lat.
+        let mut scroll = base_tel();
+        scroll.d_vsync_pulses = 60;
+        scroll.d_vsync_rescues = 33;
+        scroll.d_lat_lt50 = 400;
+        scroll.d_lat_lt200 = 80;
+        scroll.d_lat_lt500 = 5;
+        scroll.d_lat_lt2m = 1;
+        for i in 1..=20 {
+            scroll.now_ns += 100_000_000 * i;
+            let _ = mpc.step(&scroll);
+        }
+        assert!(
+            mpc.dual_lat < 0.05,
+            "smooth scrolling must not saturate dual_lat: got {}",
+            mpc.dual_lat
+        );
     }
 }

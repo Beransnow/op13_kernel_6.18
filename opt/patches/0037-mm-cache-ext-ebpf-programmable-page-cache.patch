@@ -710,7 +710,7 @@ diff --git a/mm/coldstart_prefetch.c b/mm/coldstart_prefetch.c
 index 1111111..2222222 100644
 --- a/mm/coldstart_prefetch.c
 +++ b/mm/coldstart_prefetch.c
-@@ -47,6 +47,51 @@ static atomic64_t cs_stat_prefetched = ATOMIC64_INIT(0);
+@@ -47,6 +47,53 @@ static atomic64_t cs_stat_prefetched = ATOMIC64_INIT(0);
  static atomic64_t cs_stat_skipped = ATOMIC64_INIT(0);
  static struct workqueue_struct *cs_ra_wq;
  
@@ -732,6 +732,8 @@ index 1111111..2222222 100644
 +	u32 slot = (u32)atomic_inc_return(&cs_prot_idx) & (CS_PROT_SLOTS - 1);
 +	u64 until = ktime_get_ns() + CS_PROT_TTL_NS;
 +
++	WRITE_ONCE(cs_prot_ring[slot].until_ns, 0);
++	smp_wmb();
 +	WRITE_ONCE(cs_prot_ring[slot].dev, inode->i_sb->s_dev);
 +	WRITE_ONCE(cs_prot_ring[slot].ino, inode->i_ino);
 +	smp_wmb();

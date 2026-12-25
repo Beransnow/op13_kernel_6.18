@@ -102,10 +102,10 @@ if os.environ.get("OP13_RUST_LTO", "1") == "1":
 
 if os.environ.get("OP13_SYM_ORDER_EN", "1") == "1":
     edit("Makefile", _LTO_BLK, _LTO_BLK +
-         "# op13 fork: hot symbol ordering (opt/thinlto.py)\n"
-         "ifdef CONFIG_LTO_CLANG\nifneq ($(OP13_SYM_ORDER),)\n"
+         "# op13 fork: hot symbol ordering (non-PGO only; PGO uses --call-graph-profile-sort=cdsort) (opt/thinlto.py)\n"
+         "ifdef CONFIG_LTO_CLANG\nifneq ($(OP13_PGO),use)\nifneq ($(OP13_SYM_ORDER),)\n"
          "LDFLAGS_vmlinux += --symbol-ordering-file=$(OP13_SYM_ORDER) --no-warn-symbol-ordering\n"
-         "endif\nendif\n",
+         "endif\nendif\nendif\n",
          done="# op13 fork: hot symbol ordering")
 
 print(f"thinlto: {len(changed)} changes" + (f" ({', '.join(changed)})" if changed else ""))

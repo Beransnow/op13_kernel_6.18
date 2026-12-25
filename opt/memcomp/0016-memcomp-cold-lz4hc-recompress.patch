@@ -22,7 +22,7 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
 new file mode 100644
 --- /dev/null
 +++ b/mm/memcomp/recomp.h
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,369 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _MM_MEMCOMP_RECOMP_H
 +#define _MM_MEMCOMP_RECOMP_H
@@ -270,8 +270,8 @@ new file mode 100644
 +			mc16_ref_put(&refs[i]);
 +	}
 +out:
-+	schedule_delayed_work(&rc->work, idle ? MC16_RECOMP_IDLE_PERIOD :
-+						 MC16_RECOMP_PERIOD);
++	queue_delayed_work(system_power_efficient_wq, &rc->work,
++			   idle ? MC16_RECOMP_IDLE_PERIOD : MC16_RECOMP_PERIOD);
 +}
 +
 +static void memcomp_recomp_start(void)
@@ -292,7 +292,8 @@ new file mode 100644
 +	INIT_DELAYED_WORK(&rc->work, memcomp_recomp_workfn);
 +	/* Pairs with the workfn's active() check before it touches any of it. */
 +	smp_store_release(&rc->ready, true);
-+	schedule_delayed_work(&rc->work, MC16_RECOMP_PERIOD);
++	queue_delayed_work(system_power_efficient_wq, &rc->work,
++			   MC16_RECOMP_PERIOD);
 +	return;
 +
 +fail:

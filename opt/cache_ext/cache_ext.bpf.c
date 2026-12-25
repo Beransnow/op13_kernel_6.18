@@ -171,8 +171,9 @@ int BPF_PROG(op13_folio_evict, const struct cache_ext_folio_ctx *fctx)
 
 	st = bpf_map_lookup_elem(&inode_tbl, &key);
 
-	/* 1. Streaming / sequential scan pollution: evict immediately. */
-	if (en_evict && !is_exec_or_ro && !is_mapped && (flags & CE_F_F2FS)) {
+	/* 1. Streaming / sequential scan pollution: evict immediately (never bypass dirty folios). */
+	if (en_evict && !is_exec_or_ro && !is_mapped &&
+	    !(flags & CE_F_DIRTY) && (flags & CE_F_F2FS)) {
 		__u32 thresh = is_fg ? stream_thresh : bg_stream_thresh;
 
 		if (st && st->seq_run >= thresh && st->refaults == 0) {
@@ -191,14 +192,10 @@ int BPF_PROG(op13_folio_evict, const struct cache_ext_folio_ctx *fctx)
 	if (!en_protect)
 		goto out_default;
 
-	/* 2. Direct synergy with chaos_soc T0 foreground critical threads. */
-	if (fctx->is_t0) {
-		if (st_cnt)
-			st_cnt->evict_protect_t0++;
-		return CE_VERDICT_PROTECT;
-	}
-
-	/* 2b. Direct bridge with 0035 coldstart_prefetch during app launch. */
+	/* 2. Direct bridge with 0035 coldstart_prefetch during app launch.
+	 * (Note: fctx->is_t0 is intentionally NOT used here — in kswapd it is 0,
+	 * and in T0 direct reclaim protecting arbitrary background files worsens T0 latency.)
+	 */
 	if (flags & CE_F_COLDSTART) {
 		if (st_cnt)
 			st_cnt->evict_protect_coldstart++;
@@ -276,13 +273,20 @@ int BPF_PROG(op13_choose_reclaim_type, const struct cache_ext_reclaim_ctx *rctx)
 	}
 
 	if (now > rs->last_ns && (now - rs->last_ns) >= RECLAIM_WIN_NS) {
+		__u64 elapsed = now - rs->last_ns;
 		__u64 cur_f = rctx->file_refaults;
 		__u64 cur_a = rctx->anon_refaults;
 
-		rs->win_dfile = cur_f >= rs->prev_file_refaults
-			? (cur_f - rs->prev_file_refaults) : 0;
-		rs->win_danon = cur_a >= rs->prev_anon_refaults
-			? (cur_a - rs->prev_anon_refaults) : 0;
+		if (elapsed > (RECLAIM_WIN_NS << 1)) {
+			/* Idle gap > 500ms: re-baseline without acting on stale cumulative deltas. */
+			rs->win_dfile = 0;
+			rs->win_danon = 0;
+		} else {
+			rs->win_dfile = cur_f >= rs->prev_file_refaults
+				? (cur_f - rs->prev_file_refaults) : 0;
+			rs->win_danon = cur_a >= rs->prev_anon_refaults
+				? (cur_a - rs->prev_anon_refaults) : 0;
+		}
 		rs->prev_file_refaults = cur_f;
 		rs->prev_anon_refaults = cur_a;
 		rs->last_ns = now;
@@ -291,8 +295,12 @@ int BPF_PROG(op13_choose_reclaim_type, const struct cache_ext_reclaim_ctx *rctx)
 	df = rs->win_dfile;
 	da = rs->win_danon;
 
-	/* File cache thrashing: push cold anon into memcomp/swap first. */
-	if (df >= 16 && df > (da << 1) &&
+	/* File cache thrashing: push cold anon into memcomp/swap in kswapd only
+	 * (never force foreground/T0 direct reclaimers into sync anon compression,
+	 * preserving 0013 memcomp direct_swappiness=60 policy).
+	 */
+	if (!rctx->is_t0 && rctx->swappiness > 60 &&
+	    df >= 16 && df > (da << 1) &&
 	    rctx->nr_anon_pages >= 16384 &&
 	    rctx->nr_anon_pages > (rctx->nr_file_pages >> 1)) {
 		if (st_cnt)

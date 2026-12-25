@@ -63,6 +63,12 @@ pub struct MpcController {
     prev_t_c1: f64,
     prev_lut: ChaosMpcLut,
     saved_rls_updates: u64,
+    // 1Hz fuel-gauge synchronized RLS accumulator (prevents 10Hz-vs-1Hz lag corruption).
+    rls_phi_sum: [f64; crate::energy::RLS_DIM],
+    rls_phi_n: u32,
+    rls_c01_min: f64,
+    rls_c01_max: f64,
+    rls_prev_meas_mw: f64,
 }
 
 impl MpcController {
@@ -80,11 +86,24 @@ impl MpcController {
             prev_t_c1: 38.0,
             prev_lut: ChaosMpcLut::default(),
             saved_rls_updates,
+            rls_phi_sum: [0.0; crate::energy::RLS_DIM],
+            rls_phi_n: 0,
+            rls_c01_min: f64::MAX,
+            rls_c01_max: 0.0,
+            rls_prev_meas_mw: 0.0,
         }
     }
 
+    pub fn reset_rls_window(&mut self) {
+        self.rls_phi_sum = [0.0; crate::energy::RLS_DIM];
+        self.rls_phi_n = 0;
+        self.rls_c01_min = f64::MAX;
+        self.rls_c01_max = 0.0;
+        self.rls_prev_meas_mw = 0.0;
+    }
+
     pub fn maybe_persist_rls(&mut self) {
-        if self.em.rls_updates >= self.saved_rls_updates + 20 {
+        if self.em.rls_updates >= self.saved_rls_updates + 5 {
             self.em.save_rls_state(RLS_STATE_PATH);
             self.saved_rls_updates = self.em.rls_updates;
         }
@@ -111,9 +130,47 @@ impl MpcController {
             tel.ipc,
             tel.mem_stall_frac,
         );
-        let pred_mw = self
-            .em
-            .update_rls(&phi, tel.power.meas_power_mw, tel.power.discharging);
+        let pred_mw = self.em.predict_mw(&phi);
+        if tel.power.discharging && tel.power.meas_power_mw > 150.0 {
+            let c01 = phi[0] + phi[1];
+            for i in 0..crate::energy::RLS_DIM {
+                self.rls_phi_sum[i] += phi[i];
+            }
+            self.rls_phi_n += 1;
+            self.rls_c01_min = self.rls_c01_min.min(c01);
+            self.rls_c01_max = self.rls_c01_max.max(c01);
+
+            // Fuel gauge (battery/current_now) refreshes at ~1Hz (~10 ticks of 100ms).
+            // Update RLS once per ~1s window using 1s-averaged phi, rejecting workload step-edges
+            // where the fuel gauge's 1s integration window still lags behind CPU state.
+            let fg_changed = self.rls_prev_meas_mw > 0.0
+                && (tel.power.meas_power_mw - self.rls_prev_meas_mw).abs() > 2.0;
+            if self.rls_phi_n >= 10 || (fg_changed && self.rls_phi_n >= 7) {
+                let n = self.rls_phi_n as f64;
+                let mut phi_avg = [0.0; crate::energy::RLS_DIM];
+                for i in 0..crate::energy::RLS_DIM {
+                    phi_avg[i] = self.rls_phi_sum[i] / n;
+                }
+                let avg_c01 = phi_avg[0] + phi_avg[1];
+                let phi_steady = (self.rls_c01_max - self.rls_c01_min) <= 0.45 * avg_c01 + 140.0;
+                let fg_steady = self.rls_prev_meas_mw <= 0.0
+                    || (tel.power.meas_power_mw - self.rls_prev_meas_mw).abs() <= 900.0;
+                if phi_steady && fg_steady {
+                    let _ = self.em.update_rls(&phi_avg, tel.power.meas_power_mw, true);
+                }
+                self.rls_phi_sum = [0.0; crate::energy::RLS_DIM];
+                self.rls_phi_n = 0;
+                self.rls_c01_min = f64::MAX;
+                self.rls_c01_max = 0.0;
+                self.rls_prev_meas_mw = tel.power.meas_power_mw;
+            }
+        } else {
+            self.rls_phi_sum = [0.0; crate::energy::RLS_DIM];
+            self.rls_phi_n = 0;
+            self.rls_c01_min = f64::MAX;
+            self.rls_c01_max = 0.0;
+            self.rls_prev_meas_mw = 0.0;
+        }
         self.last_pred_mw = pred_mw;
         self.last_meas_mw = if tel.power.discharging {
             tel.power.meas_power_mw
@@ -370,7 +427,7 @@ impl MpcController {
                 // - COMPUTE gets <= 690 even when solo so high-IPC threads always reach 4.09 GHz C1
                 // - MEMWALL/GPU stay >= 840 to prevent wasteful C1 migration of stalled threads.
                 let (lo, hi) = match m_idx {
-                    CHAOS_MCLASS_COMPUTE => (500u16, if s_idx == 0 { 690 } else if s_idx == 1 { 650 } else { 580 }),
+                    CHAOS_MCLASS_COMPUTE => (480u16, if s_idx == 0 { 660 } else if s_idx == 1 { 620 } else { 560 }),
                     CHAOS_MCLASS_BALANCED => (540u16, if s_idx == 0 { 775 } else if s_idx == 1 { 730 } else if s_idx == 2 { 660 } else { 580 }),
                     CHAOS_MCLASS_GPU => (800u16, 920u16),
                     CHAOS_MCLASS_MEMWALL => (840u16, 920u16),
@@ -391,7 +448,7 @@ impl MpcController {
             let alpha = freq_elasticity(m_ipc, m_stall);
             // Optimal headroom increases with frequency elasticity & latency dual, decreases with thermal dual.
             let base_hr = match m_idx {
-                CHAOS_MCLASS_COMPUTE => 109.0 + 4.5 * self.dual_lat - 2.5 * self.dual_therm,
+                CHAOS_MCLASS_COMPUTE => 111.0 + 4.5 * self.dual_lat - 2.5 * self.dual_therm,
                 CHAOS_MCLASS_BALANCED => 105.0 + 4.0 * self.dual_lat - 2.0 * self.dual_therm,
                 CHAOS_MCLASS_MEMWALL => 101.0 + 1.5 * self.dual_lat - 1.0 * self.dual_therm,
                 CHAOS_MCLASS_GPU => 102.0 + 2.0 * self.dual_lat - 1.0 * self.dual_therm,
@@ -401,15 +458,13 @@ impl MpcController {
             headroom[m_idx] = hr;
 
             // Solve C0 perf ceiling for low-elasticity tasks (or thermal derating):
-            // Marginal cost of raising C0 above 2.91GHz (perf=690, cost=2626) -> 3.53GHz (cost=3702)
-            // is +41% energy/work; for memory-stalled tasks (alpha<=0.62), capping C0 at 650..720
-            // cuts wasted V^2*f energy while preserving >96% throughput!
+            // Marginal cost of raising C0 above 2.75GHz (perf=649, cost=2417) -> 3.53GHz (cost=3702)
+            // is +53% energy/work; capping MEMWALL near 665 preserves ~95-96% DRAM throughput while
+            // slicing off the entire 2.92..3.53GHz voltage cliff.
             c0_cap[m_idx] = match m_idx {
                 CHAOS_MCLASS_MEMWALL => {
-                    // C0 local perf=640 ~= 2.40 GHz (cost 2074 vs 3702 @ 3.53 GHz = -44% energy/work,
-                    // preserving >96% DRAM-bound throughput while eliminating the 2.75..3.53 GHz cliff).
-                    let cap = 640.0 + 40.0 * self.dual_lat - 40.0 * self.dual_therm;
-                    cap.round().clamp(520.0, 720.0) as u16
+                    let cap = 665.0 + 40.0 * self.dual_lat - 40.0 * self.dual_therm;
+                    cap.round().clamp(540.0, 740.0) as u16
                 }
                 CHAOS_MCLASS_GPU => {
                     let cap = 680.0 + 35.0 * self.dual_lat - 40.0 * self.dual_therm;

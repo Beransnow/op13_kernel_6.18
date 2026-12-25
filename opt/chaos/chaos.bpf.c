@@ -1636,6 +1636,7 @@ static __always_inline void cctx_account_busy(struct cpu_ctx *cctx, s32 cpu,
 		if (delta > MAX_DUR_CLAMP_NS)
 			delta = MAX_DUR_CLAMP_NS;
 		cctx->busy_ns += delta;
+		cctx->busy_total_ns += delta;
 	}
 	cctx->last_busy_ts = now;
 	if (is_stop) {
@@ -2979,7 +2980,6 @@ void BPF_STRUCT_OPS(chaos_stopping, struct task_struct *p, bool runnable)
 		dur = now - tctx->last_run_ts;
 		if (dur > MAX_DUR_CLAMP_NS)
 			dur = MAX_DUR_CLAMP_NS;
-		cctx->busy_total_ns += dur;
 
 		tctx->run_avg_ns = tctx->run_avg_ns
 			? (tctx->run_avg_ns * 3 + dur) >> 2

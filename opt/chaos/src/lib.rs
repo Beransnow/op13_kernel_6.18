@@ -382,11 +382,12 @@ fn cmd_guard(args: &[String]) -> i32 {
                 let tel = hub.sample();
                 let lut = mpc_ctl.step(&tel);
                 let _ = hub.write_lut(&lut);
-                if tick_idx % 300 == 0 {
+                if tick_idx % 100 == 0 {
                     mpc_ctl.maybe_persist_rls();
                 }
             } else {
                 hub.reset_deltas();
+                mpc_ctl.reset_rls_window();
             }
             if fast_cycles > 0 {
                 fast_cycles -= 1;

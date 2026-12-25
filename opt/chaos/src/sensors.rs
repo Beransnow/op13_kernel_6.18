@@ -252,6 +252,38 @@ impl ThermalPaths {
     }
 }
 
+/// Read per-CPU (busy_jiffies, total_jiffies) from `/proc/stat` for exact uninterrupted busy accounting.
+pub fn read_proc_stat_cpus() -> [(u64, u64); CHAOS_NR_CPUS] {
+    let mut out = [(0u64, 0u64); CHAOS_NR_CPUS];
+    let Ok(txt) = fs::read_to_string("/proc/stat") else {
+        return out;
+    };
+    for line in txt.lines() {
+        let Some(rest) = line.strip_prefix("cpu") else {
+            continue;
+        };
+        let mut it = rest.split_whitespace();
+        let Some(idx_s) = it.next() else {
+            continue;
+        };
+        let Ok(cpu) = idx_s.parse::<usize>() else {
+            continue;
+        };
+        if cpu >= CHAOS_NR_CPUS {
+            continue;
+        }
+        let mut cols = [0u64; 8];
+        for c in &mut cols {
+            *c = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        }
+        // user + nice + system + irq + softirq + steal
+        let busy = cols[0] + cols[1] + cols[2] + cols[5] + cols[6] + cols[7];
+        let total = busy + cols[3] + cols[4]; // + idle + iowait
+        out[cpu] = (busy, total);
+    }
+    out
+}
+
 pub fn read_time_in_state(policy_cpu: u32) -> Vec<(u32, u64)> {
     let path = format!("/sys/devices/system/cpu/cpufreq/policy{policy_cpu}/stats/time_in_state");
     let Ok(txt) = fs::read_to_string(&path) else {
@@ -332,7 +364,7 @@ pub struct SensorHub {
     prev_ns: u64,
     prev_c0_tis: Vec<(u32, u64)>,
     prev_c1_tis: Vec<(u32, u64)>,
-    prev_busy_ns: [u64; CHAOS_NR_CPUS],
+    prev_proc_stat: [(u64, u64); CHAOS_NR_CPUS],
     prev_stats: [u64; STAT_NR],
     prev_vsync_pulses: u64,
     prev_vsync_rescues: u64,
@@ -365,7 +397,7 @@ impl SensorHub {
             prev_ns: 0,
             prev_c0_tis: Vec::new(),
             prev_c1_tis: Vec::new(),
-            prev_busy_ns: [0; CHAOS_NR_CPUS],
+            prev_proc_stat: [(0, 0); CHAOS_NR_CPUS],
             prev_stats: [0; STAT_NR],
             prev_vsync_pulses: 0,
             prev_vsync_rescues: 0,
@@ -422,11 +454,23 @@ impl SensorHub {
         self.prev_c0_tis = cur_c0_tis;
         self.prev_c1_tis = cur_c1_tis;
 
+        let cur_proc_stat = read_proc_stat_cpus();
         let mut cpu_busy_frac = [0.0f64; CHAOS_NR_CPUS];
         let mut cpu_util = [0u32; CHAOS_NR_CPUS];
         let mut ipc_sum = 0.0f64;
         let mut stall_sum = 0.0f64;
         let mut ipc_w = 0.0f64;
+
+        for cpu in 0..CHAOS_NR_CPUS {
+            if self.initialized {
+                let db = cur_proc_stat[cpu].0.saturating_sub(self.prev_proc_stat[cpu].0);
+                let dt = cur_proc_stat[cpu].1.saturating_sub(self.prev_proc_stat[cpu].1);
+                if dt > 0 {
+                    cpu_busy_frac[cpu] = (db as f64 / dt as f64).clamp(0.0, 1.0);
+                }
+            }
+        }
+        self.prev_proc_stat = cur_proc_stat;
 
         if self.fd_snap >= 0 {
             for cpu in 0..CHAOS_NR_CPUS {
@@ -443,14 +487,7 @@ impl SensorHub {
                     let stale_idle =
                         sn.is_busy == 0 && now_ns.saturating_sub(sn.update_ns) > 50_000_000;
                     cpu_util[cpu] = if stale_idle { 0 } else { sn.util_ewma };
-                    let db = if self.initialized {
-                        sn.busy_total_ns.saturating_sub(self.prev_busy_ns[cpu])
-                    } else {
-                        0
-                    };
-                    self.prev_busy_ns[cpu] = sn.busy_total_ns;
-                    let bf = (db as f64 / dt_ns.max(1) as f64).clamp(0.0, 1.0);
-                    cpu_busy_frac[cpu] = bf;
+                    let bf = cpu_busy_frac[cpu];
                     if sn.ipc_x100 > 0 && bf > 0.02 {
                         ipc_sum += (sn.ipc_x100 as f64 / 100.0) * bf;
                         stall_sum += (sn.mem_stall_pct as f64 / 100.0) * bf;

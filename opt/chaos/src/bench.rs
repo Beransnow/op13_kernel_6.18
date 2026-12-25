@@ -12,44 +12,29 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::abi::{
-    chaos_ffi_map_lookup, close, ChaosCpuSnap, ChaosMpcLut, CHAOS_NR_CPUS, CHAOS_PIN_CPU_SNAP,
-    STAT_C1_PROMOTE, STAT_DVFS_SET, STAT_LAT_GE8M, STAT_LAT_LT200, STAT_LAT_LT2M, STAT_LAT_LT50,
-    STAT_LAT_LT500, STAT_LAT_LT8M, STAT_MPC_FALLBACK, STAT_MPC_LUT_HIT, STAT_PMU_MEMWALL_SAVE,
+    ChaosMpcLut, CHAOS_NR_CPUS, STAT_C1_PROMOTE, STAT_DVFS_SET, STAT_LAT_GE8M, STAT_LAT_LT200,
+    STAT_LAT_LT2M, STAT_LAT_LT50, STAT_LAT_LT500, STAT_LAT_LT8M, STAT_MPC_FALLBACK,
+    STAT_MPC_LUT_HIT, STAT_PMU_MEMWALL_SAVE,
 };
 use crate::energy::EnergyModel;
 use crate::sensors::{
-    bpf_open_pinned, diff_time_in_state, read_battery_power, read_mpc_lut_pinned,
+    diff_time_in_state, read_battery_power, read_mpc_lut_pinned, read_proc_stat_cpus,
     read_stats_totals_pinned, read_time_in_state, write_mpc_lut_pinned,
 };
-use std::ffi::c_void;
 
-fn read_cpu_busy_ns_all() -> [u64; CHAOS_NR_CPUS] {
-    let mut out = [0u64; CHAOS_NR_CPUS];
-    let fd = bpf_open_pinned(CHAOS_PIN_CPU_SNAP);
-    if fd < 0 {
-        return out;
-    }
-    for cpu in 0..CHAOS_NR_CPUS {
-        let key = cpu as u32;
-        let mut sn = ChaosCpuSnap::default();
-        if unsafe {
-            chaos_ffi_map_lookup(
-                fd,
-                &key as *const u32 as *const c_void,
-                &mut sn as *mut ChaosCpuSnap as *mut c_void,
-            ) == 0
-        } {
-            out[cpu] = sn.busy_total_ns;
-        }
-    }
-    unsafe { close(fd) };
-    out
-}
-
-fn measured_cluster_cores(pre: &[u64; CHAOS_NR_CPUS], post: &[u64; CHAOS_NR_CPUS], elapsed_s: f64, fb_c0: f64, fb_c1: f64) -> (f64, f64) {
-    let denom = (elapsed_s * 1e9).max(1.0);
-    let c0: f64 = (0..6).map(|i| post[i].saturating_sub(pre[i]) as f64 / denom).sum();
-    let c1: f64 = (6..8).map(|i| post[i].saturating_sub(pre[i]) as f64 / denom).sum();
+fn measured_cluster_cores(
+    pre: &[(u64, u64); CHAOS_NR_CPUS],
+    post: &[(u64, u64); CHAOS_NR_CPUS],
+    fb_c0: f64,
+    fb_c1: f64,
+) -> (f64, f64) {
+    let frac = |i: usize| -> f64 {
+        let db = post[i].0.saturating_sub(pre[i].0);
+        let dt = post[i].1.saturating_sub(pre[i].1);
+        if dt > 0 { (db as f64 / dt as f64).clamp(0.0, 1.0) } else { 0.0 }
+    };
+    let c0: f64 = (0..6).map(frac).sum();
+    let c1: f64 = (6..8).map(frac).sum();
     if c0 + c1 > 0.2 {
         (c0.clamp(0.0, 6.0), c1.clamp(0.0, 2.0))
     } else {
@@ -70,9 +55,11 @@ struct PhaseMetrics {
     memwall_c0_mhz: f64,
     memwall_em_mw: f64,
     memwall_mj_per_mstep: f64,
+    memwall_batt_mw: f64,
     compute_gops_s: f64,
     compute_em_mw: f64,
     compute_mj_per_gop: f64,
+    compute_batt_mw: f64,
     t0_lat_n: u64,
     t0_lt200_pct: f64,
     t0_ge500_pct: f64,
@@ -116,6 +103,26 @@ pub fn set_mpc_paused(paused: bool) -> bool {
     }
 }
 
+/// Wait for workload duration while polling 2S battery power after fuel-gauge settle (~1.2s).
+fn sleep_and_sample_batt(t0: Instant, dur_s: u64, cell_mult: f64) -> f64 {
+    let deadline = t0 + Duration::from_secs(dur_s);
+    let settle = t0 + Duration::from_millis(if dur_s >= 3 { 1200 } else { 400 });
+    let mut sum = 0.0f64;
+    let mut n = 0u32;
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(rem.min(Duration::from_millis(400)));
+        if Instant::now() >= settle {
+            let pw = read_battery_power(cell_mult);
+            if pw.discharging && pw.meas_power_mw > 100.0 {
+                sum += pw.meas_power_mw;
+                n += 1;
+            }
+        }
+    }
+    if n > 0 { sum / n as f64 } else { 0.0 }
+}
+
 /// Workload 1: Coupled-rail mixed load (1 heavy high-IPC thread + 4 medium duty-cycled siblings).
 fn run_coupled_mixed(em: &EnergyModel, dur_s: u64, cell_mult: f64) -> (f64, f64, f64, f64, f64) {
     let stop = Arc::new(AtomicBool::new(false));
@@ -124,7 +131,7 @@ fn run_coupled_mixed(em: &EnergyModel, dur_s: u64, cell_mult: f64) -> (f64, f64,
 
     let p0_pre = read_time_in_state(0);
     let p6_pre = read_time_in_state(6);
-    let busy_pre = read_cpu_busy_ns_all();
+    let busy_pre = read_proc_stat_cpus();
     let t0 = Instant::now();
 
     // 1 heavy compute thread (continuous ALU/FMA chain)
@@ -145,7 +152,8 @@ fn run_coupled_mixed(em: &EnergyModel, dur_s: u64, cell_mult: f64) -> (f64, f64,
         ho.store(iters, Ordering::Relaxed);
     });
 
-    // 4 sibling medium-load threads (~32% duty cycle: 1.6ms work + 3.4ms sleep)
+    // 4 sibling fixed-work periodic threads (~524k ops per 5ms frame -> ~30% duty on C0 @ 1GHz,
+    // prevents higher C0 voltage rail from artificially padding dummy wall-clock sibling ops).
     let mut sib_handles = Vec::new();
     for tid in 0..4u64 {
         let st = stop.clone();
@@ -153,53 +161,49 @@ fn run_coupled_mixed(em: &EnergyModel, dur_s: u64, cell_mult: f64) -> (f64, f64,
         sib_handles.push(thread::spawn(move || {
             let mut acc: u64 = 0x1234_5678u64.wrapping_add(tid * 97);
             let mut iters = 0u64;
+            let period = Duration::from_millis(5);
+            let mut next_frame = Instant::now();
             while !st.load(Ordering::Relaxed) {
-                let burst_end = Instant::now() + Duration::from_micros(1600);
-                while Instant::now() < burst_end {
+                for _ in 0..1024 {
                     for _ in 0..512 {
                         acc = acc.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
                     }
                     iters += 512;
                 }
-                thread::sleep(Duration::from_micros(3400));
+                next_frame += period;
+                let now = Instant::now();
+                if next_frame > now {
+                    thread::sleep(next_frame - now);
+                } else {
+                    next_frame = now;
+                }
             }
             std::hint::black_box(acc);
             so.fetch_add(iters, Ordering::Relaxed);
         }));
     }
 
-    let mut batt_sum = 0.0f64;
-    let mut batt_n = 0u32;
-    let deadline = t0 + Duration::from_secs(dur_s);
-    while Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(250));
-        let pw = read_battery_power(cell_mult);
-        if pw.discharging && pw.meas_power_mw > 100.0 {
-            batt_sum += pw.meas_power_mw;
-            batt_n += 1;
-        }
-    }
+    let batt_mw = sleep_and_sample_batt(t0, dur_s, cell_mult);
     stop.store(true, Ordering::Relaxed);
     let _ = h_handle.join();
     for h in sib_handles {
         let _ = h.join();
     }
     let elapsed = t0.elapsed().as_secs_f64().max(0.1);
-    let busy_post = read_cpu_busy_ns_all();
+    let busy_post = read_proc_stat_cpus();
     let p0_d = diff_time_in_state(&p0_pre, &read_time_in_state(0));
     let p6_d = diff_time_in_state(&p6_pre, &read_time_in_state(6));
 
-    let (c0_cores, c1_cores) = measured_cluster_cores(&busy_pre, &busy_post, elapsed, 1.80, 0.55);
+    let (c0_cores, c1_cores) = measured_cluster_cores(&busy_pre, &busy_post, 1.80, 0.55);
     let (c0_mhz, c0_mw) = tis_avg_mhz_and_em_mw(em, 0, &p0_d, c0_cores);
     let (c1_mhz, c1_mw) = tis_avg_mhz_and_em_mw(em, 1, &p6_d, c1_cores);
     let total_ops = heavy_ops.load(Ordering::Relaxed) + sib_ops.load(Ordering::Relaxed);
     let mops_s = (total_ops as f64 / 1e6) / elapsed;
-    let batt_mw = if batt_n > 0 { batt_sum / batt_n as f64 } else { 0.0 };
     (mops_s, c0_mhz, c1_mhz, c0_mw + c1_mw, batt_mw)
 }
 
 /// Workload 2: Pure DRAM memory-wall pointer chasing over 48 MiB array (4x > 12 MiB Oryon L2).
-fn run_memwall(em: &EnergyModel, dur_s: u64) -> (f64, f64, f64, f64) {
+fn run_memwall(em: &EnergyModel, dur_s: u64, cell_mult: f64) -> (f64, f64, f64, f64, f64) {
     // 48 MiB random cacheline-strided permutation (786,432 x 64B cachelines = 50.3 MiB)
     const LINES: usize = 786_432;
     let mut next = vec![0u32; LINES * 16];
@@ -222,7 +226,7 @@ fn run_memwall(em: &EnergyModel, dur_s: u64) -> (f64, f64, f64, f64) {
 
     let p0_pre = read_time_in_state(0);
     let p6_pre = read_time_in_state(6);
-    let busy_pre = read_cpu_busy_ns_all();
+    let busy_pre = read_proc_stat_cpus();
     let t0 = Instant::now();
 
     let mut handles = Vec::new();
@@ -244,32 +248,32 @@ fn run_memwall(em: &EnergyModel, dur_s: u64) -> (f64, f64, f64, f64) {
         }));
     }
 
-    thread::sleep(Duration::from_secs(dur_s));
+    let batt_mw = sleep_and_sample_batt(t0, dur_s, cell_mult);
     stop.store(true, Ordering::Relaxed);
     for h in handles {
         let _ = h.join();
     }
     let elapsed = t0.elapsed().as_secs_f64().max(0.1);
-    let busy_post = read_cpu_busy_ns_all();
+    let busy_post = read_proc_stat_cpus();
     let p0_d = diff_time_in_state(&p0_pre, &read_time_in_state(0));
     let p6_d = diff_time_in_state(&p6_pre, &read_time_in_state(6));
-    let (c0_cores, c1_cores) = measured_cluster_cores(&busy_pre, &busy_post, elapsed, 1.85, 0.25);
+    let (c0_cores, c1_cores) = measured_cluster_cores(&busy_pre, &busy_post, 1.85, 0.25);
     let (c0_mhz, c0_mw) = tis_avg_mhz_and_em_mw(em, 0, &p0_d, c0_cores);
     let (_c1_mhz, c1_mw) = tis_avg_mhz_and_em_mw(em, 1, &p6_d, c1_cores);
     let em_mw = c0_mw + c1_mw;
     let msteps = steps.load(Ordering::Relaxed) as f64 / 1e6;
     let msteps_s = msteps / elapsed;
     let mj_per_mstep = (em_mw * elapsed) / msteps.max(1e-6);
-    (msteps_s, c0_mhz, em_mw, mj_per_mstep)
+    (msteps_s, c0_mhz, em_mw, mj_per_mstep, batt_mw)
 }
 
 /// Workload 3: High-IPC compute burst (2 full-utilization threads).
-fn run_compute(em: &EnergyModel, dur_s: u64) -> (f64, f64, f64) {
+fn run_compute(em: &EnergyModel, dur_s: u64, cell_mult: f64) -> (f64, f64, f64, f64) {
     let stop = Arc::new(AtomicBool::new(false));
     let ops = Arc::new(AtomicU64::new(0));
     let p0_pre = read_time_in_state(0);
     let p6_pre = read_time_in_state(6);
-    let busy_pre = read_cpu_busy_ns_all();
+    let busy_pre = read_proc_stat_cpus();
     let t0 = Instant::now();
 
     let mut handles = Vec::new();
@@ -296,23 +300,23 @@ fn run_compute(em: &EnergyModel, dur_s: u64) -> (f64, f64, f64) {
         }));
     }
 
-    thread::sleep(Duration::from_secs(dur_s));
+    let batt_mw = sleep_and_sample_batt(t0, dur_s, cell_mult);
     stop.store(true, Ordering::Relaxed);
     for h in handles {
         let _ = h.join();
     }
     let elapsed = t0.elapsed().as_secs_f64().max(0.1);
-    let busy_post = read_cpu_busy_ns_all();
+    let busy_post = read_proc_stat_cpus();
     let p0_d = diff_time_in_state(&p0_pre, &read_time_in_state(0));
     let p6_d = diff_time_in_state(&p6_pre, &read_time_in_state(6));
-    let (c0_cores, c1_cores) = measured_cluster_cores(&busy_pre, &busy_post, elapsed, 1.0, 1.0);
+    let (c0_cores, c1_cores) = measured_cluster_cores(&busy_pre, &busy_post, 1.0, 1.0);
     let (_c0_mhz, c0_mw) = tis_avg_mhz_and_em_mw(em, 0, &p0_d, c0_cores);
     let (_c1_mhz, c1_mw) = tis_avg_mhz_and_em_mw(em, 1, &p6_d, c1_cores);
     let em_mw = c0_mw + c1_mw;
     let gops = ops.load(Ordering::Relaxed) as f64 / 1e9;
     let gops_s = gops / elapsed;
     let mj_per_gop = (em_mw * elapsed) / gops.max(1e-6);
-    (gops_s, em_mw, mj_per_gop)
+    (gops_s, em_mw, mj_per_gop, batt_mw)
 }
 
 fn run_one_phase(label: &str, mpc_on: bool, em: &EnergyModel, secs: u64, cell_mult: f64) -> PhaseMetrics {
@@ -331,9 +335,10 @@ fn run_one_phase(label: &str, mpc_on: bool, em: &EnergyModel, secs: u64, cell_mu
 
     let (coupled_mops_s, coupled_c0_mhz, coupled_c1_mhz, coupled_em_mw, coupled_batt_mw) =
         run_coupled_mixed(em, secs, cell_mult);
-    let (memwall_msteps_s, memwall_c0_mhz, memwall_em_mw, memwall_mj_per_mstep) =
-        run_memwall(em, secs);
-    let (compute_gops_s, compute_em_mw, compute_mj_per_gop) = run_compute(em, secs);
+    let (memwall_msteps_s, memwall_c0_mhz, memwall_em_mw, memwall_mj_per_mstep, memwall_batt_mw) =
+        run_memwall(em, secs, cell_mult);
+    let (compute_gops_s, compute_em_mw, compute_mj_per_gop, compute_batt_mw) =
+        run_compute(em, secs, cell_mult);
 
     let st_post = read_stats_totals_pinned().unwrap_or([0; crate::abi::STAT_NR]);
     let d = |i: usize| st_post[i].saturating_sub(st_pre[i]);
@@ -365,9 +370,11 @@ fn run_one_phase(label: &str, mpc_on: bool, em: &EnergyModel, secs: u64, cell_mu
         memwall_c0_mhz,
         memwall_em_mw,
         memwall_mj_per_mstep,
+        memwall_batt_mw,
         compute_gops_s,
         compute_em_mw,
         compute_mj_per_gop,
+        compute_batt_mw,
         t0_lat_n: lat_n,
         t0_lt200_pct: lt200_pct,
         t0_ge500_pct: ge500_pct,
@@ -378,10 +385,10 @@ fn run_one_phase(label: &str, mpc_on: bool, em: &EnergyModel, secs: u64, cell_mu
         dvfs_sets: d(STAT_DVFS_SET),
     };
     println!(
-        "  [{label}] coupled={:.1}Mops/s (C0={:.0}MHz C1={:.0}MHz EM={:.0}mW) | memwall={:.2}Ms/s (C0={:.0}MHz {:.1}mJ/Ms) | compute={:.2}Gops/s ({:.1}mJ/Gop) | T0<200us={:.1}% >=500us={:.2}% | mpc_hit={} fb={}",
-        m.coupled_mops_s, m.coupled_c0_mhz, m.coupled_c1_mhz, m.coupled_em_mw,
-        m.memwall_msteps_s, m.memwall_c0_mhz, m.memwall_mj_per_mstep,
-        m.compute_gops_s, m.compute_mj_per_gop,
+        "  [{label}] coupled={:.1}Mops/s (C0={:.0}MHz C1={:.0}MHz EM={:.0}mW BATT={:.0}mW) | memwall={:.2}Ms/s (C0={:.0}MHz {:.1}mJ/Ms BATT={:.0}mW) | compute={:.2}Gops/s ({:.1}mJ/Gop BATT={:.0}mW) | T0<200us={:.1}% >=500us={:.2}% | mpc_hit={} fb={}",
+        m.coupled_mops_s, m.coupled_c0_mhz, m.coupled_c1_mhz, m.coupled_em_mw, m.coupled_batt_mw,
+        m.memwall_msteps_s, m.memwall_c0_mhz, m.memwall_mj_per_mstep, m.memwall_batt_mw,
+        m.compute_gops_s, m.compute_mj_per_gop, m.compute_batt_mw,
         m.t0_lt200_pct, m.t0_ge500_pct, m.mpc_hits, m.mpc_fallbacks
     );
     m
@@ -398,9 +405,11 @@ fn avg2(a: PhaseMetrics, b: PhaseMetrics) -> PhaseMetrics {
         memwall_c0_mhz: 0.5 * (a.memwall_c0_mhz + b.memwall_c0_mhz),
         memwall_em_mw: 0.5 * (a.memwall_em_mw + b.memwall_em_mw),
         memwall_mj_per_mstep: 0.5 * (a.memwall_mj_per_mstep + b.memwall_mj_per_mstep),
+        memwall_batt_mw: 0.5 * (a.memwall_batt_mw + b.memwall_batt_mw),
         compute_gops_s: 0.5 * (a.compute_gops_s + b.compute_gops_s),
         compute_em_mw: 0.5 * (a.compute_em_mw + b.compute_em_mw),
         compute_mj_per_gop: 0.5 * (a.compute_mj_per_gop + b.compute_mj_per_gop),
+        compute_batt_mw: 0.5 * (a.compute_batt_mw + b.compute_batt_mw),
         t0_lat_n: (a.t0_lat_n + b.t0_lat_n) / 2,
         t0_lt200_pct: 0.5 * (a.t0_lt200_pct + b.t0_lt200_pct),
         t0_ge500_pct: 0.5 * (a.t0_ge500_pct + b.t0_ge500_pct),
@@ -491,9 +500,12 @@ pub fn cmd_bench_abba(args: &[String]) -> i32 {
         a.coupled_em_mw, b.coupled_em_mw, pct(a.coupled_em_mw, b.coupled_em_mw),
     );
     if a.coupled_batt_mw > 0.0 && b.coupled_batt_mw > 0.0 {
+        let a_mj = a.coupled_batt_mw / a.coupled_mops_s.max(1e-6);
+        let b_mj = b.coupled_batt_mw / b.coupled_mops_s.max(1e-6);
         println!(
-            "  coupled_batt  : 2S_battery  A={:5.0} vs B={:5.0} mW ({:+5.1}%)",
+            "  coupled_batt  : 2S_battery  A={:5.0} vs B={:5.0} mW ({:+5.1}%) | batt_mJ/Mop A={:5.2} vs B={:5.2} ({:+5.1}%)",
             a.coupled_batt_mw, b.coupled_batt_mw, pct(a.coupled_batt_mw, b.coupled_batt_mw),
+            a_mj, b_mj, pct(a_mj, b_mj),
         );
     }
     println!(
@@ -502,11 +514,29 @@ pub fn cmd_bench_abba(args: &[String]) -> i32 {
         a.memwall_c0_mhz, b.memwall_c0_mhz, pct(a.memwall_c0_mhz, b.memwall_c0_mhz),
         a.memwall_mj_per_mstep, b.memwall_mj_per_mstep, pct(a.memwall_mj_per_mstep, b.memwall_mj_per_mstep),
     );
+    if a.memwall_batt_mw > 0.0 && b.memwall_batt_mw > 0.0 {
+        let a_mj = a.memwall_batt_mw / a.memwall_msteps_s.max(1e-6);
+        let b_mj = b.memwall_batt_mw / b.memwall_msteps_s.max(1e-6);
+        println!(
+            "  memwall_batt  : 2S_battery  A={:5.0} vs B={:5.0} mW ({:+5.1}%) | batt_mJ/Ms  A={:5.1} vs B={:5.1} ({:+5.1}%)",
+            a.memwall_batt_mw, b.memwall_batt_mw, pct(a.memwall_batt_mw, b.memwall_batt_mw),
+            a_mj, b_mj, pct(a_mj, b_mj),
+        );
+    }
     println!(
         "  compute_ipc   : throughput  A={:6.2} vs B={:6.2} Gops/s ({:+5.1}%) | E/work  A={:5.1} vs B={:5.1} mJ/Gop ({:+5.1}%)",
         a.compute_gops_s, b.compute_gops_s, pct(a.compute_gops_s, b.compute_gops_s),
         a.compute_mj_per_gop, b.compute_mj_per_gop, pct(a.compute_mj_per_gop, b.compute_mj_per_gop),
     );
+    if a.compute_batt_mw > 0.0 && b.compute_batt_mw > 0.0 {
+        let a_mj = a.compute_batt_mw / a.compute_gops_s.max(1e-6);
+        let b_mj = b.compute_batt_mw / b.compute_gops_s.max(1e-6);
+        println!(
+            "  compute_batt  : 2S_battery  A={:5.0} vs B={:5.0} mW ({:+5.1}%) | batt_mJ/Gop A={:5.1} vs B={:5.1} ({:+5.1}%)",
+            a.compute_batt_mw, b.compute_batt_mw, pct(a.compute_batt_mw, b.compute_batt_mw),
+            a_mj, b_mj, pct(a_mj, b_mj),
+        );
+    }
     println!(
         "  t0_wakeup_lat : <200us A={:5.1}% vs B={:5.1}% | >=500us A={:5.2}% vs B={:5.2}% | memwall_saves A={} vs B={} | mpc_hits B={}",
         a.t0_lt200_pct, b.t0_lt200_pct, a.t0_ge500_pct, b.t0_ge500_pct,

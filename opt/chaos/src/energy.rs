@@ -61,13 +61,17 @@ pub const SM8750_C1_OPPS: &[OppPoint] = &[
 ];
 
 /// Default physical parameter prior: [theta_c0, theta_c1, theta_gpu, theta_leak, theta_base_mw].
-/// EAS power units are scaled by 1e-3 in feature vectors (so 309k EAS -> 309.5 feature units).
-/// On Oryon SM8750, 1 C0 core @ 3.53 GHz ~ 1.4W => theta_c0 ~ 4.5 mW/kEAS;
-/// 1 C1 core @ 4.32 GHz ~ 3.2W => theta_c1 ~ 4.9 mW/kEAS.
-pub const THETA_PRIOR: [f64; RLS_DIM] = [4.5, 4.9, 2800.0, 120.0, 950.0];
-const THETA_MIN: [f64; RLS_DIM] = [1.5, 1.8, 400.0, 20.0, 200.0];
-const THETA_MAX: [f64; RLS_DIM] = [14.0, 16.0, 9000.0, 1200.0, 4500.0];
-const RLS_LAMBDA: f64 = 0.985;
+/// Calibrated against live OnePlus 13 2S battery telemetry:
+/// C0 @ 3.53 GHz (309.5 kEAS) ~ 1.3W/core => theta_c0 ~ 4.2 mW/kEAS;
+/// C1 @ 4.09 GHz (538.5 kEAS) ~ 2.05W/core => theta_c1 ~ 3.8 mW/kEAS;
+/// Screen-on idle baseline ~ 650 mW.
+pub const THETA_PRIOR: [f64; RLS_DIM] = [4.2, 3.8, 2800.0, 120.0, 650.0];
+const THETA_MIN: [f64; RLS_DIM] = [1.8, 1.8, 400.0, 30.0, 250.0];
+const THETA_MAX: [f64; RLS_DIM] = [10.0, 10.0, 8000.0, 600.0, 1600.0];
+const RLS_LAMBDA: f64 = 0.992;
+// OnePlus 13 2S fuel gauge has ~10 mA quantization (~88 mW LSB); R = sigma^2 = 100^2 mW^2.
+const RLS_MEAS_VAR: f64 = 10_000.0;
+const RLS_INIT_VAR: [f64; RLS_DIM] = [1.5, 1.5, 4e5, 4e3, 4e4];
 
 #[inline]
 pub fn arrhenius_leak(temp_c: f64) -> f64 {
@@ -76,9 +80,10 @@ pub fn arrhenius_leak(temp_c: f64) -> f64 {
 }
 
 /// Dynamic switching capacitance multiplier from hardware PMU IPC and memory-stall fraction.
+/// Memory stalls lower core ALU switching slightly while keeping L2/LLCC/DDR bus active.
 #[inline]
 pub fn activity_factor(ipc: f64, mem_stall_frac: f64) -> f64 {
-    (0.75 + 0.18 * ipc.clamp(0.2, 4.5) - 0.55 * mem_stall_frac.clamp(0.0, 1.0)).clamp(0.55, 1.35)
+    (0.78 + 0.16 * ipc.clamp(0.2, 4.5) - 0.25 * mem_stall_frac.clamp(0.0, 1.0)).clamp(0.65, 1.35)
 }
 
 /// Frequency-to-throughput elasticity: memory-bound threads gain less speedup from higher clocks.
@@ -104,9 +109,8 @@ impl EnergyModel {
             (SM8750_C0_OPPS.to_vec(), SM8750_C1_OPPS.to_vec())
         });
         let mut cov = [[0.0; RLS_DIM]; RLS_DIM];
-        let init_var = [4.0, 4.0, 1e6, 2e4, 2e5];
         for i in 0..RLS_DIM {
-            cov[i][i] = init_var[i];
+            cov[i][i] = RLS_INIT_VAR[i];
         }
         let mut em = Self {
             c0_opps,
@@ -123,9 +127,8 @@ impl EnergyModel {
     pub fn reset_rls(&mut self) {
         self.theta = THETA_PRIOR;
         self.cov = [[0.0; RLS_DIM]; RLS_DIM];
-        let init_var = [4.0, 4.0, 1e6, 2e4, 2e5];
         for i in 0..RLS_DIM {
-            self.cov[i][i] = init_var[i];
+            self.cov[i][i] = RLS_INIT_VAR[i];
         }
         self.rls_updates = 0;
         self.ema_err_mw = 0.0;
@@ -261,7 +264,7 @@ impl EnergyModel {
             }
             p_phi[i] = s;
         }
-        let mut denom = RLS_LAMBDA;
+        let mut denom = RLS_LAMBDA * RLS_MEAS_VAR;
         for i in 0..RLS_DIM {
             denom += phi[i] * p_phi[i];
         }
@@ -270,9 +273,16 @@ impl EnergyModel {
         }
 
         let mut k = [0.0f64; RLS_DIM];
+        // Tiny MAP prior anchor prevents unexcited features (e.g. GPU/C1 while idle) from drifting
+        // into boundary clamps while leaving excited parameters free to track hardware truth.
+        let exc_thresh = [15.0, 20.0, 0.05, 0.3, 0.1];
         for i in 0..RLS_DIM {
             k[i] = p_phi[i] / denom;
-            self.theta[i] = (self.theta[i] + k[i] * err).clamp(THETA_MIN[i], THETA_MAX[i]);
+            let mut next = self.theta[i] + k[i] * err;
+            if phi[i].abs() < exc_thresh[i] {
+                next += 0.005 * (THETA_PRIOR[i] - next);
+            }
+            self.theta[i] = next.clamp(THETA_MIN[i], THETA_MAX[i]);
         }
 
         // P = (1/lambda) * (P - K * (P*phi)^T), keep symmetric & positive diagonal floor

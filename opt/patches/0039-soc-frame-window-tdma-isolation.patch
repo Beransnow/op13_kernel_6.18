@@ -265,11 +265,11 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
 index 37262ccb4..d0004711f 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
-@@ -51,6 +51,8 @@
+@@ -51,7 +51,8 @@
  #include <linux/psi.h>
  #include <linux/pagewalk.h>
  #include <linux/ptshare.h>
-+#include <linux/cache_ext.h>
+ #include <linux/cache_ext.h>
 +#include <linux/chaos_soc.h>
  #include <linux/shmem_fs.h>
  #include <linux/ctype.h>

@@ -696,7 +696,8 @@ int tp_lock_contention_begin_prog(struct tp_lock_contention_begin *ctx)
 		return 0;
 
 	now = bpf_ktime_get_ns();
-	until = now + LOCK_KBOOST_TTL_NS;
+	/* LSB=1 marks exact kernel mutex/rwsem holder (grants C1 Prime escalation). */
+	until = (now + LOCK_KBOOST_TTL_NS) | 1ULL;
 	bpf_map_update_elem(&lock_boost_tid, &owner_pid, &until, BPF_ANY);
 	bpf_map_update_elem(&lock_contended_owner, &laddr, &owner_pid, BPF_ANY);
 	g_lock.kernel_boosts++;
@@ -772,11 +773,17 @@ int tp_sys_enter_futex_prog(struct tp_raw_sys_enter *ctx)
 			meta->t0_wait_ns = now;
 			meta->waiter_pid = cur_pid;
 			if (owner > 0 && owner != cur_pid) {
-				u64 until = now + LOCK_FBOOST_TTL_NS;
+				u64 *cur_u = bpf_map_lookup_elem(&lock_boost_tid, &owner);
 
-				bpf_map_update_elem(&lock_boost_tid, &owner, &until, BPF_ANY);
-				g_lock.futex_boosts++;
-				maybe_sync_lock_map();
+				/* Rate-limit LRU hash writes on high-frequency condvars (4ms hysteresis). */
+				if (!cur_u || *cur_u <= now + (LOCK_FBOOST_TTL_NS >> 1)) {
+					/* LSB=0 marks userspace futex holder (T0 + BG-jail break). */
+					u64 until = (now + LOCK_FBOOST_TTL_NS) & ~1ULL;
+
+					bpf_map_update_elem(&lock_boost_tid, &owner, &until, BPF_ANY);
+					g_lock.futex_boosts++;
+					maybe_sync_lock_map();
+				}
 			}
 		} else {
 			struct futex_lock_meta init = {
@@ -1732,6 +1739,7 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 	bool binder_sync_t0 = false;
 	bool binder_async_bg = false;
 	bool lock_holder_t0 = false;
+	bool lock_holder_c1 = false;
 
 	read_task_hints(p, tctx, now, &umin, &umax, &lat_sens);
 
@@ -1740,8 +1748,12 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 		u64 *l_until = bpf_map_lookup_elem(&lock_boost_tid, &tid);
 
 		if (l_until) {
-			if (now < *l_until) {
+			u64 raw_u = *l_until;
+			u64 exp_ns = raw_u & ~1ULL;
+
+			if (now < exp_ns) {
 				lock_holder_t0 = true;
+				lock_holder_c1 = (raw_u & 1ULL) != 0;
 				stat_inc(st, STAT_LOCK_OWNER_BOOST);
 				g_lock.owner_eval_hits++;
 			} else {
@@ -1938,7 +1950,9 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 							 CHAOS_READ_ONCE(g_vsync.rescues) + 1);
 				}
 			}
-			if (lock_holder_t0 || umin >= c->c1_promote_uclamp || tctx->util_ewma >= promo_util) {
+			if (lock_holder_c1 ||
+			    (lock_holder_t0 && (vendor_heavy || tctx->util_ewma >= c->c1_demote_util)) ||
+			    umin >= c->c1_promote_uclamp || tctx->util_ewma >= promo_util) {
 				want_c1 = true;
 			} else if (tctx->last_cluster == 1 &&
 				   tctx->util_ewma >= (c->c1_demote_util >> 1)) {

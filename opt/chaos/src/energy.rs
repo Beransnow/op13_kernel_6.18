@@ -1,0 +1,502 @@
+//! SM8750 coupled-rail physical energy model + forgetting-factor RLS online identifier.
+//!
+//! Seeds from live kernel debugfs Energy Model (or verified SM8750 32-OPP table),
+//! models shared-voltage-rail C0/C1 power with PMU IPC/mem-stall activity & elasticity
+//! and Arrhenius thermal leakage, and calibrates gain parameters online via bounded RLS
+//! strictly during battery discharge (freezing updates on USB/charging).
+
+use std::fs;
+use std::path::Path;
+
+pub const RLS_STATE_PATH: &str = "/data/adb/chaos/energy_model.state";
+pub const RLS_DIM: usize = 5;
+
+#[derive(Clone, Copy, Debug)]
+pub struct OppPoint {
+    pub freq_khz: u32,
+    pub perf: u32,
+    pub power_eas: f64,
+    #[allow(dead_code)]
+    pub cost: f64,
+}
+
+/// Verified SM8750 (OnePlus 13) C0 (6x Oryon-L Perf, cap=836) Energy Model.
+pub const SM8750_C0_OPPS: &[OppPoint] = &[
+    OppPoint { freq_khz: 384_000, perf: 90, power_eas: 10_224.0, cost: 1136.0 },
+    OppPoint { freq_khz: 556_800, perf: 131, power_eas: 14_825.0, cost: 1131.0 },
+    OppPoint { freq_khz: 748_800, perf: 177, power_eas: 22_816.0, cost: 1289.0 },
+    OppPoint { freq_khz: 960_000, perf: 227, power_eas: 29_251.0, cost: 1288.0 },
+    OppPoint { freq_khz: 1_152_000, perf: 272, power_eas: 35_101.0, cost: 1290.0 },
+    OppPoint { freq_khz: 1_363_200, perf: 322, power_eas: 45_227.0, cost: 1404.0 },
+    OppPoint { freq_khz: 1_555_200, perf: 368, power_eas: 55_987.0, cost: 1521.0 },
+    OppPoint { freq_khz: 1_785_600, perf: 422, power_eas: 69_526.0, cost: 1647.0 },
+    OppPoint { freq_khz: 1_996_800, perf: 472, power_eas: 83_846.0, cost: 1776.0 },
+    OppPoint { freq_khz: 2_227_200, perf: 527, power_eas: 101_777.0, cost: 1931.0 },
+    OppPoint { freq_khz: 2_400_000, perf: 567, power_eas: 117_600.0, cost: 2074.0 },
+    OppPoint { freq_khz: 2_745_600, perf: 649, power_eas: 156_920.0, cost: 2417.0 },
+    OppPoint { freq_khz: 2_918_400, perf: 690, power_eas: 181_216.0, cost: 2626.0 },
+    OppPoint { freq_khz: 3_072_000, perf: 726, power_eas: 202_550.0, cost: 2789.0 },
+    OppPoint { freq_khz: 3_321_600, perf: 786, power_eas: 257_224.0, cost: 3272.0 },
+    OppPoint { freq_khz: 3_532_800, perf: 836, power_eas: 309_507.0, cost: 3702.0 },
+];
+
+/// Verified SM8750 (OnePlus 13) C1 (2x Oryon-M Prime, cap=1024) Energy Model.
+pub const SM8750_C1_OPPS: &[OppPoint] = &[
+    OppPoint { freq_khz: 1_017_600, perf: 241, power_eas: 43_400.0, cost: 1800.0 },
+    OppPoint { freq_khz: 1_209_600, perf: 286, power_eas: 54_579.0, cost: 1908.0 },
+    OppPoint { freq_khz: 1_401_600, perf: 332, power_eas: 67_710.0, cost: 2039.0 },
+    OppPoint { freq_khz: 1_689_600, perf: 400, power_eas: 90_623.0, cost: 2265.0 },
+    OppPoint { freq_khz: 1_958_400, perf: 464, power_eas: 113_223.0, cost: 2440.0 },
+    OppPoint { freq_khz: 2_246_400, perf: 532, power_eas: 142_934.0, cost: 2686.0 },
+    OppPoint { freq_khz: 2_438_400, perf: 577, power_eas: 166_230.0, cost: 2880.0 },
+    OppPoint { freq_khz: 2_649_600, perf: 628, power_eas: 193_081.0, cost: 3074.0 },
+    OppPoint { freq_khz: 2_841_600, perf: 673, power_eas: 220_874.0, cost: 3281.0 },
+    OppPoint { freq_khz: 3_072_000, perf: 728, power_eas: 262_065.0, cost: 3599.0 },
+    OppPoint { freq_khz: 3_283_200, perf: 778, power_eas: 303_173.0, cost: 3896.0 },
+    OppPoint { freq_khz: 3_513_600, perf: 832, power_eas: 356_712.0, cost: 4287.0 },
+    OppPoint { freq_khz: 3_801_600, perf: 901, power_eas: 441_417.0, cost: 4899.0 },
+    OppPoint { freq_khz: 4_089_600, perf: 969, power_eas: 538_530.0, cost: 5557.0 },
+    OppPoint { freq_khz: 4_204_800, perf: 996, power_eas: 594_955.0, cost: 5973.0 },
+    OppPoint { freq_khz: 4_320_000, perf: 1024, power_eas: 655_164.0, cost: 6398.0 },
+];
+
+/// Default physical parameter prior: [theta_c0, theta_c1, theta_gpu, theta_leak, theta_base_mw].
+/// EAS power units are scaled by 1e-3 in feature vectors (so 309k EAS -> 309.5 feature units).
+/// On Oryon SM8750, 1 C0 core @ 3.53 GHz ~ 1.4W => theta_c0 ~ 4.5 mW/kEAS;
+/// 1 C1 core @ 4.32 GHz ~ 3.2W => theta_c1 ~ 4.9 mW/kEAS.
+pub const THETA_PRIOR: [f64; RLS_DIM] = [4.5, 4.9, 2800.0, 120.0, 950.0];
+const THETA_MIN: [f64; RLS_DIM] = [1.5, 1.8, 400.0, 20.0, 200.0];
+const THETA_MAX: [f64; RLS_DIM] = [14.0, 16.0, 9000.0, 1200.0, 4500.0];
+const RLS_LAMBDA: f64 = 0.985;
+
+#[inline]
+pub fn arrhenius_leak(temp_c: f64) -> f64 {
+    let dt = (temp_c - 35.0).max(0.0).min(70.0);
+    (0.026 * dt).exp()
+}
+
+/// Dynamic switching capacitance multiplier from hardware PMU IPC and memory-stall fraction.
+#[inline]
+pub fn activity_factor(ipc: f64, mem_stall_frac: f64) -> f64 {
+    (0.75 + 0.18 * ipc.clamp(0.2, 4.5) - 0.55 * mem_stall_frac.clamp(0.0, 1.0)).clamp(0.55, 1.35)
+}
+
+/// Frequency-to-throughput elasticity: memory-bound threads gain less speedup from higher clocks.
+#[inline]
+pub fn freq_elasticity(ipc: f64, mem_stall_frac: f64) -> f64 {
+    let low_ipc_pen = (1.0 - ipc.clamp(0.2, 4.5)).max(0.0);
+    (1.0 - 0.85 * mem_stall_frac.clamp(0.0, 1.0) - 0.12 * low_ipc_pen).clamp(0.28, 1.0)
+}
+
+#[derive(Clone, Debug)]
+pub struct EnergyModel {
+    pub c0_opps: Vec<OppPoint>,
+    pub c1_opps: Vec<OppPoint>,
+    pub theta: [f64; RLS_DIM],
+    pub cov: [[f64; RLS_DIM]; RLS_DIM],
+    pub rls_updates: u64,
+    pub ema_err_mw: f64,
+}
+
+impl EnergyModel {
+    pub fn load_or_default() -> Self {
+        let (c0_opps, c1_opps) = load_debugfs_em().unwrap_or_else(|| {
+            (SM8750_C0_OPPS.to_vec(), SM8750_C1_OPPS.to_vec())
+        });
+        let mut cov = [[0.0; RLS_DIM]; RLS_DIM];
+        let init_var = [4.0, 4.0, 1e6, 2e4, 2e5];
+        for i in 0..RLS_DIM {
+            cov[i][i] = init_var[i];
+        }
+        let mut em = Self {
+            c0_opps,
+            c1_opps,
+            theta: THETA_PRIOR,
+            cov,
+            rls_updates: 0,
+            ema_err_mw: 0.0,
+        };
+        em.load_rls_state(RLS_STATE_PATH);
+        em
+    }
+
+    pub fn reset_rls(&mut self) {
+        self.theta = THETA_PRIOR;
+        self.cov = [[0.0; RLS_DIM]; RLS_DIM];
+        let init_var = [4.0, 4.0, 1e6, 2e4, 2e5];
+        for i in 0..RLS_DIM {
+            self.cov[i][i] = init_var[i];
+        }
+        self.rls_updates = 0;
+        self.ema_err_mw = 0.0;
+        let _ = fs::remove_file(RLS_STATE_PATH);
+    }
+
+    /// Lookup lowest OPP whose `perf >= demand_perf`, skipping inefficient C0 OPPs (384/748 MHz).
+    pub fn opp_for_perf(&self, cluster: usize, demand_perf: f64) -> &OppPoint {
+        let table = if cluster == 0 { &self.c0_opps } else { &self.c1_opps };
+        let req = demand_perf.max(0.0);
+        for p in table {
+            if cluster == 0 && (p.freq_khz == 384_000 || p.freq_khz == 748_800) {
+                continue;
+            }
+            if p.perf as f64 >= req {
+                return p;
+            }
+        }
+        table.last().expect("OPP table non-empty")
+    }
+
+    /// Lookup exact or nearest OPP by kHz frequency (for time_in_state power integration).
+    pub fn opp_for_freq(&self, cluster: usize, freq_khz: u32) -> &OppPoint {
+        let table = if cluster == 0 { &self.c0_opps } else { &self.c1_opps };
+        let mut best = &table[0];
+        let mut best_diff = best.freq_khz.abs_diff(freq_khz);
+        for p in table.iter().skip(1) {
+            let d = p.freq_khz.abs_diff(freq_khz);
+            if d < best_diff {
+                best = p;
+                best_diff = d;
+            }
+        }
+        best
+    }
+
+    /// Coupled-rail cluster power (mW) when `n_active` cores share voltage rail at `rail_perf`
+    /// with total utilization `sum_util_norm` (in units of 1.0 = 1 full core @ max capacity).
+    ///
+    /// Crucial SM8750 physics: a single heavy thread that raises C0's shared frequency rail
+    /// multiplies the dynamic energy of ALL busy sibling cores on C0!
+    pub fn coupled_cluster_power_mw(
+        &self,
+        cluster: usize,
+        rail_demand_perf: f64,
+        sum_util_sys: f64,
+        n_active_cores: f64,
+        temp_c: f64,
+        ipc: f64,
+        mem_stall_frac: f64,
+    ) -> f64 {
+        if sum_util_sys <= 1e-3 && n_active_cores <= 1e-3 {
+            return 0.0;
+        }
+        let opp = self.opp_for_perf(cluster, rail_demand_perf);
+        let opp_perf = (opp.perf as f64).max(1.0);
+        // Active duty cycles summed across cores in this cluster when clocked at `opp_perf`.
+        let duty_sum = (sum_util_sys / opp_perf).clamp(0.0, if cluster == 0 { 6.0 } else { 2.0 });
+        let keas_dyn = (opp.power_eas * 1e-3) * duty_sum * activity_factor(ipc, mem_stall_frac);
+        let theta_k = if cluster == 0 { self.theta[0] } else { self.theta[1] };
+        let dyn_mw = theta_k * keas_dyn;
+        // Static leakage scales with active core count and Arrhenius die temperature.
+        let cluster_leak_scale = if cluster == 0 { 0.14 } else { 0.28 };
+        let leak_mw = self.theta[3] * cluster_leak_scale * n_active_cores.max(0.25) * arrhenius_leak(temp_c);
+        dyn_mw + leak_mw
+    }
+
+    /// Build 5D regression feature vector phi_t from observed hardware telemetry over a tick window.
+    pub fn build_features(
+        &self,
+        c0_tis: &[(u32, u64)],
+        c1_tis: &[(u32, u64)],
+        c0_busy_cores: f64,
+        c1_busy_cores: f64,
+        gpu_freq_mhz: u32,
+        gpu_busy_pct: u32,
+        t_c0: f64,
+        t_c1: f64,
+        t_gpu: f64,
+        ipc: f64,
+        mem_stall_frac: f64,
+    ) -> [f64; RLS_DIM] {
+        let act = activity_factor(ipc, mem_stall_frac);
+        let avg_keas = |cluster: usize, tis: &[(u32, u64)]| -> f64 {
+            let tot: u64 = tis.iter().map(|(_, d)| *d).sum();
+            if tot == 0 {
+                return 0.0;
+            }
+            let sum: f64 = tis
+                .iter()
+                .map(|&(fk, dt)| self.opp_for_freq(cluster, fk).power_eas * 1e-3 * dt as f64)
+                .sum();
+            sum / tot as f64
+        };
+        let phi_c0 = avg_keas(0, c0_tis) * c0_busy_cores.clamp(0.0, 6.0) * act;
+        let phi_c1 = avg_keas(1, c1_tis) * c1_busy_cores.clamp(0.0, 2.0) * act;
+        let gf = (gpu_freq_mhz as f64 / 1100.0).clamp(0.0, 1.1);
+        let phi_gpu = gf * gf * gf * (gpu_busy_pct as f64 / 100.0).clamp(0.0, 1.0);
+        let phi_leak = 0.14 * c0_busy_cores.max(0.5) * arrhenius_leak(t_c0)
+            + 0.28 * c1_busy_cores.max(0.2) * arrhenius_leak(t_c1)
+            + 0.20 * arrhenius_leak(t_gpu);
+        [phi_c0, phi_c1, phi_gpu, phi_leak, 1.0]
+    }
+
+    #[inline]
+    pub fn predict_mw(&self, phi: &[f64; RLS_DIM]) -> f64 {
+        let mut p = 0.0;
+        for i in 0..RLS_DIM {
+            p += self.theta[i] * phi[i];
+        }
+        p.max(50.0)
+    }
+
+    /// Bounded forgetting-factor RLS update. Returns predicted power before update.
+    /// MUST only be called with real discharging battery power (`discharging == true`).
+    pub fn update_rls(&mut self, phi: &[f64; RLS_DIM], meas_power_mw: f64, discharging: bool) -> f64 {
+        let pred = self.predict_mw(phi);
+        if !discharging || meas_power_mw < 150.0 || meas_power_mw > 25_000.0 {
+            return pred;
+        }
+        let err = meas_power_mw - pred;
+        // Reject extreme transient glitches (>6W single-tick spikes from radio/camera flash).
+        if err.abs() > 6000.0 && self.rls_updates > 10 {
+            return pred;
+        }
+
+        // P * phi
+        let mut p_phi = [0.0f64; RLS_DIM];
+        for i in 0..RLS_DIM {
+            let mut s = 0.0;
+            for j in 0..RLS_DIM {
+                s += self.cov[i][j] * phi[j];
+            }
+            p_phi[i] = s;
+        }
+        let mut denom = RLS_LAMBDA;
+        for i in 0..RLS_DIM {
+            denom += phi[i] * p_phi[i];
+        }
+        if denom <= 1e-9 || !denom.is_finite() {
+            return pred;
+        }
+
+        let mut k = [0.0f64; RLS_DIM];
+        for i in 0..RLS_DIM {
+            k[i] = p_phi[i] / denom;
+            self.theta[i] = (self.theta[i] + k[i] * err).clamp(THETA_MIN[i], THETA_MAX[i]);
+        }
+
+        // P = (1/lambda) * (P - K * (P*phi)^T), keep symmetric & positive diagonal floor
+        let inv_l = 1.0 / RLS_LAMBDA;
+        let mut next_cov = [[0.0f64; RLS_DIM]; RLS_DIM];
+        for i in 0..RLS_DIM {
+            for j in 0..RLS_DIM {
+                next_cov[i][j] = (self.cov[i][j] - k[i] * p_phi[j]) * inv_l;
+            }
+        }
+        for i in 0..RLS_DIM {
+            for j in i..RLS_DIM {
+                let sym = 0.5 * (next_cov[i][j] + next_cov[j][i]);
+                let capped = if i == j { sym.clamp(1e-3, 5e6) } else { sym.clamp(-5e6, 5e6) };
+                self.cov[i][j] = capped;
+                self.cov[j][i] = capped;
+            }
+        }
+
+        self.rls_updates += 1;
+        let abs_e = err.abs();
+        self.ema_err_mw = if self.rls_updates == 1 {
+            abs_e
+        } else {
+            0.9 * self.ema_err_mw + 0.1 * abs_e
+        };
+        pred
+    }
+
+    pub fn save_rls_state(&self, path: &str) {
+        if let Some(parent) = Path::new(path).parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut s = format!(
+            "v1 updates={} ema_err={:.3}\ntheta={:.6},{:.6},{:.6},{:.6},{:.6}\n",
+            self.rls_updates,
+            self.ema_err_mw,
+            self.theta[0], self.theta[1], self.theta[2], self.theta[3], self.theta[4]
+        );
+        for i in 0..RLS_DIM {
+            s.push_str(&format!(
+                "cov{}={:.6},{:.6},{:.6},{:.6},{:.6}\n",
+                i, self.cov[i][0], self.cov[i][1], self.cov[i][2], self.cov[i][3], self.cov[i][4]
+            ));
+        }
+        let tmp = format!("{path}.tmp");
+        if fs::write(&tmp, s).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+
+    pub fn load_rls_state(&mut self, path: &str) -> bool {
+        let Ok(txt) = fs::read_to_string(path) else {
+            return false;
+        };
+        let mut theta = self.theta;
+        let mut cov = self.cov;
+        let mut updates = 0u64;
+        let mut ema_err = 0.0f64;
+        let mut got_theta = false;
+
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("v1 ") {
+                for tok in rest.split_whitespace() {
+                    if let Some(v) = tok.strip_prefix("updates=") {
+                        updates = v.parse().unwrap_or(0);
+                    } else if let Some(v) = tok.strip_prefix("ema_err=") {
+                        ema_err = v.parse().unwrap_or(0.0);
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix("theta=") {
+                let vals: Vec<f64> = rest.split(',').filter_map(|x| x.parse().ok()).collect();
+                if vals.len() == RLS_DIM && vals.iter().all(|v| v.is_finite()) {
+                    for i in 0..RLS_DIM {
+                        theta[i] = vals[i].clamp(THETA_MIN[i], THETA_MAX[i]);
+                    }
+                    got_theta = true;
+                }
+            } else if let Some(rest) = line.strip_prefix("cov") {
+                if let Some((idx_s, row_s)) = rest.split_once('=') {
+                    if let Ok(i) = idx_s.parse::<usize>() {
+                        if i < RLS_DIM {
+                            let vals: Vec<f64> = row_s.split(',').filter_map(|x| x.parse().ok()).collect();
+                            if vals.len() == RLS_DIM && vals.iter().all(|v| v.is_finite()) {
+                                for j in 0..RLS_DIM {
+                                    cov[i][j] = vals[j];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if got_theta {
+            self.theta = theta;
+            self.cov = cov;
+            self.rls_updates = updates;
+            self.ema_err_mw = ema_err;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn find_debugfs_root() -> Option<String> {
+    if Path::new("/sys/kernel/debug/energy_model/cpu0").is_dir() {
+        return Some("/sys/kernel/debug".into());
+    }
+    let mounts = fs::read_to_string("/proc/mounts").ok()?;
+    for line in mounts.lines() {
+        let mut it = line.split_whitespace();
+        let _dev = it.next()?;
+        let mnt = it.next()?;
+        let fstype = it.next()?;
+        if fstype == "debugfs" {
+            let candidate = format!("{mnt}/energy_model/cpu0");
+            if Path::new(&candidate).is_dir() {
+                return Some(mnt.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn load_cluster_em(dir: &Path) -> Option<Vec<OppPoint>> {
+    let mut pts = Vec::new();
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("ps:") {
+            continue;
+        }
+        let p = entry.path();
+        let r = |f: &str| fs::read_to_string(p.join(f)).ok()?.trim().parse::<u64>().ok();
+        let (Some(fk), Some(pw), Some(cs), Some(pf)) =
+            (r("frequency"), r("power"), r("cost"), r("performance"))
+        else {
+            continue;
+        };
+        if fk > 0 && pf > 0 {
+            pts.push(OppPoint {
+                freq_khz: fk as u32,
+                perf: pf as u32,
+                power_eas: pw as f64,
+                cost: cs as f64,
+            });
+        }
+    }
+    if pts.len() < 4 {
+        return None;
+    }
+    pts.sort_by_key(|p| p.freq_khz);
+    Some(pts)
+}
+
+fn load_debugfs_em() -> Option<(Vec<OppPoint>, Vec<OppPoint>)> {
+    let root = find_debugfs_root()?;
+    let c0 = load_cluster_em(Path::new(&format!("{root}/energy_model/cpu0")))?;
+    let c1 = load_cluster_em(Path::new(&format!("{root}/energy_model/cpu6")))?;
+    Some((c0, c1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rls_synthetic_convergence_and_usb_freeze() {
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let true_theta = [5.8, 6.4, 3200.0, 180.0, 1100.0];
+
+        // 80 deterministic excitation samples simulating varied C0/C1/GPU/thermal regimes.
+        for step in 0..80usize {
+            let s = step as f64;
+            let phi = [
+                20.0 + 260.0 * ((s * 0.37).sin().abs()),
+                10.0 + 380.0 * ((s * 0.53 + 0.7).sin().abs()),
+                0.05 + 0.85 * ((s * 0.29 + 1.3).cos().abs()),
+                0.8 + 1.8 * ((s * 0.19).sin().abs()),
+                1.0,
+            ];
+            let mut y = 0.0;
+            for i in 0..RLS_DIM {
+                y += true_theta[i] * phi[i];
+            }
+            // Small deterministic measurement jitter (+/- 15 mW)
+            let noise = if step % 2 == 0 { 12.0 } else { -12.0 };
+            em.update_rls(&phi, y + noise, true);
+        }
+
+        assert!(em.rls_updates == 80);
+        // Check prediction error on unseen test vector < 3%.
+        let test_phi = [180.0, 220.0, 0.45, 1.4, 1.0];
+        let true_y: f64 = (0..RLS_DIM).map(|i| true_theta[i] * test_phi[i]).sum();
+        let pred_y = em.predict_mw(&test_phi);
+        let rel_err = (pred_y - true_y).abs() / true_y;
+        assert!(rel_err < 0.03, "RLS rel_err={rel_err:.4} pred={pred_y:.1} true={true_y:.1}");
+
+        // Verify USB/charging freeze: passing discharging=false must not move theta at all.
+        let frozen = em.theta;
+        for _ in 0..20 {
+            em.update_rls(&test_phi, 19_000.0, false);
+        }
+        assert_eq!(em.theta, frozen);
+        assert_eq!(em.rls_updates, 80);
+    }
+
+    #[test]
+    fn test_coupled_rail_physics_sibling_penalty() {
+        let em = EnergyModel::load_or_default();
+        // Solo heavy task on C0 vs C1 at util=740: C0 @ 3.32 GHz is cheaper than C1!
+        let p_c0_solo = em.coupled_cluster_power_mw(0, 740.0, 740.0, 1.0, 42.0, 1.6, 0.05);
+        let p_c1_solo = em.coupled_cluster_power_mw(1, 740.0, 740.0, 1.0, 42.0, 1.6, 0.05);
+        assert!(p_c0_solo < p_c1_solo, "solo C0 ({p_c0_solo:.1}) should beat C1 ({p_c1_solo:.1})");
+
+        // Coupled rail: 4 busy C0 siblings @ util=320 each (total 1280) + 1 heavy thread @ 700.
+        // Keeping heavy thread on C0 drags ALL 5 cores' rail up to 700; moving it to C1 lets C0 stay at 320!
+        let p_base_c0 = em.coupled_cluster_power_mw(0, 320.0, 1280.0, 4.0, 45.0, 1.6, 0.05);
+        let p_stay_c0 = em.coupled_cluster_power_mw(0, 700.0, 1980.0, 5.0, 45.0, 1.6, 0.05) - p_base_c0;
+        let p_move_c1 = em.coupled_cluster_power_mw(1, 700.0, 700.0, 1.0, 45.0, 1.6, 0.05);
+        assert!(
+            p_move_c1 < p_stay_c0,
+            "with 4 siblings, moving heavy thread to C1 ({p_move_c1:.1}mW) must beat dragging C0 rail ({p_stay_c0:.1}mW)"
+        );
+    }
+}

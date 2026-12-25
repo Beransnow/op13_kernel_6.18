@@ -1,4 +1,8 @@
 mod abi;
+mod bench;
+mod energy;
+mod mpc;
+mod sensors;
 mod sysfs;
 mod topo;
 
@@ -18,13 +22,19 @@ use abi::{
     chaos_ffi_seed_cfg, chaos_ffi_update_pmu_cpu, close, dup2, fork, get_profile_preset, kill,
     nice, open, open_pmu_event, profile_name, reset_and_install_signals, setsid, stop_requested,
     ChaosBinderState, ChaosCfg, ChaosGpuState, ChaosLockState, ChaosPmuState, ChaosStats,
-    ChaosVsyncState, ALL_PIN_FILES, CHAOS_NR_CPUS, CHAOS_PIN_BINDER, CHAOS_PIN_CFG, CHAOS_PIN_DIR,
-    CHAOS_PIN_GPU, CHAOS_PIN_LINK, CHAOS_PIN_LOCK, CHAOS_PIN_PMU, CHAOS_PIN_STATS, CHAOS_PIN_VSYNC,
-    O_RDWR, PERF_TYPE_RAW, PRESET_AUTO, PROFILE_CUSTOM, SIGTERM, STAT_DVFS_RATELIMIT,
-    STAT_DVFS_SET, STAT_DVFS_SKIP, STAT_LAT_GE8M, STAT_LAT_LT200, STAT_LAT_LT2M, STAT_LAT_LT50,
-    STAT_LAT_LT500, STAT_LAT_LT8M, STAT_NAMES, STAT_NR, STAT_TIER0, STAT_TIER1, STAT_TIER2,
-    STAT_TIER3, TUNE_TABLE,
+    ChaosVsyncState, ALL_PIN_FILES, CHAOS_MPC_F_ACTIVE, CHAOS_MPC_F_LAT_BOOST,
+    CHAOS_MPC_F_RLS_LIVE, CHAOS_MPC_F_THERM_GUARD, CHAOS_NR_CPUS, CHAOS_PIN_BINDER,
+    CHAOS_PIN_CFG, CHAOS_PIN_DIR, CHAOS_PIN_GPU, CHAOS_PIN_LINK, CHAOS_PIN_LOCK, CHAOS_PIN_PMU,
+    CHAOS_PIN_STATS, CHAOS_PIN_VSYNC, O_RDWR, PERF_TYPE_RAW, PRESET_AUTO, PROFILE_CUSTOM,
+    SIGTERM, STAT_DVFS_RATELIMIT, STAT_DVFS_SET, STAT_DVFS_SKIP, STAT_LAT_GE8M, STAT_LAT_LT200,
+    STAT_LAT_LT2M, STAT_LAT_LT50, STAT_LAT_LT500, STAT_LAT_LT8M, STAT_MPC_FALLBACK,
+    STAT_MPC_LUT_HIT, STAT_NAMES, STAT_NR, STAT_TIER0, STAT_TIER1, STAT_TIER2, STAT_TIER3,
+    TUNE_TABLE,
 };
+use bench::{cmd_bench_abba, set_mpc_paused, CHAOS_MPC_PAUSE_FILE};
+use energy::EnergyModel;
+use mpc::{regime_name, MpcController};
+use sensors::{monotonic_ns, read_mpc_lut_pinned, SensorHub};
 use sysfs::{
     enforce_conflicts_once, ensure_state_dirs, isolate_oppo_conflicts, kernel_has_native_chaos_gate,
     read_guard_pid, read_sysfs, read_u64_sysfs, restore_oppo_conflicts, restore_walt_bug_original,
@@ -292,10 +302,13 @@ fn cmd_stop() -> i32 {
 
 fn cmd_guard(args: &[String]) -> i32 {
     let mut daemonize = false;
+    let mut enable_mpc = true;
     let mut prof_arg: Option<&str> = None;
     for a in args {
         if a == "--daemon" || a == "-d" {
             daemonize = true;
+        } else if a == "--no-mpc" {
+            enable_mpc = false;
         } else if prof_arg.is_none() {
             prof_arg = Some(a.as_str());
         }
@@ -342,30 +355,137 @@ fn cmd_guard(args: &[String]) -> i32 {
     let gov_only = kernel_has_native_chaos_gate();
     let mut per_knob = vec![0u64; CONFLICT_KNOBS.len()];
     let mut total_fixes = 0u64;
-    let mut fast_cycles = 5;
+    let mut fast_cycles = 5u32;
+    let mut hub = SensorHub::open();
+    let mut mpc_ctl = MpcController::new(EnergyModel::load_or_default());
+    let mut tick_idx = 0u64;
 
     write_guard_status(0, &per_knob);
 
     while !stop_requested() {
-        if read_sysfs("/sys/kernel/sched_ext/state").is_ok_and(|s| s != "enabled") {
-            stop_internal(true);
-            return 0;
+        let do_conflict_check = !enable_mpc || !hub.has_mpc_map() || tick_idx % 15 == 0 || fast_cycles > 0;
+        if do_conflict_check {
+            if read_sysfs("/sys/kernel/sched_ext/state").is_ok_and(|s| s != "enabled") {
+                stop_internal(true);
+                return 0;
+            }
+            let fixed = enforce_conflicts_once(gov, gov_only, &mut per_knob);
+            if fixed > 0 {
+                total_fixes += fixed;
+                fast_cycles = 5;
+                write_guard_status(total_fixes, &per_knob);
+            }
         }
-        let fixed = enforce_conflicts_once(gov, gov_only, &mut per_knob);
-        if fixed > 0 {
-            total_fixes += fixed;
-            fast_cycles = 5;
-            write_guard_status(total_fixes, &per_knob);
-        }
-        if fast_cycles > 0 {
+
+        if enable_mpc && hub.has_mpc_map() {
+            if !Path::new(CHAOS_MPC_PAUSE_FILE).exists() {
+                let tel = hub.sample();
+                let lut = mpc_ctl.step(&tel);
+                let _ = hub.write_lut(&lut);
+                if tick_idx % 300 == 0 {
+                    mpc_ctl.maybe_persist_rls();
+                }
+            } else {
+                hub.reset_deltas();
+            }
+            if fast_cycles > 0 {
+                fast_cycles -= 1;
+            }
+            tick_idx = tick_idx.wrapping_add(1);
+            thread::sleep(Duration::from_millis(100));
+        } else if fast_cycles > 0 {
             fast_cycles -= 1;
+            tick_idx = tick_idx.wrapping_add(1);
             thread::sleep(Duration::from_millis(300));
         } else {
+            tick_idx = tick_idx.wrapping_add(1);
             thread::sleep(Duration::from_millis(1500));
         }
     }
 
+    mpc_ctl.maybe_persist_rls();
     stop_internal(daemonize)
+}
+
+fn cmd_mpc(args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    match sub {
+        "on" => {
+            set_mpc_paused(false);
+            println!("chaos mpc: enabled (guard daemon will resume 100ms LUT updates)");
+            0
+        }
+        "off" => {
+            set_mpc_paused(true);
+            println!("chaos mpc: disabled (live zero-unload fallback to v8.0 static cfg)");
+            0
+        }
+        "reset-rls" => {
+            let mut em = EnergyModel::load_or_default();
+            em.reset_rls();
+            println!("chaos mpc: RLS energy model state reset to SM8750 prior");
+            0
+        }
+        "status" => {
+            let Some(lut) = read_mpc_lut_pinned() else {
+                eprintln!("chaos mpc: mpc_lut map unavailable (is chaos v9.0 started?)");
+                return 1;
+            };
+            let now = monotonic_ns();
+            let active = (lut.flags & CHAOS_MPC_F_ACTIVE) != 0 && now < lut.lease_expire_ns;
+            let lease_ms = lut.lease_expire_ns.saturating_sub(now) / 1_000_000;
+            let paused = Path::new(CHAOS_MPC_PAUSE_FILE).exists();
+            let em = EnergyModel::load_or_default();
+            println!(
+                "mpc={} paused={} regime={} seq={} lease_rem={}ms flags=0x{:x} (therm={} lat={} rls_live={})",
+                if active { "on" } else { "fallback" },
+                paused,
+                regime_name(lut.regime_id),
+                lut.seq,
+                lease_ms,
+                lut.flags,
+                (lut.flags & CHAOS_MPC_F_THERM_GUARD) != 0,
+                (lut.flags & CHAOS_MPC_F_LAT_BOOST) != 0,
+                (lut.flags & CHAOS_MPC_F_RLS_LIVE) != 0,
+            );
+            println!(
+                "power: pred={}mW meas={}mW ({}) | dual_lat={:.3} dual_therm={:.3}",
+                lut.pred_power_mw,
+                lut.meas_power_mw,
+                if lut.meas_power_mw > 0 { "batt_2s" } else { "em_physics/usb" },
+                lut.dual_lat_x1000 as f64 / 1000.0,
+                lut.dual_therm_x1000 as f64 / 1000.0,
+            );
+            println!(
+                "rls:   updates={} ema_err={:.1}mW theta=[c0={:.2} c1={:.2} gpu={:.0} leak={:.1} base={:.0}]",
+                em.rls_updates, em.ema_err_mw, em.theta[0], em.theta[1], em.theta[2], em.theta[3], em.theta[4]
+            );
+            println!(
+                "dvfs:  headroom=[bal:{}% cmp:{}% mem:{}% gpu:{}%] c0_cap=[bal:{} cmp:{} mem:{} gpu:{}] c1_cap={} t0_floor={} c1_min={} deadband={} pack={} ddr_floor={}%",
+                lut.headroom_pct[0], lut.headroom_pct[1], lut.headroom_pct[2], lut.headroom_pct[3],
+                lut.c0_perf_cap[0], lut.c0_perf_cap[1], lut.c0_perf_cap[2], lut.c0_perf_cap[3],
+                lut.c1_perf_cap, lut.c0_t0_floor, lut.c1_min_perf,
+                lut.dvfs_deadband, lut.pack_util_thresh, lut.soc_ddr_floor_pct,
+            );
+            println!("c1_promo_util[sib][mclass] (demote_offset={}):", lut.c1_demote_offset);
+            let sib_lbl = ["solo(0-1)", "light(2) ", "med(3-4) ", "heavy(5+)"];
+            for s in 0..4 {
+                println!(
+                    "  {} : bal={:3}  cmp={:3}  mem={:3}  gpu={:3}",
+                    sib_lbl[s],
+                    lut.c1_promo_util[s][0],
+                    lut.c1_promo_util[s][1],
+                    lut.c1_promo_util[s][2],
+                    lut.c1_promo_util[s][3],
+                );
+            }
+            0
+        }
+        other => {
+            eprintln!("chaos mpc: unknown subcommand '{other}' (expected status|on|off|reset-rls)");
+            1
+        }
+    }
 }
 
 fn cmd_profile(prof_arg: &str) -> i32 {
@@ -580,6 +700,25 @@ fn cmd_status() -> i32 {
         unsafe { close(lfd) };
     }
 
+    if let Some(lut) = read_mpc_lut_pinned() {
+        let now = monotonic_ns();
+        let active = (lut.flags & CHAOS_MPC_F_ACTIVE) != 0 && now < lut.lease_expire_ns;
+        println!(
+            "mpc={} regime={} seq={} pred={}mW meas={}mW promo_bal=[{},{},{},{}] hr=[{},{},{},{}] c0_cap_mem={} c1_cap={} d_lat={:.2} d_th={:.2}",
+            if active { "on" } else { "fallback" },
+            regime_name(lut.regime_id),
+            lut.seq,
+            lut.pred_power_mw,
+            lut.meas_power_mw,
+            lut.c1_promo_util[0][0], lut.c1_promo_util[1][0],
+            lut.c1_promo_util[2][0], lut.c1_promo_util[3][0],
+            lut.headroom_pct[0], lut.headroom_pct[1], lut.headroom_pct[2], lut.headroom_pct[3],
+            lut.c0_perf_cap[2], lut.c1_perf_cap,
+            lut.dual_lat_x1000 as f64 / 1000.0,
+            lut.dual_therm_x1000 as f64 / 1000.0,
+        );
+    }
+
     let fd = bpf_obj_get_path(CHAOS_PIN_STATS);
     if fd < 0 {
         return 0;
@@ -620,6 +759,16 @@ fn cmd_status() -> i32 {
         );
     }
 
+    let m_tot = sums[STAT_MPC_LUT_HIT] + sums[STAT_MPC_FALLBACK];
+    if m_tot > 0 {
+        println!(
+            "  mpc_lut_coverage       {:.1}% (hit={} fallback={})",
+            100.0 * sums[STAT_MPC_LUT_HIT] as f64 / m_tot as f64,
+            sums[STAT_MPC_LUT_HIT],
+            sums[STAT_MPC_FALLBACK],
+        );
+    }
+
     let bvals = [
         sums[STAT_LAT_LT50], sums[STAT_LAT_LT200], sums[STAT_LAT_LT500],
         sums[STAT_LAT_LT2M], sums[STAT_LAT_LT8M], sums[STAT_LAT_GE8M],
@@ -646,13 +795,15 @@ fn usage() {
         io::stderr(),
         "usage:\n\
          \x20 chaos start [auto|balanced|performance|powersave] [--legacy]\n\
-         \x20 chaos guard [--daemon] [auto|balanced|performance|powersave]\n\
+         \x20 chaos guard [--daemon] [--no-mpc] [auto|balanced|performance|powersave]\n\
          \x20 chaos stop\n\
          \x20 chaos verify\n\
          \x20 chaos status | stats\n\
          \x20 chaos config\n\
          \x20 chaos profile <auto|balanced|performance|powersave>\n\
-         \x20 chaos tune <key=val> [key2=val2 ...]"
+         \x20 chaos tune <key=val> [key2=val2 ...]\n\
+         \x20 chaos mpc <status|on|off|reset-rls>\n\
+         \x20 chaos bench abba [--secs N]"
     );
 }
 
@@ -698,6 +849,15 @@ pub extern "C" fn chaos_rust_main(argc: i32, argv: *const *const u8) -> i32 {
             cmd_profile(&args[2])
         }
         "tune" => cmd_tune(&args[2..]),
+        "mpc" => cmd_mpc(&args[2..]),
+        "bench" => {
+            if args.get(2).map(|s| s.as_str()) == Some("abba") {
+                cmd_bench_abba(&args[3..])
+            } else {
+                eprintln!("usage: chaos bench abba [--secs N]");
+                1
+            }
+        }
         other => {
             eprintln!("chaos: unknown command '{other}'");
             usage();

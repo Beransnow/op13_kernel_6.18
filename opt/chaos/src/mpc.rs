@@ -1,0 +1,567 @@
+//! 3-step receding-horizon constrained MPC optimizer + coupled-rail C0<->C1 LUT synthesizer.
+
+use crate::abi::{
+    ChaosMpcLut, CHAOS_MCLASS_BALANCED, CHAOS_MCLASS_COMPUTE, CHAOS_MCLASS_GPU,
+    CHAOS_MCLASS_MEMWALL, CHAOS_MPC_F_ACTIVE, CHAOS_MPC_F_LAT_BOOST, CHAOS_MPC_F_RLS_LIVE,
+    CHAOS_MPC_F_THERM_GUARD,
+};
+use crate::energy::{freq_elasticity, EnergyModel, RLS_STATE_PATH};
+use crate::sensors::TickTelemetry;
+
+pub const MPC_LEASE_NS: u64 = 600_000_000; // 600 ms fail-safe lease
+pub const MPC_SOFT_SOC_TEMP_C: f64 = 72.0;
+pub const MPC_SOFT_SKIN_TEMP_C: f64 = 42.0;
+const LAT_TARGET_RATE: f64 = 0.015; // Target <= 1.5% weighted T0 wakeups >= 500us
+
+/// Regime IDs exported in `chaos_mpc_lut.regime_id`.
+pub const REGIME_IDLE: u16 = 0;
+pub const REGIME_UI: u16 = 1;
+pub const REGIME_MIXED: u16 = 2;
+pub const REGIME_COMPUTE: u16 = 3;
+pub const REGIME_MEMWALL: u16 = 4;
+pub const REGIME_GAME: u16 = 5;
+pub const REGIME_THERMAL: u16 = 6;
+
+pub fn regime_name(id: u16) -> &'static str {
+    match id {
+        REGIME_IDLE => "idle",
+        REGIME_UI => "ui",
+        REGIME_MIXED => "mixed",
+        REGIME_COMPUTE => "compute",
+        REGIME_MEMWALL => "memwall",
+        REGIME_GAME => "game",
+        REGIME_THERMAL => "thermal",
+        _ => "unknown",
+    }
+}
+
+/// Canonical micro-architecture class descriptors: (ipc, mem_stall_frac).
+const MCLASS_PROFILES: [(f64, f64); 4] = [
+    (1.35, 0.08), // 0: BALANCED
+    (2.35, 0.04), // 1: COMPUTE (high IPC, low stall -> high freq elasticity)
+    (0.85, 0.38), // 2: MEMWALL (DRAM stalled -> low freq elasticity)
+    (1.15, 0.22), // 3: GPU-BOUND (GPU frame paced -> extra CPU MHz wasted)
+];
+
+/// Sibling-bucket models: (n_other_c0_cores, per_sibling_baseline_util).
+const SIB_BUCKETS: [(f64, f64); 4] = [
+    (0.0, 0.0),   // 0: solo on C0 (no sibling rail penalty!)
+    (1.0, 240.0), // 1: 1 active sibling
+    (2.5, 290.0), // 2: 2..3 active siblings
+    (4.0, 330.0), // 3: 4..5 active siblings (severe C0 shared-rail coupling!)
+];
+
+pub struct MpcController {
+    pub em: EnergyModel,
+    pub dual_lat: f64,
+    pub dual_therm: f64,
+    pub solve_seq: u32,
+    pub last_pred_mw: f64,
+    pub last_meas_mw: f64,
+    pub last_regime: u16,
+    prev_t_c0: f64,
+    prev_t_c1: f64,
+    prev_lut: ChaosMpcLut,
+    saved_rls_updates: u64,
+}
+
+impl MpcController {
+    pub fn new(em: EnergyModel) -> Self {
+        let saved_rls_updates = em.rls_updates;
+        Self {
+            em,
+            dual_lat: 0.0,
+            dual_therm: 0.0,
+            solve_seq: 0,
+            last_pred_mw: 0.0,
+            last_meas_mw: 0.0,
+            last_regime: REGIME_IDLE,
+            prev_t_c0: 38.0,
+            prev_t_c1: 38.0,
+            prev_lut: ChaosMpcLut::default(),
+            saved_rls_updates,
+        }
+    }
+
+    pub fn maybe_persist_rls(&mut self) {
+        if self.em.rls_updates >= self.saved_rls_updates + 20 {
+            self.em.save_rls_state(RLS_STATE_PATH);
+            self.saved_rls_updates = self.em.rls_updates;
+        }
+    }
+
+    /// Execute one closed-loop MPC tick (100ms):
+    /// 1) Online RLS energy-model identification (strictly frozen on USB/charging).
+    /// 2) 3-step receding-horizon thermal & latency prediction + Lagrangian dual update.
+    /// 3) Coupled-rail C0<->C1 marginal-energy 4x4 LUT synthesis + smooth DVFS control law.
+    pub fn step(&mut self, tel: &TickTelemetry) -> ChaosMpcLut {
+        self.solve_seq = self.solve_seq.wrapping_add(1);
+
+        // 1. Physical energy prediction + bounded online RLS calibration (battery discharge only).
+        let phi = self.em.build_features(
+            &tel.c0_tis_delta,
+            &tel.c1_tis_delta,
+            tel.c0_busy_cores,
+            tel.c1_busy_cores,
+            tel.gpu_freq_mhz,
+            tel.gpu_busy_pct,
+            tel.therm.c0_max_c,
+            tel.therm.c1_max_c,
+            tel.therm.gpu_c,
+            tel.ipc,
+            tel.mem_stall_frac,
+        );
+        let pred_mw = self
+            .em
+            .update_rls(&phi, tel.power.meas_power_mw, tel.power.discharging);
+        self.last_pred_mw = pred_mw;
+        self.last_meas_mw = if tel.power.discharging {
+            tel.power.meas_power_mw
+        } else {
+            0.0
+        };
+
+        // 2. 3-step thermal horizon prediction (H=3 -> 300ms lookahead).
+        let dt = tel.dt_s.clamp(0.05, 1.0);
+        let d_tc0 = ((tel.therm.c0_max_c - self.prev_t_c0) / dt).clamp(-6.0, 12.0);
+        let d_tc1 = ((tel.therm.c1_max_c - self.prev_t_c1) / dt).clamp(-6.0, 12.0);
+        self.prev_t_c0 = tel.therm.c0_max_c;
+        self.prev_t_c1 = tel.therm.c1_max_c;
+
+        // First-order thermal dynamics rollout over H=3 steps (0.3s) + power-to-heat drive.
+        let p_kw = (pred_mw / 1000.0).clamp(0.2, 14.0);
+        let mut pred_t_soc = tel.therm.c0_max_c.max(tel.therm.c1_max_c);
+        let slope_soc = d_tc0.max(d_tc1);
+        for _h in 0..3 {
+            let heat_drive = 0.35 * (p_kw - 2.2).max(0.0) - 0.04 * (pred_t_soc - tel.therm.skin_c).max(0.0);
+            pred_t_soc += 0.1 * (0.6 * slope_soc + heat_drive);
+        }
+
+        // 3. Lagrangian dual updates for T0/VSYNC deadline & thermal soft-wall constraints.
+        let lat_n = tel.d_lat_lt50
+            + tel.d_lat_lt200
+            + tel.d_lat_lt500
+            + tel.d_lat_lt2m
+            + tel.d_lat_lt8m
+            + tel.d_lat_ge8m;
+        let lat_violation = if lat_n >= 8 {
+            let weighted_tail =
+                tel.d_lat_lt2m as f64 + 3.0 * tel.d_lat_lt8m as f64 + 8.0 * tel.d_lat_ge8m as f64;
+            weighted_tail / lat_n as f64
+        } else {
+            0.0
+        };
+        let vsync_rescue_rate = if tel.d_vsync_pulses >= 2 {
+            (tel.d_vsync_rescues as f64 / tel.d_vsync_pulses as f64).min(1.0)
+        } else {
+            0.0
+        };
+        let lat_err = (lat_violation + 0.5 * vsync_rescue_rate) - LAT_TARGET_RATE;
+        // Asymmetric step: fast boost on latency spike, smooth decay when calm.
+        let lat_step = if lat_err > 0.0 { 1.6 } else { 0.35 };
+        self.dual_lat = (self.dual_lat + lat_step * lat_err).clamp(0.0, 2.0);
+
+        let soc_over = pred_t_soc - MPC_SOFT_SOC_TEMP_C;
+        let skin_over = 2.5 * (tel.therm.skin_c - MPC_SOFT_SKIN_TEMP_C);
+        let therm_err = soc_over.max(skin_over);
+        let therm_step = if therm_err > 0.0 { 0.08 } else { 0.04 };
+        self.dual_therm = (self.dual_therm + therm_step * therm_err).clamp(0.0, 3.0);
+
+        // 4. Classify live workload regime for observability & fine-grained packing/deadband.
+        let regime = if self.dual_therm >= 0.45 {
+            REGIME_THERMAL
+        } else if tel.gpu_busy_pct >= 45 || tel.gpu_waiters > 0 {
+            REGIME_GAME
+        } else if tel.c0_busy_cores + tel.c1_busy_cores < 0.35 && tel.d_t0 < 20 {
+            REGIME_IDLE
+        } else if tel.mem_stall_frac >= 0.24 && tel.ipc <= 1.25 {
+            REGIME_MEMWALL
+        } else if tel.ipc >= 1.85 && (tel.c0_busy_cores + tel.c1_busy_cores) >= 1.2 {
+            REGIME_COMPUTE
+        } else if tel.c0_busy_cores >= 1.8 {
+            REGIME_MIXED
+        } else {
+            REGIME_UI
+        };
+        self.last_regime = regime;
+
+        // 5. Coupled-rail C0 <-> C1 marginal-energy LUT synthesis across [sib_bucket][mclass].
+        let c1_promo_util = self.solve_c1_promo_matrix(tel);
+
+        // 6. 3-step receding-horizon optimal DVFS headroom & per-mclass frequency ceilings.
+        let (headroom_pct, c0_perf_cap, c1_perf_cap) = self.solve_dvfs_controls(tel);
+
+        // 7. Auxiliary continuous controls (T0 floor, C1 min, deadband, packing, DDR hint).
+        let raw_t0_floor = if regime == REGIME_GAME {
+            (290.0 + 60.0 * self.dual_lat - 45.0 * self.dual_therm).clamp(160.0, 390.0)
+        } else if self.dual_lat > 0.15 {
+            (180.0 + 130.0 * self.dual_lat - 40.0 * self.dual_therm).clamp(0.0, 380.0)
+        } else {
+            0.0
+        };
+
+        let raw_c1_min = if regime == REGIME_GAME && self.dual_therm < 0.5 {
+            (220.0 + 40.0 * self.dual_lat).clamp(0.0, 320.0)
+        } else {
+            0.0
+        };
+
+        let raw_deadband: f64 = if regime == REGIME_IDLE {
+            64.0
+        } else if self.dual_lat > 0.45 || regime == REGIME_GAME {
+            28.0
+        } else if self.dual_therm > 0.5 {
+            56.0
+        } else {
+            46.0
+        };
+
+        let raw_pack: f64 = if regime == REGIME_IDLE || self.dual_therm > 0.4 {
+            280.0
+        } else if self.dual_lat > 0.5 {
+            170.0
+        } else {
+            240.0
+        };
+
+        let raw_ddr = if regime == REGIME_MEMWALL || tel.mem_stall_frac >= 0.25 {
+            (65.0 + 15.0 * self.dual_lat - 10.0 * self.dual_therm).clamp(40.0, 85.0)
+        } else if regime == REGIME_GAME {
+            (55.0 + 15.0 * self.dual_lat).clamp(40.0, 80.0)
+        } else {
+            0.0
+        };
+
+        let demote_off = (180.0 + 25.0 * self.dual_therm - 20.0 * self.dual_lat).clamp(140.0, 230.0);
+
+        // Smooth slew-rate damping (w_S penalty) against previous LUT to eliminate oscillation.
+        let mut lut = ChaosMpcLut {
+            lease_expire_ns: tel.now_ns.saturating_add(MPC_LEASE_NS),
+            seq: self.solve_seq,
+            flags: CHAOS_MPC_F_ACTIVE
+                | if self.dual_therm >= 0.35 { CHAOS_MPC_F_THERM_GUARD } else { 0 }
+                | if self.dual_lat >= 0.35 { CHAOS_MPC_F_LAT_BOOST } else { 0 }
+                | if self.em.rls_updates >= 10 { CHAOS_MPC_F_RLS_LIVE } else { 0 },
+            c1_promo_util,
+            headroom_pct,
+            c0_perf_cap,
+            c1_demote_offset: demote_off.round() as u16,
+            c0_t0_floor: raw_t0_floor.round() as u16,
+            c1_min_perf: raw_c1_min.round() as u16,
+            c1_perf_cap,
+            pack_util_thresh: raw_pack.round() as u16,
+            dvfs_deadband: raw_deadband.round() as u16,
+            soc_ddr_floor_pct: raw_ddr.round() as u16,
+            regime_id: regime,
+            pred_power_mw: pred_mw.round().clamp(0.0, u32::MAX as f64) as u32,
+            meas_power_mw: self.last_meas_mw.round().clamp(0.0, u32::MAX as f64) as u32,
+            dual_lat_x1000: (self.dual_lat * 1000.0).round() as u32,
+            dual_therm_x1000: (self.dual_therm * 1000.0).round() as u32,
+            reserved: [0; 4],
+        };
+
+        if self.solve_seq > 1 {
+            lut = smooth_lut(&self.prev_lut, &lut);
+        }
+        self.prev_lut = lut;
+        lut
+    }
+
+    /// Solve exact SM8750 coupled-rail C0<->C1 marginal-energy crossover threshold
+    /// `c1_promo_util[sib_bucket][mclass]`.
+    fn solve_c1_promo_matrix(&self, tel: &TickTelemetry) -> [[u16; 4]; 4] {
+        let mut mat = [[760u16; 4]; 4];
+        let t_c0 = tel.therm.c0_max_c;
+        let t_c1 = tel.therm.c1_max_c;
+        // Live sibling util calibration (blends canonical bucket floor with live C0 avg util).
+        let live_c0_u = tel.c0_avg_util.clamp(160.0, 520.0);
+
+        for (s_idx, &(n_sib, base_sib_u)) in SIB_BUCKETS.iter().enumerate() {
+            let sib_u = if n_sib > 0.0 {
+                0.65 * base_sib_u + 0.35 * live_c0_u
+            } else {
+                0.0
+            };
+            let sum_sib_u = n_sib * sib_u;
+
+            for (m_idx, &(m_ipc, m_stall)) in MCLASS_PROFILES.iter().enumerate() {
+                let alpha = freq_elasticity(m_ipc, m_stall);
+                // Effective C1 benefit factor: high-IPC compute tasks gain full C1 IPC/clock advantage;
+                // memwall/GPU tasks get poor return on C1's extra voltage/frequency.
+                let c1_eff_gain = match m_idx {
+                    CHAOS_MCLASS_COMPUTE => 1.12 * alpha,
+                    CHAOS_MCLASS_BALANCED => 1.00 * alpha,
+                    CHAOS_MCLASS_GPU => 0.72 * alpha,
+                    CHAOS_MCLASS_MEMWALL => 0.62 * alpha,
+                    _ => alpha,
+                };
+
+                // Deadline urgency discounts C1 cost; thermal pressure & hot C1 penalize C1 wake.
+                let deadline_discount = (1.0 - 0.14 * self.dual_lat).clamp(0.72, 1.0);
+                let therm_c1_pen = 1.0
+                    + 0.16 * self.dual_therm
+                    + 0.015 * (t_c1 - t_c0).max(0.0);
+
+                // Fixed C1 cluster wakeup / L2 migration overhead (mW-equivalent).
+                let c1_wake_overhead_mw = if tel.c1_busy_cores < 0.15 { 130.0 } else { 35.0 };
+
+                let p_sib_only = self.em.coupled_cluster_power_mw(
+                    0, sib_u, sum_sib_u, n_sib, t_c0, 1.35, 0.08,
+                );
+
+                let mut chosen = 900u16;
+                // Sweep candidate task demand u from 480 to 900 in steps of 20.
+                let mut u = 480u32;
+                while u <= 900 {
+                    let uf = u as f64;
+                    // Cost of keeping task on C0 (drags all n_sib siblings' shared voltage rail!).
+                    let rail_c0 = uf.max(sib_u).min(836.0);
+                    let p_stay_total = self.em.coupled_cluster_power_mw(
+                        0,
+                        rail_c0,
+                        sum_sib_u + uf,
+                        n_sib + 1.0,
+                        t_c0,
+                        m_ipc,
+                        m_stall,
+                    );
+                    let dp_c0 = (p_stay_total - p_sib_only).max(1.0);
+                    // Overflow penalty if task demand exceeds C0's 836 ceiling (deadline risk!).
+                    let c0_sat_pen = if uf > 810.0 {
+                        1.0 + 0.018 * (uf - 810.0) * c1_eff_gain
+                    } else {
+                        1.0
+                    };
+                    let cost_stay_c0 = dp_c0 * c0_sat_pen;
+
+                    // Cost of placing task on C1 (C0 siblings stay at low sib_u!).
+                    let p_move_c1 = self.em.coupled_cluster_power_mw(
+                        1, uf, uf, 1.0, t_c1, m_ipc, m_stall,
+                    ) + c1_wake_overhead_mw;
+                    // Adjust C1 effective cost inversely by c1_eff_gain (low elasticity -> C1 looks expensive!).
+                    let cost_move_c1 =
+                        (p_move_c1 / c1_eff_gain.max(0.35)) * deadline_discount * therm_c1_pen;
+
+                    if cost_move_c1 <= cost_stay_c0 {
+                        chosen = u as u16;
+                        break;
+                    }
+                    u += 20;
+                }
+
+                // Enforce physical guardrails per microarch class.
+                // Note: C0 max capacity is 836, so COMPUTE/BALANCED solo caps must stay < 800
+                // so 100%-saturated C0 threads can still break out to 4.09 GHz C1.
+                // MEMWALL/GPU stay >= 840 to prevent wasteful C1 migration of stalled threads.
+                let (lo, hi) = match m_idx {
+                    CHAOS_MCLASS_COMPUTE => (500u16, 740u16),
+                    CHAOS_MCLASS_BALANCED => (540u16, 785u16),
+                    CHAOS_MCLASS_GPU => (800u16, 920u16),
+                    CHAOS_MCLASS_MEMWALL => (840u16, 920u16),
+                    _ => (540u16, 800u16),
+                };
+                mat[s_idx][m_idx] = chosen.clamp(lo, hi);
+            }
+        }
+        mat
+    }
+
+    /// Solve 3-step MPC continuous DVFS headroom[mclass] and cluster ceilings.
+    fn solve_dvfs_controls(&self, tel: &TickTelemetry) -> ([u16; 4], [u16; 4], u16) {
+        let mut headroom = [106u16; 4];
+        let mut c0_cap = [0u16; 4];
+
+        for (m_idx, &(m_ipc, m_stall)) in MCLASS_PROFILES.iter().enumerate() {
+            let alpha = freq_elasticity(m_ipc, m_stall);
+            // Optimal headroom increases with frequency elasticity & latency dual, decreases with thermal dual.
+            let base_hr = match m_idx {
+                CHAOS_MCLASS_COMPUTE => 109.0 + 4.5 * self.dual_lat - 2.5 * self.dual_therm,
+                CHAOS_MCLASS_BALANCED => 105.0 + 4.0 * self.dual_lat - 2.0 * self.dual_therm,
+                CHAOS_MCLASS_MEMWALL => 101.0 + 1.5 * self.dual_lat - 1.0 * self.dual_therm,
+                CHAOS_MCLASS_GPU => 102.0 + 2.0 * self.dual_lat - 1.0 * self.dual_therm,
+                _ => 105.0,
+            };
+            let hr = (base_hr * (0.95 + 0.06 * alpha)).round().clamp(100.0, 128.0) as u16;
+            headroom[m_idx] = hr;
+
+            // Solve C0 perf ceiling for low-elasticity tasks (or thermal derating):
+            // Marginal cost of raising C0 above 2.91GHz (perf=690, cost=2626) -> 3.53GHz (cost=3702)
+            // is +41% energy/work; for memory-stalled tasks (alpha<=0.62), capping C0 at 650..720
+            // cuts wasted V^2*f energy while preserving >96% throughput!
+            c0_cap[m_idx] = match m_idx {
+                CHAOS_MCLASS_MEMWALL => {
+                    // C0 local perf=560 ~= 1.99 GHz (cost 1776 vs 3702 @ 3.53 GHz = -52% energy/work)
+                    let cap = 560.0 + 40.0 * self.dual_lat - 35.0 * self.dual_therm;
+                    cap.round().clamp(480.0, 660.0) as u16
+                }
+                CHAOS_MCLASS_GPU => {
+                    let cap = 660.0 + 35.0 * self.dual_lat - 40.0 * self.dual_therm;
+                    cap.round().clamp(520.0, 740.0) as u16
+                }
+                CHAOS_MCLASS_BALANCED | CHAOS_MCLASS_COMPUTE => {
+                    if self.dual_therm >= 0.40 {
+                        // Predictive smooth thermal derating before hardware hard throttle hits.
+                        let cap = 1024.0 - 110.0 * (self.dual_therm - 0.35);
+                        cap.round().clamp(640.0, 960.0) as u16
+                    } else {
+                        0 // uncapped
+                    }
+                }
+                _ => 0,
+            };
+        }
+
+        // Predictive smooth C1 ceiling when SoC die temp approaches/exceeds soft wall.
+        let c1_cap = if self.dual_therm >= 0.35 || tel.therm.c1_max_c >= MPC_SOFT_SOC_TEMP_C {
+            let cap = 1000.0 - 115.0 * self.dual_therm;
+            cap.round().clamp(640.0, 960.0) as u16
+        } else {
+            0
+        };
+
+        (headroom, c0_cap, c1_cap)
+    }
+}
+
+/// First-order slew-rate smoother (w_S control effort regularizer) between consecutive 100ms LUTs.
+fn smooth_lut(prev: &ChaosMpcLut, next: &ChaosMpcLut) -> ChaosMpcLut {
+    let blend = |p: u16, n: u16, max_step: u16| -> u16 {
+        if p == 0 || n == 0 {
+            return n;
+        }
+        if n > p {
+            p.saturating_add((n - p).min(max_step))
+        } else {
+            p.saturating_sub((p - n).min(max_step))
+        }
+    };
+    let mut out = *next;
+    for s in 0..4 {
+        for m in 0..4 {
+            out.c1_promo_util[s][m] = blend(prev.c1_promo_util[s][m], next.c1_promo_util[s][m], 25);
+        }
+    }
+    for m in 0..4 {
+        out.headroom_pct[m] = blend(prev.headroom_pct[m], next.headroom_pct[m], 2);
+        out.c0_perf_cap[m] = blend(prev.c0_perf_cap[m], next.c0_perf_cap[m], 30);
+    }
+    out.c1_perf_cap = blend(prev.c1_perf_cap, next.c1_perf_cap, 35);
+    out.c0_t0_floor = blend(prev.c0_t0_floor, next.c0_t0_floor, 40);
+    out.dvfs_deadband = blend(prev.dvfs_deadband, next.dvfs_deadband, 6);
+    out.pack_util_thresh = blend(prev.pack_util_thresh, next.pack_util_thresh, 20);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sensors::{PowerReading, ThermalReading};
+
+    fn base_tel() -> TickTelemetry {
+        TickTelemetry {
+            now_ns: 10_000_000_000,
+            dt_s: 0.1,
+            c0_tis_delta: vec![(1_785_600, 10)],
+            c1_tis_delta: vec![(1_017_600, 10)],
+            c0_busy_cores: 1.5,
+            c1_busy_cores: 0.1,
+            c0_avg_util: 280.0,
+            c1_avg_util: 80.0,
+            ipc: 1.4,
+            mem_stall_frac: 0.06,
+            therm: ThermalReading {
+                c0_max_c: 42.0,
+                c1_max_c: 42.0,
+                gpu_c: 38.0,
+                skin_c: 32.0,
+                batt_c: 31.0,
+            },
+            power: PowerReading {
+                discharging: false,
+                meas_power_mw: 0.0,
+                cell_mult: 2.0,
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_mpc_coupled_rail_monotonicity_and_mclass_separation() {
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let mut mpc = MpcController::new(em);
+        let lut = mpc.step(&base_tel());
+
+        assert_ne!(lut.flags & CHAOS_MPC_F_ACTIVE, 0);
+        assert!(lut.lease_expire_ns > 10_000_000_000);
+
+        // Coupled-rail monotonicity: solo C0 (sib=0) must have STRICTLY higher C1 promotion threshold
+        // than heavy-sibling C0 (sib=3) for compute & balanced workloads!
+        assert!(
+            lut.c1_promo_util[0][CHAOS_MCLASS_BALANCED] > lut.c1_promo_util[3][CHAOS_MCLASS_BALANCED],
+            "solo ({}) must exceed 4-sibling ({})",
+            lut.c1_promo_util[0][CHAOS_MCLASS_BALANCED],
+            lut.c1_promo_util[3][CHAOS_MCLASS_BALANCED]
+        );
+        assert!(
+            lut.c1_promo_util[0][CHAOS_MCLASS_COMPUTE] > lut.c1_promo_util[3][CHAOS_MCLASS_COMPUTE],
+            "compute solo ({}) must exceed 4-sibling ({})",
+            lut.c1_promo_util[0][CHAOS_MCLASS_COMPUTE],
+            lut.c1_promo_util[3][CHAOS_MCLASS_COMPUTE]
+        );
+
+        // Microarch separation: memwall must stay on C0 much longer than high-IPC compute,
+        // and memwall gets a real C0 frequency cap while cool compute stays uncapped (0).
+        for s in 0..4 {
+            assert!(
+                lut.c1_promo_util[s][CHAOS_MCLASS_MEMWALL]
+                    > lut.c1_promo_util[s][CHAOS_MCLASS_COMPUTE],
+                "sib={s}: memwall ({}) must exceed compute ({})",
+                lut.c1_promo_util[s][CHAOS_MCLASS_MEMWALL],
+                lut.c1_promo_util[s][CHAOS_MCLASS_COMPUTE]
+            );
+        }
+        assert!(lut.c0_perf_cap[CHAOS_MCLASS_MEMWALL] >= 480 && lut.c0_perf_cap[CHAOS_MCLASS_MEMWALL] <= 660);
+        assert_eq!(lut.c0_perf_cap[CHAOS_MCLASS_COMPUTE], 0);
+        assert!(lut.headroom_pct[CHAOS_MCLASS_COMPUTE] > lut.headroom_pct[CHAOS_MCLASS_MEMWALL]);
+    }
+
+    #[test]
+    fn test_mpc_dual_responses_deadline_and_thermal() {
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let mut mpc = MpcController::new(em);
+
+        // First settle in calm state.
+        let calm = mpc.step(&base_tel());
+        assert_eq!(calm.c1_perf_cap, 0);
+
+        // Inject severe T0 wakeup latency spike -> dual_lat must rise and raise headroom / lower promo.
+        let mut spike = base_tel();
+        spike.d_lat_lt50 = 40;
+        spike.d_lat_lt2m = 20;
+        spike.d_lat_lt8m = 10;
+        let mut boosted = calm;
+        for i in 1..=8 {
+            spike.now_ns += 100_000_000 * i;
+            boosted = mpc.step(&spike);
+        }
+        assert!(mpc.dual_lat > 0.5, "dual_lat did not react: {}", mpc.dual_lat);
+        assert!(boosted.headroom_pct[CHAOS_MCLASS_COMPUTE] >= calm.headroom_pct[CHAOS_MCLASS_COMPUTE]);
+        assert!(boosted.c0_t0_floor > calm.c0_t0_floor);
+
+        // Inject thermal soak above 76C -> dual_therm must activate smooth C1/C0 derating.
+        let mut hot = base_tel();
+        hot.therm.c0_max_c = 77.0;
+        hot.therm.c1_max_c = 79.0;
+        hot.therm.skin_c = 44.5;
+        let mut therm_lut = boosted;
+        for i in 1..=15 {
+            hot.now_ns += 100_000_000 * i;
+            therm_lut = mpc.step(&hot);
+        }
+        assert!(mpc.dual_therm > 0.5, "dual_therm did not react: {}", mpc.dual_therm);
+        assert_ne!(therm_lut.flags & CHAOS_MPC_F_THERM_GUARD, 0);
+        assert!(therm_lut.c1_perf_cap >= 640 && therm_lut.c1_perf_cap <= 960);
+    }
+}

@@ -33,8 +33,10 @@ _Static_assert(sizeof(struct chaos_pmu_state) == 40, "chaos_pmu_state ABI");
 _Static_assert(sizeof(struct chaos_binder_state) == 40, "chaos_binder_state ABI");
 _Static_assert(sizeof(struct chaos_vsync_state) == 40, "chaos_vsync_state ABI");
 _Static_assert(sizeof(struct chaos_lock_state) == 40, "chaos_lock_state ABI");
-_Static_assert(STAT_NR == 52, "STAT_NR ABI");
-_Static_assert(sizeof(struct chaos_stats) == 416, "chaos_stats ABI");
+_Static_assert(sizeof(struct chaos_mpc_lut) == 128, "chaos_mpc_lut ABI");
+_Static_assert(sizeof(struct chaos_cpu_snap) == 32, "chaos_cpu_snap ABI");
+_Static_assert(STAT_NR == 54, "STAT_NR ABI");
+_Static_assert(sizeof(struct chaos_stats) == 432, "chaos_stats ABI");
 _Static_assert(sizeof(struct chaos_topo_ffi) == 40, "chaos_topo ABI");
 
 extern int chaos_rust_main(int argc, char **argv);
@@ -143,6 +145,10 @@ void chaos_ffi_pin_core_maps(struct chaos_bpf *skel)
 	bpf_map__pin(skel->maps.vsync_state, CHAOS_PIN_VSYNC);
 	unlink(CHAOS_PIN_LOCK);
 	bpf_map__pin(skel->maps.lock_state, CHAOS_PIN_LOCK);
+	unlink(CHAOS_PIN_MPC_LUT);
+	bpf_map__pin(skel->maps.mpc_lut, CHAOS_PIN_MPC_LUT);
+	unlink(CHAOS_PIN_CPU_SNAP);
+	bpf_map__pin(skel->maps.cpu_snap, CHAOS_PIN_CPU_SNAP);
 }
 
 int chaos_ffi_attach_gpu(struct chaos_bpf *skel, struct bpf_link **links, bool pin)

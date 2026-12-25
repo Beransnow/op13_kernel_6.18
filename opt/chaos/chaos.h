@@ -41,6 +41,19 @@
 #define CHAOS_PIN_TP_LBEG	"/sys/fs/bpf/chaos/tp_lock_beg"
 #define CHAOS_PIN_TP_LEND	"/sys/fs/bpf/chaos/tp_lock_end"
 #define CHAOS_PIN_TP_FUTEX	"/sys/fs/bpf/chaos/tp_sys_futex"
+#define CHAOS_PIN_MPC_LUT	"/sys/fs/bpf/chaos/mpc_lut"
+#define CHAOS_PIN_CPU_SNAP	"/sys/fs/bpf/chaos/cpu_snap"
+
+/* MPC LUT flags & micro-architecture classes (0..3). */
+#define CHAOS_MPC_F_ACTIVE	(1U << 0)
+#define CHAOS_MPC_F_THERM_GUARD	(1U << 1)
+#define CHAOS_MPC_F_LAT_BOOST	(1U << 2)
+#define CHAOS_MPC_F_RLS_LIVE	(1U << 3)
+
+#define CHAOS_MCLASS_BALANCED	0U
+#define CHAOS_MCLASS_COMPUTE	1U
+#define CHAOS_MCLASS_MEMWALL	2U
+#define CHAOS_MCLASS_GPU	3U
 
 /* 4-Tier autonomous task classification. */
 enum chaos_tier {
@@ -155,7 +168,45 @@ enum chaos_stat_idx {
 	STAT_VSYNC_RESCUE,
 	STAT_LOCK_OWNER_BOOST,
 	STAT_LOCK_FUTEX_HANDOFF,
+	STAT_MPC_LUT_HIT,
+	STAT_MPC_FALLBACK,
 	STAT_NR,
+};
+
+/* 128B cacheline-aligned MPC policy LUT hot-swapped every 100ms by Rust control plane. */
+struct chaos_mpc_lut {
+	__u64 lease_expire_ns;		/* CLOCK_MONOTONIC ns; 0 or expired => static cfg fallback */
+	__u32 seq;			/* monotonic solve counter */
+	__u32 flags;			/* CHAOS_MPC_F_* bitmask */
+	__u16 c1_promo_util[4][4];	/* [c0_sib_bucket 0..3][mclass 0..3], 380..920 */
+	__u16 headroom_pct[4];		/* [mclass 0..3], 100..135 */
+	__u16 c0_perf_cap[4];		/* [mclass 0..3], 0=uncapped or 500..1024 */
+	__u16 c1_demote_offset;		/* hysteresis below promo_util (120..260) */
+	__u16 c0_t0_floor;		/* dynamic T0 C0 perf floor (0..480) */
+	__u16 c1_min_perf;		/* dynamic C1 min perf (0..420) */
+	__u16 c1_perf_cap;		/* thermal/energy C1 ceiling (0=uncapped or 500..1024) */
+	__u16 pack_util_thresh;		/* dynamic light-load packing threshold (120..360) */
+	__u16 dvfs_deadband;		/* dynamic deadband (16..72) */
+	__u16 soc_ddr_floor_pct;	/* chaos_soc DCVS DDR floor hint (0..90) */
+	__u16 regime_id;		/* 0=idle 1=ui 2=mixed 3=compute 4=memwall 5=game 6=thermal */
+	__u32 pred_power_mw;		/* MPC predicted SoC power (mW) */
+	__u32 meas_power_mw;		/* live 2S battery power (mW, 0 if USB/charging) */
+	__u32 dual_lat_x1000;		/* Lagrangian deadline dual * 1000 */
+	__u32 dual_therm_x1000;		/* Lagrangian thermal dual * 1000 */
+	__u64 reserved[4];		/* reserved to exact 128B */
+};
+
+/* 32B per-CPU live telemetry snapshot exported by kernel fast path (4ms throttled). */
+struct chaos_cpu_snap {
+	__u64 update_ns;
+	__u32 util_ewma;
+	__u32 last_perf;
+	__u16 ipc_x100;
+	__u8  mem_stall_pct;
+	__u8  active_tier;
+	__u8  is_busy;
+	__u8  pad[3];
+	__u64 busy_total_ns;
 };
 
 struct chaos_lock_state {

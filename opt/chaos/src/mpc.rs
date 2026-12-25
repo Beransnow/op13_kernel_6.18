@@ -144,9 +144,14 @@ impl MpcController {
             + tel.d_lat_lt2m
             + tel.d_lat_lt8m
             + tel.d_lat_ge8m;
-        let lat_violation = if lat_n >= 8 {
-            let weighted_tail =
-                tel.d_lat_lt2m as f64 + 3.0 * tel.d_lat_lt8m as f64 + 8.0 * tel.d_lat_ge8m as f64;
+        let active_load = (tel.c0_busy_cores + tel.c1_busy_cores) >= 0.35;
+        // Count true frame-threatening stalls (>= 2ms) plus light weight on 500us..2ms only under
+        // real interactive load (lat_n >= 25 => >= 250 T0 wakeups/s). Deep-idle / Dozing wakeups
+        // naturally take 400..1200us from PC C-state exit and must never inflate dual_lat.
+        let lat_violation = if lat_n >= 25 && active_load {
+            let weighted_tail = 0.15 * tel.d_lat_lt2m as f64
+                + 2.0 * tel.d_lat_lt8m as f64
+                + 6.0 * tel.d_lat_ge8m as f64;
             weighted_tail / lat_n as f64
         } else {
             0.0
@@ -154,16 +159,19 @@ impl MpcController {
         // v7.0 g_vsync.rescues counts per-task wakeups in the last 35% of a frame (normal smooth
         // scrolling produces 0.3..0.6 rescues/pulse). Only treat VSYNC as overload when BOTH
         // rescues/pulse > 1.5 (multi-thread frame squeeze) AND real T0 tail latency is rising.
-        let vsync_overload = if tel.d_vsync_pulses >= 3 && lat_violation > 0.005 {
+        let vsync_overload = if tel.d_vsync_pulses >= 3 && lat_violation > 0.01 {
             let ratio = tel.d_vsync_rescues as f64 / tel.d_vsync_pulses as f64;
             ((ratio - 1.5).max(0.0) * 0.04).min(0.08)
         } else {
             0.0
         };
         let lat_err = (lat_violation + vsync_overload) - LAT_TARGET_RATE;
-        // Asymmetric step: fast boost on latency spike, smooth decay when calm.
-        let lat_step = if lat_err > 0.0 { 1.6 } else { 0.35 };
-        self.dual_lat = (self.dual_lat + lat_step * lat_err).clamp(0.0, 2.0);
+        // Fast boost on real stall; crisp 0.06/tick decay when calm (~2-3s recovery, never latches).
+        if lat_err > 0.0 {
+            self.dual_lat = (self.dual_lat + 1.5 * lat_err).clamp(0.0, 2.0);
+        } else {
+            self.dual_lat = (self.dual_lat - 0.06).max(0.0);
+        }
 
         let soc_over = pred_t_soc - MPC_SOFT_SOC_TEMP_C;
         let skin_over = 2.5 * (tel.therm.skin_c - MPC_SOFT_SKIN_TEMP_C);
@@ -198,8 +206,8 @@ impl MpcController {
         // 7. Auxiliary continuous controls (T0 floor, C1 min, deadband, packing, DDR hint).
         let raw_t0_floor = if regime == REGIME_GAME {
             (290.0 + 60.0 * self.dual_lat - 45.0 * self.dual_therm).clamp(160.0, 390.0)
-        } else if self.dual_lat > 0.15 {
-            (180.0 + 130.0 * self.dual_lat - 40.0 * self.dual_therm).clamp(0.0, 380.0)
+        } else if regime != REGIME_IDLE && tel.d_t0 >= 25 && self.dual_lat > 0.30 {
+            (180.0 + 120.0 * (self.dual_lat - 0.25) - 40.0 * self.dual_therm).clamp(0.0, 360.0)
         } else {
             0.0
         };
@@ -210,14 +218,16 @@ impl MpcController {
             0.0
         };
 
+        // Preserve v8.0's proven 52-unit deadband sweet spot (~78% DVFS set reduction) in normal UI;
+        // tighten to 36 only during active gaming or sustained severe latency pressure.
         let raw_deadband: f64 = if regime == REGIME_IDLE {
             64.0
-        } else if self.dual_lat > 0.45 || regime == REGIME_GAME {
-            28.0
+        } else if regime == REGIME_GAME || self.dual_lat > 0.60 {
+            36.0
         } else if self.dual_therm > 0.5 {
-            56.0
+            58.0
         } else {
-            46.0
+            52.0
         };
 
         let raw_pack: f64 = if regime == REGIME_IDLE || self.dual_therm > 0.4 {
@@ -540,8 +550,9 @@ mod tests {
         let calm = mpc.step(&base_tel());
         assert_eq!(calm.c1_perf_cap, 0);
 
-        // Inject severe T0 wakeup latency spike -> dual_lat must rise and raise headroom / lower promo.
+        // Inject severe T0 wakeup latency spike under active load -> dual_lat must rise.
         let mut spike = base_tel();
+        spike.d_t0 = 80;
         spike.d_lat_lt50 = 40;
         spike.d_lat_lt2m = 20;
         spike.d_lat_lt8m = 10;
@@ -553,6 +564,23 @@ mod tests {
         assert!(mpc.dual_lat > 0.5, "dual_lat did not react: {}", mpc.dual_lat);
         assert!(boosted.headroom_pct[CHAOS_MCLASS_COMPUTE] >= calm.headroom_pct[CHAOS_MCLASS_COMPUTE]);
         assert!(boosted.c0_t0_floor > calm.c0_t0_floor);
+
+        // Verify fast decay back to 0.0 under Dozing / deep-idle wakeups (500us..2ms).
+        let mut doze = base_tel();
+        doze.c0_busy_cores = 0.08;
+        doze.c1_busy_cores = 0.0;
+        doze.d_t0 = 10;
+        doze.d_lat_lt50 = 6;
+        doze.d_lat_lt2m = 4;
+        for i in 1..=35 {
+            doze.now_ns = spike.now_ns + 100_000_000 * i;
+            let _ = mpc.step(&doze);
+        }
+        assert!(
+            mpc.dual_lat < 0.01,
+            "dozing deep-idle wakeups must not hold dual_lat: {}",
+            mpc.dual_lat
+        );
 
         // Inject thermal soak above 76C -> dual_therm must activate smooth C1/C0 derating.
         let mut hot = base_tel();

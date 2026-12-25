@@ -440,7 +440,9 @@ impl SensorHub {
                     ) == 0
                 };
                 if ok {
-                    cpu_util[cpu] = sn.util_ewma;
+                    let stale_idle =
+                        sn.is_busy == 0 && now_ns.saturating_sub(sn.update_ns) > 50_000_000;
+                    cpu_util[cpu] = if stale_idle { 0 } else { sn.util_ewma };
                     let db = if self.initialized {
                         sn.busy_total_ns.saturating_sub(self.prev_busy_ns[cpu])
                     } else {

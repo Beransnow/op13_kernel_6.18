@@ -1638,7 +1638,14 @@ static __always_inline void cctx_account_busy(struct cpu_ctx *cctx, s32 cpu,
 		cctx->busy_ns += delta;
 	}
 	cctx->last_busy_ts = now;
-	cctx->is_busy = is_stop ? 0 : 1;
+	if (is_stop) {
+		if (cctx->is_busy) {
+			cctx->is_busy = 0;
+			__sync_fetch_and_and(&cpu_busy_mask, ~(1U << (cpu & 7)));
+		}
+	} else {
+		cctx->is_busy = 1;
+	}
 
 	if (!cctx->win_start_ns || now < cctx->win_start_ns) {
 		cctx->win_start_ns = now;

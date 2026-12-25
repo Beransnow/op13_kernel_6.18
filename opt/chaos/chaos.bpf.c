@@ -48,6 +48,7 @@ extern void scx_bpf_chaos_soc_hint(u32 flags, u32 gpu_boost,
 #define CHAOS_SOC_EN_ADIOS	(1U << 0)
 #define CHAOS_SOC_EN_KGSL	(1U << 1)
 #define CHAOS_SOC_EN_DCVS	(1U << 2)
+#define CHAOS_SOC_EN_FRAME_GATE	(1U << 3)
 #define CHAOS_SOC_HINT_MIN_NS	(8000000ULL)
 
 /* Per-CPU cpufreq & hardware thermal pressure symbols for Stage 3A. */
@@ -267,6 +268,45 @@ struct {
 	__uint(value_size, sizeof(struct chaos_vsync_state));
 	__uint(max_entries, 1);
 } vsync_state SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(key_size, sizeof(u32));
+	__uint(value_size, sizeof(struct chaos_lock_state));
+	__uint(max_entries, 1);
+} lock_state SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(key_size, sizeof(s32));
+	__uint(value_size, sizeof(u64));
+	__uint(max_entries, 512);
+} lock_boost_tid SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(key_size, sizeof(u64));
+	__uint(value_size, sizeof(s32));
+	__uint(max_entries, 512);
+} lock_contended_owner SEC(".maps");
+
+struct futex_key_id {
+	u64 mm_addr;
+	u64 uaddr;
+};
+
+struct futex_lock_meta {
+	u64 t0_wait_ns;
+	s32 last_owner_pid;
+	s32 waiter_pid;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(key_size, sizeof(struct futex_key_id));
+	__uint(value_size, sizeof(struct futex_lock_meta));
+	__uint(max_entries, 1024);
+} futex_hot SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);
@@ -557,6 +597,209 @@ int tp_drm_vblank_prog(struct tp_drm_vblank_event *ctx)
 	m = bpf_map_lookup_elem(&vsync_state, &zero);
 	if (m)
 		*m = g_vsync;
+	return 0;
+}
+
+/* ---- Battlefield 2: Lock-Chain Penetration (Mini Proxy Execution) ---- */
+
+#define LCB_F_SPIN	(1U << 0)
+#define LCB_F_READ	(1U << 1)
+#define LCB_F_WRITE	(1U << 2)
+#define LCB_F_RT	(1U << 3)
+#define LCB_F_PERCPU	(1U << 4)
+#define LCB_F_MUTEX	(1U << 5)
+
+#define LOCK_KBOOST_TTL_NS	(12000000ULL)	/* 12 ms cap on kernel mutex/rwsem boost */
+#define LOCK_FBOOST_TTL_NS	(8000000ULL)	/* 8 ms cap on userspace futex boost */
+#define FUTEX_HOT_WIN_NS	(50000000ULL)	/* 50 ms window to learn futex waker/owner */
+
+struct tp_lock_contention_begin {
+	u64 pad0;
+	u64 lock_addr;
+	u32 flags;
+};
+
+struct tp_lock_contention_end {
+	u64 pad0;
+	u64 lock_addr;
+	s32 ret;
+};
+
+static struct chaos_lock_state g_lock;
+static u64 g_lock_sync_cnt;
+
+static __always_inline void maybe_sync_lock_map(void)
+{
+	if ((g_lock_sync_cnt++ & 15ULL) == 0) {
+		u32 zero = 0;
+		struct chaos_lock_state *m = bpf_map_lookup_elem(&lock_state, &zero);
+
+		if (m)
+			*m = g_lock;
+	}
+}
+
+static __always_inline bool cur_is_lock_vip(struct task_struct *cur)
+{
+	struct task_ctx *tctx;
+
+	if (!cur || (cur->flags & CHAOS_PF_KTHREAD))
+		return false;
+	tctx = bpf_task_storage_get(&task_stor, cur, NULL, 0);
+	if (!tctx)
+		return false;
+	return tctx->tier == TIER_INTERACTIVE || tctx->vendor_hot != 0 ||
+	       tctx->vendor_heavy != 0 || tctx->uclamp_min >= 128U;
+}
+
+SEC("tp/lock/contention_begin")
+int tp_lock_contention_begin_prog(struct tp_lock_contention_begin *ctx)
+{
+	u32 flags = ctx->flags;
+	u64 laddr = ctx->lock_addr;
+	struct task_struct *cur;
+	u64 raw_owner = 0, owner_addr;
+	s32 owner_pid = 0, cur_pid;
+	u64 now, until;
+
+	if (!laddr || (flags & (LCB_F_SPIN | LCB_F_PERCPU | LCB_F_RT)))
+		return 0;
+
+	cur = bpf_get_current_task_btf();
+	if (!cur_is_lock_vip(cur))
+		return 0;
+
+	if (flags & LCB_F_MUTEX) {
+		struct mutex *m = (struct mutex *)laddr;
+
+		if (bpf_probe_read_kernel(&raw_owner, sizeof(raw_owner), &m->owner.counter) != 0)
+			return 0;
+	} else if (flags & (LCB_F_READ | LCB_F_WRITE)) {
+		struct rw_semaphore *rw = (struct rw_semaphore *)laddr;
+
+		if (bpf_probe_read_kernel(&raw_owner, sizeof(raw_owner), &rw->owner.counter) != 0)
+			return 0;
+	} else {
+		return 0;
+	}
+
+	owner_addr = raw_owner & ~0x7ULL;
+	if (owner_addr < 0xffff000000000000ULL)
+		return 0;
+
+	if (bpf_probe_read_kernel(&owner_pid, sizeof(owner_pid),
+				  &((struct task_struct *)owner_addr)->pid) != 0)
+		return 0;
+
+	cur_pid = (s32)(bpf_get_current_pid_tgid() & 0xffffffffULL);
+	if (owner_pid <= 0 || owner_pid == cur_pid)
+		return 0;
+
+	now = bpf_ktime_get_ns();
+	until = now + LOCK_KBOOST_TTL_NS;
+	bpf_map_update_elem(&lock_boost_tid, &owner_pid, &until, BPF_ANY);
+	bpf_map_update_elem(&lock_contended_owner, &laddr, &owner_pid, BPF_ANY);
+	g_lock.kernel_boosts++;
+	maybe_sync_lock_map();
+	return 0;
+}
+
+SEC("tp/lock/contention_end")
+int tp_lock_contention_end_prog(struct tp_lock_contention_end *ctx)
+{
+	u64 laddr = ctx->lock_addr;
+	s32 *owner_pid;
+
+	if (!laddr)
+		return 0;
+	owner_pid = bpf_map_lookup_elem(&lock_contended_owner, &laddr);
+	if (!owner_pid)
+		return 0;
+	bpf_map_delete_elem(&lock_boost_tid, owner_pid);
+	bpf_map_delete_elem(&lock_contended_owner, &laddr);
+	g_lock.lock_clears++;
+	maybe_sync_lock_map();
+	return 0;
+}
+
+/*
+ * Hook __arm64_sys_futex(const struct pt_regs *uregs) directly so Full-LTO
+ * inlining of do_futex/futex_wait_setup/futex_wake can never bypass us.
+ */
+SEC("kprobe/__arm64_sys_futex")
+int kp_sys_futex_prog(struct pt_regs *ctx)
+{
+	const struct pt_regs *uregs = (const struct pt_regs *)PT_REGS_PARM1(ctx);
+	u64 uaddr = 0, op = 0;
+	u32 cmd;
+	struct task_struct *cur;
+	struct futex_key_id key;
+	struct futex_lock_meta *meta;
+	u64 now;
+	s32 cur_pid;
+
+	if (!uregs)
+		return 0;
+	if (bpf_probe_read_kernel(&uaddr, sizeof(uaddr), &uregs->regs[0]) != 0 ||
+	    bpf_probe_read_kernel(&op, sizeof(op), &uregs->regs[1]) != 0)
+		return 0;
+	if (!uaddr)
+		return 0;
+
+	cmd = (u32)(op & 0x7fULL);
+	if (cmd == 0U || cmd == 9U) {
+		/* FUTEX_WAIT / FUTEX_WAIT_BITSET */
+		cur = bpf_get_current_task_btf();
+		if (!cur_is_lock_vip(cur) || !cur->mm)
+			return 0;
+
+		now = bpf_ktime_get_ns();
+		cur_pid = (s32)(bpf_get_current_pid_tgid() & 0xffffffffULL);
+		key.mm_addr = (u64)cur->mm;
+		key.uaddr = uaddr;
+
+		meta = bpf_map_lookup_elem(&futex_hot, &key);
+		if (meta) {
+			s32 owner = meta->last_owner_pid;
+
+			meta->t0_wait_ns = now;
+			meta->waiter_pid = cur_pid;
+			if (owner > 0 && owner != cur_pid) {
+				u64 until = now + LOCK_FBOOST_TTL_NS;
+
+				bpf_map_update_elem(&lock_boost_tid, &owner, &until, BPF_ANY);
+				g_lock.futex_boosts++;
+				maybe_sync_lock_map();
+			}
+		} else {
+			struct futex_lock_meta init = {
+				.t0_wait_ns = now,
+				.last_owner_pid = 0,
+				.waiter_pid = cur_pid,
+			};
+			bpf_map_update_elem(&futex_hot, &key, &init, BPF_ANY);
+		}
+	} else if (cmd == 1U || cmd == 10U) {
+		/* FUTEX_WAKE / FUTEX_WAKE_BITSET */
+		cur = bpf_get_current_task_btf();
+		if (!cur || !cur->mm)
+			return 0;
+
+		key.mm_addr = (u64)cur->mm;
+		key.uaddr = uaddr;
+		meta = bpf_map_lookup_elem(&futex_hot, &key);
+		if (!meta)
+			return 0;
+
+		now = bpf_ktime_get_ns();
+		if (now >= meta->t0_wait_ns && (now - meta->t0_wait_ns) < FUTEX_HOT_WIN_NS) {
+			cur_pid = (s32)(bpf_get_current_pid_tgid() & 0xffffffffULL);
+			meta->last_owner_pid = cur_pid;
+			bpf_map_delete_elem(&lock_boost_tid, &cur_pid);
+			g_lock.futex_handoffs++;
+			maybe_sync_lock_map();
+		}
+	}
 	return 0;
 }
 
@@ -1481,8 +1724,24 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 	bool allows_c1 = mask_allows_all_c1(allowed);
 	bool binder_sync_t0 = false;
 	bool binder_async_bg = false;
+	bool lock_holder_t0 = false;
 
 	read_task_hints(p, tctx, now, &umin, &umax, &lat_sens);
+
+	if (c->lock_synergy && !is_kthread && tctx) {
+		s32 tid = p->pid;
+		u64 *l_until = bpf_map_lookup_elem(&lock_boost_tid, &tid);
+
+		if (l_until) {
+			if (now < *l_until) {
+				lock_holder_t0 = true;
+				stat_inc(st, STAT_LOCK_OWNER_BOOST);
+				g_lock.owner_eval_hits++;
+			} else {
+				bpf_map_delete_elem(&lock_boost_tid, &tid);
+			}
+		}
+	}
 
 	if (c->binder_synergy && !is_kthread && tctx) {
 		s32 tid = p->pid;
@@ -1527,8 +1786,8 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 			vendor_heavy = true;
 	}
 
-	/* Tier 3: Background / throttled (unless boosted by uclamp, ColorOS UX/FBG, or sync Binder). */
-	if (umin < c->t0_uclamp_min && !vendor_crit && !binder_sync_t0 &&
+	/* Tier 3: Background / throttled (unless boosted by uclamp, ColorOS UX/FBG, sync Binder, or lock holder). */
+	if (umin < c->t0_uclamp_min && !vendor_crit && !binder_sync_t0 && !lock_holder_t0 &&
 	    (umax <= c->t3_uclamp_max || nice >= 10 ||
 	     policy == CHAOS_SCHED_BATCH || policy == CHAOS_SCHED_IDLE ||
 	     (c->t3_cpuset_bg && !is_kthread && !lat_sens && umin == 0 &&
@@ -1536,7 +1795,10 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 		tier = TIER_BACKGROUND;
 	} else {
 		/* Tier 0: Direct interactive/rendering signals. */
-		if (umin >= c->t0_uclamp_min) {
+		if (lock_holder_t0) {
+			tier = TIER_INTERACTIVE;
+			direct_t0 = true;
+		} else if (umin >= c->t0_uclamp_min) {
 			tier = TIER_INTERACTIVE;
 			direct_t0 = !is_kthread;
 			stat_inc(st, STAT_T0_UCLAMP);
@@ -1669,7 +1931,7 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 							 CHAOS_READ_ONCE(g_vsync.rescues) + 1);
 				}
 			}
-			if (umin >= c->c1_promote_uclamp || tctx->util_ewma >= promo_util) {
+			if (lock_holder_t0 || umin >= c->c1_promote_uclamp || tctx->util_ewma >= promo_util) {
 				want_c1 = true;
 			} else if (tctx->last_cluster == 1 &&
 				   tctx->util_ewma >= (c->c1_demote_util >> 1)) {
@@ -2351,7 +2613,8 @@ static __always_inline void maybe_emit_soc_hint(const struct task_struct *p,
 		u32 en_adios = (tctx->tier == TIER_INTERACTIVE && tctx->t0_direct) ? CHAOS_SOC_EN_ADIOS : 0U;
 		u32 en_kgsl = (gpu_bound || vsync_urgent || (tctx->vendor_heavy && tctx->util_ewma >= 520U)) ? CHAOS_SOC_EN_KGSL : 0U;
 		u32 en_dcvs = (memwall || vsync_urgent) ? CHAOS_SOC_EN_DCVS : 0U;
-		u32 flags = en_adios | en_kgsl | en_dcvs;
+		u32 en_fgate = (vsync_urgent || (en_adios && (tctx->vendor_hot || tctx->vendor_heavy || gpu_bound))) ? CHAOS_SOC_EN_FRAME_GATE : 0U;
+		u32 flags = en_adios | en_kgsl | en_dcvs | en_fgate;
 
 		barrier_var(flags);
 		if (flags) {

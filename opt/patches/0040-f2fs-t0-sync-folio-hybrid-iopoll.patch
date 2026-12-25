@@ -1,0 +1,73 @@
+From: walunt236 <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] f2fs: UFS 4.0 MCQ hybrid iopoll for T0 synchronous folio reads
+
+On SM8750 UFS 4.0 MCQ (poll_queues=1, dm-86 /data io_poll=1), single-folio
+synchronous demand reads for chaos T0 interactive threads bypass the
+IRQ + wakeup + reschedule round-trip (~15-25us) by submitting with
+REQ_POLLED and polling bio_poll() until folio_end_read() unlocks the
+folio (yielding via cond_resched() on preemption, restricted to
+non-verity, non-compressed, inlinecrypt/plain files).
+
+diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
+index 8636a55de..c0340b839 100644
+--- a/fs/f2fs/data.c
++++ b/fs/f2fs/data.c
+@@ -21,6 +21,7 @@
+ #include <linux/sched/signal.h>
+ #include <linux/fiemap.h>
+ #include <linux/iomap.h>
++#include <linux/chaos_soc.h>
+ 
+ #include "f2fs.h"
+ #include "node.h"
+@@ -2968,6 +2968,34 @@ static int f2fs_read_data_large_folio(struct inode *inode,
+  * This function was originally taken from fs/mpage.c, and customized for f2fs.
+  * Major change was from block_size == page_size in f2fs by default.
+  */
++static void f2fs_submit_read_bio_polled(struct f2fs_sb_info *sbi,
++					struct bio *bio, struct folio *folio)
++{
++	unsigned int spins = 0;
++
++	/*
++	 * SAFETY: HCTX_TYPE_POLL queues (UFS 4.0 MCQ poll_queues) raise no IRQ,
++	 * so we hold a bio reference and poll until folio_end_read() unlocks
++	 * the folio (yielding on need_resched() so higher-prio tasks run).
++	 */
++	bio->bi_opf |= REQ_POLLED;
++	bio_get(bio);
++	f2fs_submit_read_bio(sbi, bio, DATA);
++
++	while (folio_test_locked(folio)) {
++		bio_poll(bio, NULL, BLK_POLL_ONESHOT);
++		spins++;
++		if (!folio_test_locked(folio))
++			break;
++		if (need_resched())
++			cond_resched();
++		else
++			cpu_relax();
++	}
++	chaos_soc_iopoll_record(spins);
++	bio_put(bio);
++}
++
+ static int f2fs_mpage_readpages(struct inode *inode, struct fsverity_info *vi,
+ 		struct readahead_control *rac, struct folio *folio)
+ {
+@@ -3092,6 +3120,15 @@ static int f2fs_mpage_readpages(struct inode *inode, struct fsverity_info *vi,
+ 		}
+ #endif
+ 	}
++	if (bio && !rac && folio && !ret && !vi &&
++	    !f2fs_compressed_file(inode) &&
++	    !fscrypt_inode_uses_fs_layer_crypto(inode) &&
++	    bio->bi_bdev &&
++	    (bdev_get_queue(bio->bi_bdev)->limits.features & BLK_FEAT_POLL) &&
++	    chaos_soc_iopoll_allowed(current)) {
++		f2fs_submit_read_bio_polled(F2FS_I_SB(inode), bio, folio);
++		return ret;
++	}
+ 	f2fs_submit_read_bio(F2FS_I_SB(inode), bio, DATA);
+ 	return ret;
+ }

@@ -37,6 +37,10 @@
 #define CHAOS_PIN_TP_BWAIT	"/sys/fs/bpf/chaos/tp_b_wait"
 #define CHAOS_PIN_VSYNC		"/sys/fs/bpf/chaos/vsync"
 #define CHAOS_PIN_TP_VBLANK	"/sys/fs/bpf/chaos/tp_drm_vblank"
+#define CHAOS_PIN_LOCK		"/sys/fs/bpf/chaos/lock"
+#define CHAOS_PIN_TP_LBEG	"/sys/fs/bpf/chaos/tp_lock_beg"
+#define CHAOS_PIN_TP_LEND	"/sys/fs/bpf/chaos/tp_lock_end"
+#define CHAOS_PIN_KP_FUTEX	"/sys/fs/bpf/chaos/kp_sys_futex"
 
 /* 4-Tier autonomous task classification. */
 enum chaos_tier {
@@ -94,6 +98,7 @@ struct chaos_cfg {
 	__u32 pmu_synergy;		/* 1 = hardware PMU IPC/memory-wall scheduling */
 	__u32 binder_synergy;		/* 1 = Rust Binder multi-hop sync IPC synergy */
 	__u32 vsync_synergy;		/* 1 = DRM hardware VSYNC frame-deadline rescue */
+	__u32 lock_synergy;		/* 1 = eBPF lock-chain holder boost (mutex/rwsem/futex) */
 };
 
 /* Per-CPU telemetry counters (BPF_MAP_TYPE_PERCPU_ARRAY, pinned at /sys/fs/bpf/chaos/stats). */
@@ -148,7 +153,17 @@ enum chaos_stat_idx {
 	STAT_BINDER_CHAIN_HOP,
 	STAT_BINDER_ASYNC_DEPRIO,
 	STAT_VSYNC_RESCUE,
+	STAT_LOCK_OWNER_BOOST,
+	STAT_LOCK_FUTEX_HANDOFF,
 	STAT_NR,
+};
+
+struct chaos_lock_state {
+	__u64 kernel_boosts;
+	__u64 futex_boosts;
+	__u64 futex_handoffs;
+	__u64 lock_clears;
+	__u64 owner_eval_hits;
 };
 
 struct chaos_vsync_state {

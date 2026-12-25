@@ -1,0 +1,293 @@
+From: walunt236 <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] soc/mm/f2fs: Frame-Window TDMA Hard Isolation gate via chaos_soc
+
+Replaces missing SM8750 hardware MPAM spatial isolation with microsecond
+time-division isolation (TDMA): when chaos signals active display frame
+work via CHAOS_SOC_EN_FRAME_GATE (12ms self-expiring quiet window),
+non-urgent background disruptors (kcompactd proactive compaction, F2FS
+background GC, non-sync background/kupdate writeback, and extra kswapd
+watermark-boost reclaim above normal watermarks) yield immediately so
+SLC, DDR bandwidth, and UFS queues stay exclusive to the active frame.
+
+Also adds the CHAOS_SOC_EN_IOPOLL gate and telemetry counters to
+/proc/chaos_soc (runtime toggleable bitmask 0x1f).
+
+diff --git a/include/linux/chaos_soc.h b/include/linux/chaos_soc.h
+--- a/include/linux/chaos_soc.h
++++ b/include/linux/chaos_soc.h
+@@ -11,6 +11,9 @@
+ #define CHAOS_SOC_EN_ADIOS	(1U << 0)
+ #define CHAOS_SOC_EN_KGSL	(1U << 1)
+ #define CHAOS_SOC_EN_DCVS	(1U << 2)
++#define CHAOS_SOC_EN_FRAME_GATE	(1U << 3)
++#define CHAOS_SOC_EN_IOPOLL	(1U << 4)
++#define CHAOS_SOC_EN_ALL	0x1fU
+ #define CHAOS_SOC_T0_SLOTS	8
+ 
+ struct chaos_soc_ctrl {
+@@ -19,22 +22,53 @@
+ 	u64 gpu_boost_until_ns;
+ 	u32 ddr_boost_pct;
+ 	u64 ddr_boost_until_ns;
++	u64 frame_gate_until_ns;
+ 	u32 t0_tgids[CHAOS_SOC_T0_SLOTS];
+ 	u64 t0_until_ns[CHAOS_SOC_T0_SLOTS];
+ 	atomic64_t adios_t0_hits;
+ 	atomic64_t kgsl_boosts;
+ 	atomic64_t dcvs_kicks;
++	atomic64_t tdma_compact_yields;
++	atomic64_t tdma_gc_yields;
++	atomic64_t tdma_wb_yields;
++	atomic64_t tdma_kswapd_yields;
++	atomic64_t iopoll_hits;
++	atomic64_t iopoll_spins;
+ } ____cacheline_aligned;
+ 
++enum chaos_tdma_kind {
++	CHAOS_TDMA_COMPACT = 0,
++	CHAOS_TDMA_GC      = 1,
++	CHAOS_TDMA_WB      = 2,
++	CHAOS_TDMA_KSWAPD  = 3,
++};
++
+ #ifdef CONFIG_SCHED_CLASS_EXT
+ extern struct chaos_soc_ctrl chaos_soc_ctrl;
+ extern void (*chaos_dcvs_kick_fn)(u32 ddr_boost_pct);
+ bool chaos_soc_task_is_t0(const struct task_struct *p);
++bool chaos_soc_tdma_yield(enum chaos_tdma_kind kind);
++bool chaos_soc_iopoll_allowed(const struct task_struct *p);
++static inline void chaos_soc_iopoll_record(unsigned int spins)
++{
++	atomic64_inc(&chaos_soc_ctrl.iopoll_hits);
++	if (spins)
++		atomic64_add(spins, &chaos_soc_ctrl.iopoll_spins);
++}
+ #else
+ static inline bool chaos_soc_task_is_t0(const struct task_struct *p)
+ {
+ 	return false;
+ }
++static inline bool chaos_soc_tdma_yield(enum chaos_tdma_kind kind)
++{
++	return false;
++}
++static inline bool chaos_soc_iopoll_allowed(const struct task_struct *p)
++{
++	return false;
++}
++static inline void chaos_soc_iopoll_record(unsigned int spins) {}
+ #endif
+ 
+ #endif /* _LINUX_CHAOS_SOC_H */
+diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
+--- a/kernel/sched/ext.c
++++ b/kernel/sched/ext.c
+@@ -58,7 +58,7 @@
+ #include <linux/seq_file.h>
+ 
+ struct chaos_soc_ctrl chaos_soc_ctrl = {
+-	.enable_mask = CHAOS_SOC_EN_ADIOS | CHAOS_SOC_EN_KGSL | CHAOS_SOC_EN_DCVS,
++	.enable_mask = CHAOS_SOC_EN_ALL,
+ };
+ EXPORT_SYMBOL_GPL(chaos_soc_ctrl);
+ 
+@@ -106,16 +106,61 @@
+ }
+ EXPORT_SYMBOL_GPL(chaos_soc_task_is_t0);
+ 
++bool chaos_soc_tdma_yield(enum chaos_tdma_kind kind)
++{
++	u64 until;
++
++	if (!static_branch_unlikely(&__scx_enabled))
++		return false;
++	if (!(READ_ONCE(chaos_soc_ctrl.enable_mask) & CHAOS_SOC_EN_FRAME_GATE))
++		return false;
++	until = READ_ONCE(chaos_soc_ctrl.frame_gate_until_ns);
++	if (!until || ktime_get_ns() >= until)
++		return false;
++
++	switch (kind) {
++	case CHAOS_TDMA_COMPACT:
++		atomic64_inc(&chaos_soc_ctrl.tdma_compact_yields);
++		break;
++	case CHAOS_TDMA_GC:
++		atomic64_inc(&chaos_soc_ctrl.tdma_gc_yields);
++		break;
++	case CHAOS_TDMA_WB:
++		atomic64_inc(&chaos_soc_ctrl.tdma_wb_yields);
++		break;
++	case CHAOS_TDMA_KSWAPD:
++		atomic64_inc(&chaos_soc_ctrl.tdma_kswapd_yields);
++		break;
++	}
++	return true;
++}
++EXPORT_SYMBOL_GPL(chaos_soc_tdma_yield);
++
++bool chaos_soc_iopoll_allowed(const struct task_struct *p)
++{
++	if (!(READ_ONCE(chaos_soc_ctrl.enable_mask) & CHAOS_SOC_EN_IOPOLL))
++		return false;
++	return chaos_soc_task_is_t0(p);
++}
++EXPORT_SYMBOL_GPL(chaos_soc_iopoll_allowed);
++
+ static int chaos_soc_proc_show(struct seq_file *m, void *v)
+ {
+ 	u64 now = ktime_get_ns();
+-	seq_printf(m, "enable=%u adios_t0=%lld kgsl_boosts=%lld dcvs_kicks=%lld gpu_active=%d ddr_active=%d\n",
++	seq_printf(m, "enable=%u adios_t0=%lld kgsl_boosts=%lld dcvs_kicks=%lld gpu_active=%d ddr_active=%d frame_gate=%d tdma_yields=compact:%lld,gc:%lld,wb:%lld,kswapd:%lld iopoll=%lld spins=%lld\n",
+ 		   READ_ONCE(chaos_soc_ctrl.enable_mask),
+ 		   (long long)atomic64_read(&chaos_soc_ctrl.adios_t0_hits),
+ 		   (long long)atomic64_read(&chaos_soc_ctrl.kgsl_boosts),
+ 		   (long long)atomic64_read(&chaos_soc_ctrl.dcvs_kicks),
+ 		   now < READ_ONCE(chaos_soc_ctrl.gpu_boost_until_ns),
+-		   now < READ_ONCE(chaos_soc_ctrl.ddr_boost_until_ns));
++		   now < READ_ONCE(chaos_soc_ctrl.ddr_boost_until_ns),
++		   now < READ_ONCE(chaos_soc_ctrl.frame_gate_until_ns),
++		   (long long)atomic64_read(&chaos_soc_ctrl.tdma_compact_yields),
++		   (long long)atomic64_read(&chaos_soc_ctrl.tdma_gc_yields),
++		   (long long)atomic64_read(&chaos_soc_ctrl.tdma_wb_yields),
++		   (long long)atomic64_read(&chaos_soc_ctrl.tdma_kswapd_yields),
++		   (long long)atomic64_read(&chaos_soc_ctrl.iopoll_hits),
++		   (long long)atomic64_read(&chaos_soc_ctrl.iopoll_spins));
+ 	return 0;
+ }
+ 
+@@ -132,7 +177,7 @@
+ 
+ 	if (ret)
+ 		return ret;
+-	WRITE_ONCE(chaos_soc_ctrl.enable_mask, val & 7U);
++	WRITE_ONCE(chaos_soc_ctrl.enable_mask, val & CHAOS_SOC_EN_ALL);
+ 	return count;
+ }
+ 
+@@ -7124,6 +7169,10 @@
+ 			irq_work_queue(&chaos_dcvs_irq_work);
+ 		}
+ 	}
++	if ((flags & CHAOS_SOC_EN_FRAME_GATE) && (en & CHAOS_SOC_EN_FRAME_GATE)) {
++		/* Bounded 12ms (~1.4 frames @ 120Hz) TDMA quiet window; self-expires on idle. */
++		WRITE_ONCE(chaos_soc_ctrl.frame_gate_until_ns, now + 12000000ULL);
++	}
+ }
+ 
+ /**
+diff --git a/mm/compaction.c b/mm/compaction.c
+index 5951864f5..dad79e9b2 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -24,6 +24,7 @@
+ #include <linux/page_owner.h>
+ #include <linux/psi.h>
+ #include <linux/cpuset.h>
++#include <linux/chaos_soc.h>
+ #include "internal.h"
+ 
+ #ifdef CONFIG_COMPACTION
+@@ -2282,6 +2291,9 @@ static bool should_proactive_compact_node(pg_data_t *pgdat)
+ 	if (!sysctl_compaction_proactiveness || kswapd_is_running(pgdat))
+ 		return false;
+ 
++	if (chaos_soc_tdma_yield(CHAOS_TDMA_COMPACT))
++		return false;
++
+ 	wmark_high = fragmentation_score_wmark(false);
+ 	return fragmentation_score_node(pgdat) > wmark_high;
+ }
+@@ -2321,6 +2333,8 @@ static enum compact_result __compact_finished(struct compact_control *cc)
+ 		pgdat = cc->zone->zone_pgdat;
+ 		if (kswapd_is_running(pgdat))
+ 			return COMPACT_PARTIAL_SKIPPED;
++		if (chaos_soc_tdma_yield(CHAOS_TDMA_COMPACT))
++			return COMPACT_PARTIAL_SKIPPED;
+ 
+ 		score = fragmentation_score_zone(cc->zone);
+ 		wmark_low = fragmentation_score_wmark(true);
+diff --git a/fs/f2fs/gc.c b/fs/f2fs/gc.c
+index aed39084c..18965975c 100644
+--- a/fs/f2fs/gc.c
++++ b/fs/f2fs/gc.c
+@@ -15,6 +15,7 @@
+ #include <linux/sched/signal.h>
+ #include <linux/random.h>
+ #include <linux/sched/mm.h>
++#include <linux/chaos_soc.h>
+ 
+ #include "f2fs.h"
+ #include "node.h"
+@@ -124,6 +125,13 @@ static int gc_thread_func(void *data)
+ 			goto next;
+ 		}
+ 
++		if (chaos_soc_tdma_yield(CHAOS_TDMA_GC)) {
++			increase_sleep_time(gc_th, &wait_ms);
++			f2fs_up_write_trace(&sbi->gc_lock, &gc_control.lc);
++			stat_io_skip_bggc_count(sbi);
++			goto next;
++		}
++
+ 		if (f2fs_sb_has_blkzoned(sbi)) {
+ 			if (has_enough_free_blocks(sbi,
+ 				gc_th->no_zoned_gc_percent)) {
+diff --git a/fs/fs-writeback.c b/fs/fs-writeback.c
+index e59604391..71893947a 100644
+--- a/fs/fs-writeback.c
++++ b/fs/fs-writeback.c
+@@ -29,6 +29,7 @@
+ #include <linux/tracepoint.h>
+ #include <linux/device.h>
+ #include <linux/memcontrol.h>
++#include <linux/chaos_soc.h>
+ #include "internal.h"
+ 
+ /*
+@@ -2246,6 +2247,16 @@ static long wb_writeback(struct bdi_writeback *wb,
+ 		if (work->for_background && !wb_over_bg_thresh(wb))
+ 			break;
+ 
++		/*
++		 * TDMA frame-window gate: yield non-sync background/kupdate
++		 * dirty writeback during active display frame windows so UFS
++		 * queues stay exclusive to foreground rendering.
++		 */
++		if ((work->for_background || work->for_kupdate) &&
++		    work->sync_mode == WB_SYNC_NONE &&
++		    chaos_soc_tdma_yield(CHAOS_TDMA_WB))
++			break;
++
+ 
+ 		spin_lock(&wb->list_lock);
+ 
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 37262ccb4..d0004711f 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -51,6 +51,8 @@
+ #include <linux/psi.h>
+ #include <linux/pagewalk.h>
+ #include <linux/ptshare.h>
++#include <linux/cache_ext.h>
++#include <linux/chaos_soc.h>
+ #include <linux/shmem_fs.h>
+ #include <linux/ctype.h>
+ #include <linux/debugfs.h>
+@@ -7438,6 +8063,16 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int highest_zoneidx)
+ 		if (!nr_boost_reclaim && balanced)
+ 			goto out;
+ 
++		/*
++		 * TDMA frame-window gate: when all zones already satisfy
++		 * normal watermarks, defer extra watermark-boost reclaim
++		 * until the 12ms interactive frame window closes.
++		 */
++		if (nr_boost_reclaim && balanced &&
++		    sc.priority >= DEF_PRIORITY - 1 &&
++		    chaos_soc_tdma_yield(CHAOS_TDMA_KSWAPD))
++			goto out;
++
+ 		/* Limit the priority of boosting to avoid reclaim writeback */
+ 		if (nr_boost_reclaim && sc.priority == DEF_PRIORITY - 2)
+ 			raise_priority = false;

@@ -23,7 +23,7 @@ on:
       jobs:
         description: '并发线程数'
         type: string
-        default: '20'
+        default: '16'
       kernel_suffix:
         description: '内核后缀（默认 oneplus13-4k-aosp17；同步用于 Artifact 名与 uname -r LOCALVERSION，修改后缀须跑 mode=full）'
         type: string
@@ -38,7 +38,7 @@ on:
       memcomp:
         description: '实验：memcomp 代替 zram（匿名页/shmem 压缩后存内存、不用 swap、lz4；去掉一加 hybridswap 等 4 个模块）。切换须跑 mode=full'
         type: boolean
-        default: false
+        default: true
       upload_image:
         description: '把 AK3 卡刷包（op13-6.18-ak3.zip）也传进 artifact（上行约 85 KB/s，多 5~10 分钟）；不勾时卡刷包在编译机 out-runs/，直接取'
         type: boolean
@@ -51,7 +51,7 @@ on:
           - gen
           - csgen
           - use
-        default: off
+        default: use
       pgo_profile:
         description: 'use/csgen 模式读取的合并 profile（llvm-profdata merge 产物）'
         type: string
@@ -63,7 +63,7 @@ on:
           - thin
           - full
           - none
-        default: thin
+        default: full
 
 concurrency:
   group: kbuild-618

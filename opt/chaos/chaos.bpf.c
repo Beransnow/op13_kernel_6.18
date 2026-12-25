@@ -2259,29 +2259,27 @@ static __always_inline void maybe_emit_soc_hint(const struct task_struct *p,
 						struct cpu_ctx *cctx, u64 now,
 						bool gpu_bound, bool memwall)
 {
-	u32 flags = 0, gpu_boost = 0, ddr_pct = 0, t0_tgid = 0;
-
 	if (!bpf_ksym_exists(scx_bpf_chaos_soc_hint) || !cctx || !tctx)
 		return;
 	if (cctx->last_soc_ts && now > cctx->last_soc_ts &&
 	    (now - cctx->last_soc_ts) < CHAOS_SOC_HINT_MIN_NS)
 		return;
 
-	if (tctx->tier == TIER_INTERACTIVE && tctx->t0_direct) {
-		flags |= CHAOS_SOC_EN_ADIOS;
-		t0_tgid = (u32)p->tgid;
-	}
-	if (gpu_bound || (tctx->vendor_heavy && tctx->util_ewma >= 520U)) {
-		flags |= CHAOS_SOC_EN_KGSL;
-		gpu_boost = gpu_bound ? 2U : 1U;
-	}
-	if (memwall) {
-		flags |= CHAOS_SOC_EN_DCVS;
-		ddr_pct = (tctx->util_ewma >= 760U) ? 80U : 60U;
-	}
-	if (flags) {
-		cctx->last_soc_ts = now;
-		scx_bpf_chaos_soc_hint(flags, gpu_boost, ddr_pct, t0_tgid);
+	{
+		u32 en_adios = (tctx->tier == TIER_INTERACTIVE && tctx->t0_direct) ? CHAOS_SOC_EN_ADIOS : 0U;
+		u32 en_kgsl = (gpu_bound || (tctx->vendor_heavy && tctx->util_ewma >= 520U)) ? CHAOS_SOC_EN_KGSL : 0U;
+		u32 en_dcvs = memwall ? CHAOS_SOC_EN_DCVS : 0U;
+		u32 flags = en_adios | en_kgsl | en_dcvs;
+
+		barrier_var(flags);
+		if (flags) {
+			u32 gpu_boost = en_kgsl ? (gpu_bound ? 2U : 1U) : 0U;
+			u32 ddr_pct = en_dcvs ? ((tctx->util_ewma >= 760U) ? 80U : 60U) : 0U;
+			u32 t0_tgid = en_adios ? (u32)p->tgid : 0U;
+
+			cctx->last_soc_ts = now;
+			scx_bpf_chaos_soc_hint(flags, gpu_boost, ddr_pct, t0_tgid);
+		}
 	}
 }
 
@@ -2380,9 +2378,11 @@ void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 			bool memwall = c->pmu_synergy && tctx->util_ewma >= 520U &&
 				       task_is_pmu_memwall(tctx, now);
 
+			barrier_var(gpu_bound);
+			barrier_var(memwall);
+			maybe_emit_soc_hint(p, tctx, cctx, now, gpu_bound, memwall);
 			update_cpuperf(cpu, c, cctx, st, now, tctx->util_ewma, umin, umax,
 				       tctx->tier, frame_elig, gpu_bound, memwall);
-			maybe_emit_soc_hint(p, tctx, cctx, now, gpu_bound, memwall);
 		}
 	} else {
 		update_cpuperf(cpu, c, cctx, st, now, 64, umin, umax, TIER_NORMAL, umin > 0, false, false);
@@ -2536,9 +2536,11 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 			bool memwall = c->pmu_synergy && tctx->util_ewma >= 520U &&
 				       task_is_pmu_memwall(tctx, now);
 
+			barrier_var(gpu_bound);
+			barrier_var(memwall);
+			maybe_emit_soc_hint(p, tctx, cctx, now, gpu_bound, memwall);
 			update_cpuperf(cpu, c, cctx, st, now, tctx->util_ewma, umin, umax,
 				       tctx->tier, frame_elig, gpu_bound, memwall);
-			maybe_emit_soc_hint(p, tctx, cctx, now, gpu_bound, memwall);
 		}
 	}
 

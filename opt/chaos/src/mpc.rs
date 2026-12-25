@@ -364,15 +364,17 @@ impl MpcController {
                 }
 
                 // Enforce physical guardrails per microarch class.
-                // Note: C0 max capacity is 836, so COMPUTE/BALANCED solo caps must stay < 800
-                // so 100%-saturated C0 threads can still break out to 4.09 GHz C1.
-                // MEMWALL/GPU stay >= 840 to prevent wasteful C1 migration of stalled threads.
+                // C0 saturated EWMA converges to ~770..810 (below theoretical 836), so:
+                // - solo(0-1) BALANCED stays at ~775 (moderate solo stays on C0; saturated breaks out to C1)
+                // - multi-sibling BALANCED drops aggressively (730/650/560) to prevent shared-rail inflation
+                // - COMPUTE gets <= 690 even when solo so high-IPC threads always reach 4.09 GHz C1
+                // - MEMWALL/GPU stay >= 840 to prevent wasteful C1 migration of stalled threads.
                 let (lo, hi) = match m_idx {
-                    CHAOS_MCLASS_COMPUTE => (500u16, 740u16),
-                    CHAOS_MCLASS_BALANCED => (540u16, 785u16),
+                    CHAOS_MCLASS_COMPUTE => (500u16, if s_idx == 0 { 690 } else if s_idx == 1 { 650 } else { 580 }),
+                    CHAOS_MCLASS_BALANCED => (540u16, if s_idx == 0 { 775 } else if s_idx == 1 { 730 } else if s_idx == 2 { 660 } else { 580 }),
                     CHAOS_MCLASS_GPU => (800u16, 920u16),
                     CHAOS_MCLASS_MEMWALL => (840u16, 920u16),
-                    _ => (540u16, 800u16),
+                    _ => (540u16, 775u16),
                 };
                 mat[s_idx][m_idx] = chosen.clamp(lo, hi);
             }
@@ -404,13 +406,14 @@ impl MpcController {
             // cuts wasted V^2*f energy while preserving >96% throughput!
             c0_cap[m_idx] = match m_idx {
                 CHAOS_MCLASS_MEMWALL => {
-                    // C0 local perf=560 ~= 1.99 GHz (cost 1776 vs 3702 @ 3.53 GHz = -52% energy/work)
-                    let cap = 560.0 + 40.0 * self.dual_lat - 35.0 * self.dual_therm;
-                    cap.round().clamp(480.0, 660.0) as u16
+                    // C0 local perf=640 ~= 2.40 GHz (cost 2074 vs 3702 @ 3.53 GHz = -44% energy/work,
+                    // preserving >96% DRAM-bound throughput while eliminating the 2.75..3.53 GHz cliff).
+                    let cap = 640.0 + 40.0 * self.dual_lat - 40.0 * self.dual_therm;
+                    cap.round().clamp(520.0, 720.0) as u16
                 }
                 CHAOS_MCLASS_GPU => {
-                    let cap = 660.0 + 35.0 * self.dual_lat - 40.0 * self.dual_therm;
-                    cap.round().clamp(520.0, 740.0) as u16
+                    let cap = 680.0 + 35.0 * self.dual_lat - 40.0 * self.dual_therm;
+                    cap.round().clamp(540.0, 760.0) as u16
                 }
                 CHAOS_MCLASS_BALANCED | CHAOS_MCLASS_COMPUTE => {
                     if self.dual_therm >= 0.40 {
@@ -535,7 +538,7 @@ mod tests {
                 lut.c1_promo_util[s][CHAOS_MCLASS_COMPUTE]
             );
         }
-        assert!(lut.c0_perf_cap[CHAOS_MCLASS_MEMWALL] >= 480 && lut.c0_perf_cap[CHAOS_MCLASS_MEMWALL] <= 660);
+        assert!(lut.c0_perf_cap[CHAOS_MCLASS_MEMWALL] >= 520 && lut.c0_perf_cap[CHAOS_MCLASS_MEMWALL] <= 720);
         assert_eq!(lut.c0_perf_cap[CHAOS_MCLASS_COMPUTE], 0);
         assert!(lut.headroom_pct[CHAOS_MCLASS_COMPUTE] > lut.headroom_pct[CHAOS_MCLASS_MEMWALL]);
     }

@@ -12,15 +12,50 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::abi::{
-    ChaosMpcLut, STAT_C1_PROMOTE, STAT_DVFS_SET, STAT_LAT_GE8M, STAT_LAT_LT200, STAT_LAT_LT2M,
-    STAT_LAT_LT50, STAT_LAT_LT500, STAT_LAT_LT8M, STAT_MPC_FALLBACK, STAT_MPC_LUT_HIT,
-    STAT_PMU_MEMWALL_SAVE,
+    chaos_ffi_map_lookup, close, ChaosCpuSnap, ChaosMpcLut, CHAOS_NR_CPUS, CHAOS_PIN_CPU_SNAP,
+    STAT_C1_PROMOTE, STAT_DVFS_SET, STAT_LAT_GE8M, STAT_LAT_LT200, STAT_LAT_LT2M, STAT_LAT_LT50,
+    STAT_LAT_LT500, STAT_LAT_LT8M, STAT_MPC_FALLBACK, STAT_MPC_LUT_HIT, STAT_PMU_MEMWALL_SAVE,
 };
 use crate::energy::EnergyModel;
 use crate::sensors::{
-    diff_time_in_state, read_battery_power, read_mpc_lut_pinned, read_stats_totals_pinned,
-    read_time_in_state, write_mpc_lut_pinned,
+    bpf_open_pinned, diff_time_in_state, read_battery_power, read_mpc_lut_pinned,
+    read_stats_totals_pinned, read_time_in_state, write_mpc_lut_pinned,
 };
+use std::ffi::c_void;
+
+fn read_cpu_busy_ns_all() -> [u64; CHAOS_NR_CPUS] {
+    let mut out = [0u64; CHAOS_NR_CPUS];
+    let fd = bpf_open_pinned(CHAOS_PIN_CPU_SNAP);
+    if fd < 0 {
+        return out;
+    }
+    for cpu in 0..CHAOS_NR_CPUS {
+        let key = cpu as u32;
+        let mut sn = ChaosCpuSnap::default();
+        if unsafe {
+            chaos_ffi_map_lookup(
+                fd,
+                &key as *const u32 as *const c_void,
+                &mut sn as *mut ChaosCpuSnap as *mut c_void,
+            ) == 0
+        } {
+            out[cpu] = sn.busy_total_ns;
+        }
+    }
+    unsafe { close(fd) };
+    out
+}
+
+fn measured_cluster_cores(pre: &[u64; CHAOS_NR_CPUS], post: &[u64; CHAOS_NR_CPUS], elapsed_s: f64, fb_c0: f64, fb_c1: f64) -> (f64, f64) {
+    let denom = (elapsed_s * 1e9).max(1.0);
+    let c0: f64 = (0..6).map(|i| post[i].saturating_sub(pre[i]) as f64 / denom).sum();
+    let c1: f64 = (6..8).map(|i| post[i].saturating_sub(pre[i]) as f64 / denom).sum();
+    if c0 + c1 > 0.2 {
+        (c0.clamp(0.0, 6.0), c1.clamp(0.0, 2.0))
+    } else {
+        (fb_c0, fb_c1)
+    }
+}
 
 pub const CHAOS_MPC_PAUSE_FILE: &str = "/data/adb/chaos/mpc.pause";
 
@@ -89,6 +124,7 @@ fn run_coupled_mixed(em: &EnergyModel, dur_s: u64, cell_mult: f64) -> (f64, f64,
 
     let p0_pre = read_time_in_state(0);
     let p6_pre = read_time_in_state(6);
+    let busy_pre = read_cpu_busy_ns_all();
     let t0 = Instant::now();
 
     // 1 heavy compute thread (continuous ALU/FMA chain)
@@ -149,12 +185,13 @@ fn run_coupled_mixed(em: &EnergyModel, dur_s: u64, cell_mult: f64) -> (f64, f64,
         let _ = h.join();
     }
     let elapsed = t0.elapsed().as_secs_f64().max(0.1);
+    let busy_post = read_cpu_busy_ns_all();
     let p0_d = diff_time_in_state(&p0_pre, &read_time_in_state(0));
     let p6_d = diff_time_in_state(&p6_pre, &read_time_in_state(6));
 
-    // Total active cores ~ 1.0 (heavy) + 4 * 0.32 (siblings) = 2.28 cores split across C0/C1.
-    let (c0_mhz, c0_mw) = tis_avg_mhz_and_em_mw(em, 0, &p0_d, 1.80);
-    let (c1_mhz, c1_mw) = tis_avg_mhz_and_em_mw(em, 1, &p6_d, 0.55);
+    let (c0_cores, c1_cores) = measured_cluster_cores(&busy_pre, &busy_post, elapsed, 1.80, 0.55);
+    let (c0_mhz, c0_mw) = tis_avg_mhz_and_em_mw(em, 0, &p0_d, c0_cores);
+    let (c1_mhz, c1_mw) = tis_avg_mhz_and_em_mw(em, 1, &p6_d, c1_cores);
     let total_ops = heavy_ops.load(Ordering::Relaxed) + sib_ops.load(Ordering::Relaxed);
     let mops_s = (total_ops as f64 / 1e6) / elapsed;
     let batt_mw = if batt_n > 0 { batt_sum / batt_n as f64 } else { 0.0 };
@@ -185,6 +222,7 @@ fn run_memwall(em: &EnergyModel, dur_s: u64) -> (f64, f64, f64, f64) {
 
     let p0_pre = read_time_in_state(0);
     let p6_pre = read_time_in_state(6);
+    let busy_pre = read_cpu_busy_ns_all();
     let t0 = Instant::now();
 
     let mut handles = Vec::new();
@@ -212,10 +250,12 @@ fn run_memwall(em: &EnergyModel, dur_s: u64) -> (f64, f64, f64, f64) {
         let _ = h.join();
     }
     let elapsed = t0.elapsed().as_secs_f64().max(0.1);
+    let busy_post = read_cpu_busy_ns_all();
     let p0_d = diff_time_in_state(&p0_pre, &read_time_in_state(0));
     let p6_d = diff_time_in_state(&p6_pre, &read_time_in_state(6));
-    let (c0_mhz, c0_mw) = tis_avg_mhz_and_em_mw(em, 0, &p0_d, 1.85);
-    let (_c1_mhz, c1_mw) = tis_avg_mhz_and_em_mw(em, 1, &p6_d, 0.25);
+    let (c0_cores, c1_cores) = measured_cluster_cores(&busy_pre, &busy_post, elapsed, 1.85, 0.25);
+    let (c0_mhz, c0_mw) = tis_avg_mhz_and_em_mw(em, 0, &p0_d, c0_cores);
+    let (_c1_mhz, c1_mw) = tis_avg_mhz_and_em_mw(em, 1, &p6_d, c1_cores);
     let em_mw = c0_mw + c1_mw;
     let msteps = steps.load(Ordering::Relaxed) as f64 / 1e6;
     let msteps_s = msteps / elapsed;
@@ -229,6 +269,7 @@ fn run_compute(em: &EnergyModel, dur_s: u64) -> (f64, f64, f64) {
     let ops = Arc::new(AtomicU64::new(0));
     let p0_pre = read_time_in_state(0);
     let p6_pre = read_time_in_state(6);
+    let busy_pre = read_cpu_busy_ns_all();
     let t0 = Instant::now();
 
     let mut handles = Vec::new();
@@ -261,10 +302,12 @@ fn run_compute(em: &EnergyModel, dur_s: u64) -> (f64, f64, f64) {
         let _ = h.join();
     }
     let elapsed = t0.elapsed().as_secs_f64().max(0.1);
+    let busy_post = read_cpu_busy_ns_all();
     let p0_d = diff_time_in_state(&p0_pre, &read_time_in_state(0));
     let p6_d = diff_time_in_state(&p6_pre, &read_time_in_state(6));
-    let (_c0_mhz, c0_mw) = tis_avg_mhz_and_em_mw(em, 0, &p0_d, 1.0);
-    let (_c1_mhz, c1_mw) = tis_avg_mhz_and_em_mw(em, 1, &p6_d, 1.0);
+    let (c0_cores, c1_cores) = measured_cluster_cores(&busy_pre, &busy_post, elapsed, 1.0, 1.0);
+    let (_c0_mhz, c0_mw) = tis_avg_mhz_and_em_mw(em, 0, &p0_d, c0_cores);
+    let (_c1_mhz, c1_mw) = tis_avg_mhz_and_em_mw(em, 1, &p6_d, c1_cores);
     let em_mw = c0_mw + c1_mw;
     let gops = ops.load(Ordering::Relaxed) as f64 / 1e9;
     let gops_s = gops / elapsed;

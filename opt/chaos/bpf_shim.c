@@ -61,7 +61,7 @@ static void disable_tp_autoattach(struct chaos_bpf *skel)
 		skel->progs.tp_drm_vblank_prog,
 		skel->progs.tp_lock_contention_begin_prog,
 		skel->progs.tp_lock_contention_end_prog,
-		skel->progs.kp_sys_futex_prog,
+		skel->progs.tp_sys_enter_futex_prog,
 	};
 
 	for (int i = 0; i < 15; i++)
@@ -258,10 +258,10 @@ int chaos_ffi_attach_lock(struct chaos_bpf *skel, struct bpf_link **links, bool 
 	struct bpf_program *progs[3] = {
 		skel->progs.tp_lock_contention_begin_prog,
 		skel->progs.tp_lock_contention_end_prog,
-		skel->progs.kp_sys_futex_prog,
+		skel->progs.tp_sys_enter_futex_prog,
 	};
 	static const char *const pins[3] = {
-		CHAOS_PIN_TP_LBEG, CHAOS_PIN_TP_LEND, CHAOS_PIN_KP_FUTEX,
+		CHAOS_PIN_TP_LBEG, CHAOS_PIN_TP_LEND, CHAOS_PIN_TP_FUTEX,
 	};
 	int attached = 0;
 

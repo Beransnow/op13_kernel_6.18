@@ -722,15 +722,23 @@ int tp_lock_contention_end_prog(struct tp_lock_contention_end *ctx)
 	return 0;
 }
 
-/*
- * Hook __arm64_sys_futex(const struct pt_regs *uregs) directly so Full-LTO
- * inlining of do_futex/futex_wait_setup/futex_wake can never bypass us.
+/* /sys/kernel/tracing/events/raw_syscalls/sys_enter/format:
+ *   common: 8B, s64 id @8, u64 args[6] @16; ARM64 __NR_futex = 98
  */
-SEC("kprobe/__arm64_sys_futex")
-int kp_sys_futex_prog(struct pt_regs *ctx)
+struct tp_raw_sys_enter {
+	u64 pad0;
+	s64 id;
+	u64 args[6];
+};
+
+/*
+ * Zero-trap tracepoint on raw_syscalls/sys_enter filtered to __NR_futex (98):
+ * immune to Full-LTO inlining and ARM64 CFI/PAC kprobe traps.
+ */
+SEC("tp/raw_syscalls/sys_enter")
+int tp_sys_enter_futex_prog(struct tp_raw_sys_enter *ctx)
 {
-	const struct pt_regs *uregs = (const struct pt_regs *)PT_REGS_PARM1(ctx);
-	u64 uaddr = 0, op = 0;
+	u64 uaddr, op;
 	u32 cmd;
 	struct task_struct *cur;
 	struct futex_key_id key;
@@ -738,17 +746,16 @@ int kp_sys_futex_prog(struct pt_regs *ctx)
 	u64 now;
 	s32 cur_pid;
 
-	if (!uregs)
+	if (ctx->id != 98)
 		return 0;
-	if (bpf_probe_read_kernel(&uaddr, sizeof(uaddr), &uregs->regs[0]) != 0 ||
-	    bpf_probe_read_kernel(&op, sizeof(op), &uregs->regs[1]) != 0)
-		return 0;
+	uaddr = ctx->args[0];
 	if (!uaddr)
 		return 0;
+	op = ctx->args[1];
 
 	cmd = (u32)(op & 0x7fULL);
-	if (cmd == 0U || cmd == 9U) {
-		/* FUTEX_WAIT / FUTEX_WAIT_BITSET */
+	if (cmd == 0U || cmd == 6U || cmd == 9U || cmd == 11U) {
+		/* FUTEX_WAIT / FUTEX_LOCK_PI / FUTEX_WAIT_BITSET / FUTEX_WAIT_REQUEUE_PI */
 		cur = bpf_get_current_task_btf();
 		if (!cur_is_lock_vip(cur) || !cur->mm)
 			return 0;
@@ -779,8 +786,8 @@ int kp_sys_futex_prog(struct pt_regs *ctx)
 			};
 			bpf_map_update_elem(&futex_hot, &key, &init, BPF_ANY);
 		}
-	} else if (cmd == 1U || cmd == 10U) {
-		/* FUTEX_WAKE / FUTEX_WAKE_BITSET */
+	} else if (cmd == 1U || cmd == 7U || cmd == 10U || cmd == 12U) {
+		/* FUTEX_WAKE / FUTEX_UNLOCK_PI / FUTEX_WAKE_BITSET / FUTEX_CMP_REQUEUE_PI */
 		cur = bpf_get_current_task_btf();
 		if (!cur || !cur->mm)
 			return 0;

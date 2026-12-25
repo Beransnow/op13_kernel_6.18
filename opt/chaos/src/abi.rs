@@ -49,7 +49,7 @@ pub const ALL_PIN_FILES: &[&str] = &[
     CHAOS_PIN_LOCK,
     "/sys/fs/bpf/chaos/tp_lock_beg",
     "/sys/fs/bpf/chaos/tp_lock_end",
-    "/sys/fs/bpf/chaos/kp_sys_futex",
+    "/sys/fs/bpf/chaos/tp_sys_futex",
     "/sys/fs/bpf/chaos/timer",
 ];
 

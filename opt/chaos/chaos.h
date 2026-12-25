@@ -40,7 +40,7 @@
 #define CHAOS_PIN_LOCK		"/sys/fs/bpf/chaos/lock"
 #define CHAOS_PIN_TP_LBEG	"/sys/fs/bpf/chaos/tp_lock_beg"
 #define CHAOS_PIN_TP_LEND	"/sys/fs/bpf/chaos/tp_lock_end"
-#define CHAOS_PIN_KP_FUTEX	"/sys/fs/bpf/chaos/kp_sys_futex"
+#define CHAOS_PIN_TP_FUTEX	"/sys/fs/bpf/chaos/tp_sys_futex"
 
 /* 4-Tier autonomous task classification. */
 enum chaos_tier {

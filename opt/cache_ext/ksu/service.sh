@@ -9,6 +9,6 @@ done
 [ -r /proc/cache_ext ] || exit 0
 [ -x "$BIN" ] || exit 0
 
-pkill -f "$BIN" 2>/dev/null || true
+pkill -x cache_extd 2>/dev/null || true
 sleep 1
 nohup "$BIN" >/dev/null 2>&1 &

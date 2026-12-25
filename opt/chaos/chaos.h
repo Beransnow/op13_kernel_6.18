@@ -35,6 +35,8 @@
 #define CHAOS_PIN_TP_BSEL	"/sys/fs/bpf/chaos/tp_b_sel"
 #define CHAOS_PIN_TP_BRECV	"/sys/fs/bpf/chaos/tp_b_recv"
 #define CHAOS_PIN_TP_BWAIT	"/sys/fs/bpf/chaos/tp_b_wait"
+#define CHAOS_PIN_VSYNC		"/sys/fs/bpf/chaos/vsync"
+#define CHAOS_PIN_TP_VBLANK	"/sys/fs/bpf/chaos/tp_drm_vblank"
 
 /* 4-Tier autonomous task classification. */
 enum chaos_tier {
@@ -91,6 +93,7 @@ struct chaos_cfg {
 	__u32 gpu_synergy;		/* 1 = CPU-GPU KGSL tracepoint co-scheduling */
 	__u32 pmu_synergy;		/* 1 = hardware PMU IPC/memory-wall scheduling */
 	__u32 binder_synergy;		/* 1 = Rust Binder multi-hop sync IPC synergy */
+	__u32 vsync_synergy;		/* 1 = DRM hardware VSYNC frame-deadline rescue */
 };
 
 /* Per-CPU telemetry counters (BPF_MAP_TYPE_PERCPU_ARRAY, pinned at /sys/fs/bpf/chaos/stats). */
@@ -144,7 +147,18 @@ enum chaos_stat_idx {
 	STAT_BINDER_SYNC_BOOST,
 	STAT_BINDER_CHAIN_HOP,
 	STAT_BINDER_ASYNC_DEPRIO,
+	STAT_VSYNC_RESCUE,
 	STAT_NR,
+};
+
+struct chaos_vsync_state {
+	__u64 last_vsync_ns;
+	__u64 pulses;
+	__u64 rescues;
+	__u32 period_ns;	/* Live ADFR frame period (ns, e.g. 8333333 @ 120Hz) */
+	__u32 hz;		/* Live rounded refresh rate (Hz) */
+	__u32 crtc;
+	__u32 urgent_hits;
 };
 
 struct chaos_pmu_state {

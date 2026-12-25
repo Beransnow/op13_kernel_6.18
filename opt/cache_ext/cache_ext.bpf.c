@@ -17,7 +17,23 @@
 
 char _license[] SEC("license") = "GPL";
 
-#define DECAY_NS (30ULL * 1000000000ULL)
+#define DECAY_NS	(30ULL * 1000000000ULL)
+#define RECLAIM_WIN_NS	(250ULL * 1000000ULL)
+
+struct ce_reclaim_state {
+	__u64 last_ns;
+	__u64 prev_file_refaults;
+	__u64 prev_anon_refaults;
+	__u64 win_dfile;
+	__u64 win_danon;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct ce_reclaim_state);
+} reclaim_state SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -182,6 +198,13 @@ int BPF_PROG(op13_folio_evict, const struct cache_ext_folio_ctx *fctx)
 		return CE_VERDICT_PROTECT;
 	}
 
+	/* 2b. Direct bridge with 0035 coldstart_prefetch during app launch. */
+	if (flags & CE_F_COLDSTART) {
+		if (st_cnt)
+			st_cnt->evict_protect_coldstart++;
+		return CE_VERDICT_PROTECT;
+	}
+
 	/* 3. Refault-storm ghost shield (SOSP '25 cache_ext core insight). */
 	if (st && st->refaults >= refault_shield) {
 		if (st_cnt)
@@ -217,10 +240,83 @@ out_default:
 	return CE_VERDICT_DEFAULT;
 }
 
+SEC("struct_ops/choose_reclaim_type")
+int BPF_PROG(op13_choose_reclaim_type, const struct cache_ext_reclaim_ctx *rctx)
+{
+	struct ce_stats *st_cnt = get_stats();
+	struct ce_cfg *cfg = get_cfg();
+	__u32 zero = 0;
+	struct ce_reclaim_state *rs;
+	__u64 now, df, da;
+
+	if (st_cnt)
+		st_cnt->reclaim_total++;
+
+	if ((cfg && !cfg->enable_reclaim) || rctx->sc_priority <= 2) {
+		if (st_cnt)
+			st_cnt->reclaim_default++;
+		return CE_RECLAIM_DEFAULT;
+	}
+
+	rs = bpf_map_lookup_elem(&reclaim_state, &zero);
+	if (!rs) {
+		if (st_cnt)
+			st_cnt->reclaim_default++;
+		return CE_RECLAIM_DEFAULT;
+	}
+
+	now = bpf_ktime_get_ns();
+	if (!rs->last_ns) {
+		rs->last_ns = now;
+		rs->prev_file_refaults = rctx->file_refaults;
+		rs->prev_anon_refaults = rctx->anon_refaults;
+		if (st_cnt)
+			st_cnt->reclaim_default++;
+		return CE_RECLAIM_DEFAULT;
+	}
+
+	if (now > rs->last_ns && (now - rs->last_ns) >= RECLAIM_WIN_NS) {
+		__u64 cur_f = rctx->file_refaults;
+		__u64 cur_a = rctx->anon_refaults;
+
+		rs->win_dfile = cur_f >= rs->prev_file_refaults
+			? (cur_f - rs->prev_file_refaults) : 0;
+		rs->win_danon = cur_a >= rs->prev_anon_refaults
+			? (cur_a - rs->prev_anon_refaults) : 0;
+		rs->prev_file_refaults = cur_f;
+		rs->prev_anon_refaults = cur_a;
+		rs->last_ns = now;
+	}
+
+	df = rs->win_dfile;
+	da = rs->win_danon;
+
+	/* File cache thrashing: push cold anon into memcomp/swap first. */
+	if (df >= 16 && df > (da << 1) &&
+	    rctx->nr_anon_pages >= 16384 &&
+	    rctx->nr_anon_pages > (rctx->nr_file_pages >> 1)) {
+		if (st_cnt)
+			st_cnt->reclaim_anon++;
+		return CE_RECLAIM_ANON;
+	}
+
+	/* Anon thrashing (memcomp decompress storm): prefer evicting file cache. */
+	if (da >= 16 && da > (df << 1) && rctx->nr_file_pages >= 16384) {
+		if (st_cnt)
+			st_cnt->reclaim_file++;
+		return CE_RECLAIM_FILE;
+	}
+
+	if (st_cnt)
+		st_cnt->reclaim_default++;
+	return CE_RECLAIM_DEFAULT;
+}
+
 SEC(".struct_ops.link")
 struct cache_ext_ops op13_smart_cache = {
-	.folio_evict	= (void *)op13_folio_evict,
-	.folio_added	= (void *)op13_folio_added,
-	.flags		= 0,
-	.name		= "op13_smart_cache",
+	.folio_evict		= (void *)op13_folio_evict,
+	.folio_added		= (void *)op13_folio_added,
+	.choose_reclaim_type	= (void *)op13_choose_reclaim_type,
+	.flags			= 0,
+	.name			= "op13_smart_cache",
 };

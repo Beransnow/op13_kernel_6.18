@@ -1,0 +1,87 @@
+From: walunt236 <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] mm: arm64 CONTPTE 64KB PCP cache and order-4 proactive compaction
+
+On ARM64 4KB kernels with CONFIG_ARM64_CONTPTE, 16 contiguous 4KB pages
+(order-4 = 64KB) coalesce into a single hardware TLB entry, delivering
+large-page TLB efficiency without breaking Android 4KB/16KB ELF compat.
+
+Defaulting pcp_thp_order to 4 gives 64KB mTHP lockless per-CPU pageset
+caching isolated from 4KB/16KB allocations (overridable via boot arg),
+and exposing vm.compact_target_order (default 4 on CONTPTE 4KB) directs
+kcompactd proactive compaction to maintain abundant 64KB blocks instead
+of stalling on 2MB order-9 compaction.
+
+diff --git a/mm/compaction.c b/mm/compaction.c
+index 5951864f5..ad8f16639 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -86,6 +86,14 @@ static inline bool is_via_compact_memory(int order) { return false; }
+ #define COMPACTION_HPAGE_ORDER	(PMD_SHIFT - PAGE_SHIFT)
+ #endif
+ 
++#if defined(CONFIG_ARM64_CONTPTE) && PAGE_SHIFT == 12
++static int sysctl_compact_target_order = 4;
++#else
++static int sysctl_compact_target_order = COMPACTION_HPAGE_ORDER;
++#endif
++static int compact_target_order_min = 1;
++static int compact_target_order_max = COMPACTION_HPAGE_ORDER;
++
+ static struct page *mark_allocated_noprof(struct page *page, unsigned int order, gfp_t gfp_flags)
+ {
+ 	post_alloc_hook(page, order, __GFP_MOVABLE);
+@@ -2221,7 +2229,7 @@ static bool kswapd_is_running(pg_data_t *pgdat)
+  */
+ static unsigned int fragmentation_score_zone(struct zone *zone)
+ {
+-	return extfrag_for_order(zone, COMPACTION_HPAGE_ORDER);
++	return extfrag_for_order(zone, READ_ONCE(sysctl_compact_target_order));
+ }
+ 
+ /*
+@@ -3447,6 +3455,15 @@ static const struct ctl_table vm_compaction[] = {
+ 		.extra1		= SYSCTL_ZERO,
+ 		.extra2		= SYSCTL_ONE,
+ 	},
++	{
++		.procname	= "compact_target_order",
++		.data		= &sysctl_compact_target_order,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= &compact_target_order_min,
++		.extra2		= &compact_target_order_max,
++	},
+ };
+ 
+ static int __init kcompactd_init(void)
+@@ -3456,6 +3473,8 @@ static int __init kcompactd_init(void)
+ 	for_each_node_state(nid, N_MEMORY)
+ 		kcompactd_run(nid);
+ 	register_sysctl_init("vm", vm_compaction);
++	pr_info("kcompactd: proactive compact_target_order=%d\n",
++		sysctl_compact_target_order);
+ 	return 0;
+ }
+ subsys_initcall(kcompactd_init)
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index f730f9599..9f4909bba 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -785,7 +788,16 @@ static void bad_page(struct page *page, const char *reason)
+ }
+ 
+ #ifdef CONFIG_TRANSPARENT_HUGEPAGE
++#if defined(CONFIG_ARM64_CONTPTE) && PAGE_SHIFT == 12
++/*
++ * ARM64 4KB kernels with CONTPTE fold 16x4KB (order-4 = 64KB) PTEs into a
++ * single contiguous TLB entry. Caching order-4 on the per-CPU pageset gives
++ * 64KB mTHP a lockless fast path isolated from 4KB/16KB allocations.
++ */
++static unsigned int pcp_thp_order __read_mostly = 4;
++#else
+ static unsigned int pcp_thp_order __read_mostly = HPAGE_PMD_ORDER;
++#endif
+ 
+ static int __init parse_pcp_thp_order(char *s)
+ {

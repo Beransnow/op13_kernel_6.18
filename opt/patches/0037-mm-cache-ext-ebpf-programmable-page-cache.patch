@@ -1,17 +1,19 @@
 From: walunt236 <123578293+walunt236@users.noreply.github.com>
-Subject: [PATCH] mm: add cache_ext eBPF struct_ops programmable page cache
+Subject: [PATCH] mm: add cache_ext v2 (mm_ext) eBPF programmable page cache
 
 Implements a SOSP 2025 cache_ext-inspired eBPF struct_ops subsystem
 (cache_ext_ops) on Linux 6.18 MGLRU with zero-cost static_branch hooks
-when detached, RCU-safe plain-C folio context snapshots, forward-progress
-reclaim guards, and /proc/cache_ext telemetry.
+when detached, RCU-safe plain-C folio & reclaim context snapshots,
+dynamic Anon-vs-File reclaim steering (choose_reclaim_type), direct
+coldstart_prefetch inode shield bridge, forward-progress reclaim guards,
+and /proc/cache_ext telemetry.
 
-diff --git a/home/dev/k618/actions-runner-618/_work/op13_kernel_6.18/op13_kernel_6.18/src/common/include/linux/cache_ext.h b/include/linux/cache_ext.h
+diff --git a/include/linux/cache_ext.h b/include/linux/cache_ext.h
 new file mode 100644
-index 0000000..6453445
+index 0000000..1111111
 --- /dev/null
 +++ b/include/linux/cache_ext.h
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,142 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _LINUX_CACHE_EXT_H
 +#define _LINUX_CACHE_EXT_H
@@ -20,6 +22,7 @@ index 0000000..6453445
 +#include <linux/types.h>
 +
 +struct folio;
++struct lruvec;
 +
 +#define CACHE_EXT_NAME_LEN	32
 +
@@ -28,6 +31,13 @@ index 0000000..6453445
 +	CACHE_EXT_DEFAULT = 0,	/* Defer to standard MGLRU */
 +	CACHE_EXT_PROTECT = 1,	/* Promote folio to next MGLRU generation */
 +	CACHE_EXT_EVICT   = 2,	/* Bypass MGLRU tier protection; evict now */
++};
++
++/* Reclaim-type verdicts returned by cache_ext_ops.choose_reclaim_type() */
++enum cache_ext_reclaim_verdict {
++	CACHE_EXT_RECLAIM_DEFAULT = 0,	/* Defer to standard MGLRU PID controller */
++	CACHE_EXT_RECLAIM_FILE    = 1,	/* Prefer scanning file page cache */
++	CACHE_EXT_RECLAIM_ANON    = 2,	/* Prefer scanning anon (memcomp/swap) */
 +};
 +
 +/* Bitmask for cache_ext_folio_ctx.flags */
@@ -39,6 +49,7 @@ index 0000000..6453445
 +#define CACHE_EXT_F_REFAULT	(1U << 5)	/* Shadow entry present on add */
 +#define CACHE_EXT_F_EROFS	(1U << 6)	/* Read-only EROFS partition */
 +#define CACHE_EXT_F_F2FS	(1U << 7)	/* Read-write F2FS partition */
++#define CACHE_EXT_F_COLDSTART	(1U << 8)	/* Cold-start prefetched inode */
 +
 +/*
 + * Plain-C stack snapshot passed read-only to BPF struct_ops callbacks.
@@ -61,10 +72,22 @@ index 0000000..6453445
 +	u8  is_t0;		/* 1 if current is T0 via chaos_soc */
 +};
 +
++struct cache_ext_reclaim_ctx {
++	u64 file_refaults;	/* Global WORKINGSET_REFAULT_FILE counter */
++	u64 anon_refaults;	/* Global WORKINGSET_REFAULT_ANON counter */
++	u32 nr_file_pages;	/* lruvec file LRU pages */
++	u32 nr_anon_pages;	/* lruvec anon LRU pages */
++	u32 swappiness;		/* Effective swappiness (0..200) */
++	u8  sc_priority;	/* vmscan priority (12=idle .. 0=OOM) */
++	u8  is_t0;		/* 1 if current is T0 via chaos_soc */
++	u16 pad;
++};
++
 +struct cache_ext_ops {
 +	int  (*folio_evict)(const struct cache_ext_folio_ctx *ctx);
 +	void (*folio_added)(const struct cache_ext_folio_ctx *ctx);
 +	void (*folio_accessed)(const struct cache_ext_folio_ctx *ctx);
++	int  (*choose_reclaim_type)(const struct cache_ext_reclaim_ctx *ctx);
 +	u32  flags;
 +	char name[CACHE_EXT_NAME_LEN];
 +};
@@ -73,11 +96,14 @@ index 0000000..6453445
 +DECLARE_STATIC_KEY_FALSE(cache_ext_evict_key);
 +DECLARE_STATIC_KEY_FALSE(cache_ext_added_key);
 +DECLARE_STATIC_KEY_FALSE(cache_ext_accessed_key);
++DECLARE_STATIC_KEY_FALSE(cache_ext_reclaim_key);
 +
 +int __cache_ext_eval_evict(struct folio *folio, int tier, int refs,
 +			   int sc_priority, int batch_protected);
 +void __cache_ext_folio_added(struct folio *folio, bool refault);
 +void __cache_ext_folio_accessed(struct folio *folio);
++int __cache_ext_choose_reclaim_type(struct lruvec *lruvec, int swappiness,
++				    int sc_priority);
 +
 +static inline bool cache_ext_evict_active(void)
 +{
@@ -104,6 +130,15 @@ index 0000000..6453445
 +	if (static_branch_unlikely(&cache_ext_accessed_key))
 +		__cache_ext_folio_accessed(folio);
 +}
++
++static inline int cache_ext_choose_reclaim_type(struct lruvec *lruvec,
++						int swappiness, int sc_priority)
++{
++	if (static_branch_unlikely(&cache_ext_reclaim_key))
++		return __cache_ext_choose_reclaim_type(lruvec, swappiness,
++						       sc_priority);
++	return CACHE_EXT_RECLAIM_DEFAULT;
++}
 +#else
 +static inline bool cache_ext_evict_active(void) { return false; }
 +static inline int cache_ext_eval_evict(struct folio *folio, int tier, int refs,
@@ -113,15 +148,20 @@ index 0000000..6453445
 +}
 +static inline void cache_ext_folio_added(struct folio *folio, bool refault) {}
 +static inline void cache_ext_folio_accessed(struct folio *folio) {}
++static inline int cache_ext_choose_reclaim_type(struct lruvec *lruvec,
++						int swappiness, int sc_priority)
++{
++	return CACHE_EXT_RECLAIM_DEFAULT;
++}
 +#endif
 +
 +#endif /* _LINUX_CACHE_EXT_H */
-diff --git a/home/dev/k618/actions-runner-618/_work/op13_kernel_6.18/op13_kernel_6.18/src/common/mm/cache_ext.c b/mm/cache_ext.c
+diff --git a/mm/cache_ext.c b/mm/cache_ext.c
 new file mode 100644
-index 0000000..d36aade
+index 0000000..1111111
 --- /dev/null
 +++ b/mm/cache_ext.c
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,526 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * cache_ext: eBPF struct_ops programmable page cache extension for MGLRU.
@@ -135,11 +175,14 @@ index 0000000..d36aade
 +#include <linux/btf.h>
 +#include <linux/cache_ext.h>
 +#include <linux/chaos_soc.h>
++#include <linux/coldstart_prefetch.h>
 +#include <linux/cred.h>
 +#include <linux/fs.h>
 +#include <linux/init.h>
 +#include <linux/magic.h>
++#include <linux/memcontrol.h>
 +#include <linux/mm.h>
++#include <linux/mmzone.h>
 +#include <linux/mutex.h>
 +#include <linux/pagemap.h>
 +#include <linux/percpu.h>
@@ -148,6 +191,7 @@ index 0000000..d36aade
 +#include <linux/sched.h>
 +#include <linux/seq_file.h>
 +#include <linux/string.h>
++#include <linux/vmstat.h>
 +
 +/* Safety rails: never allow BPF to stall reclaim under severe pressure. */
 +#define CACHE_EXT_MIN_PROTECT_PRIO	6
@@ -156,6 +200,7 @@ index 0000000..d36aade
 +DEFINE_STATIC_KEY_FALSE(cache_ext_evict_key);
 +DEFINE_STATIC_KEY_FALSE(cache_ext_added_key);
 +DEFINE_STATIC_KEY_FALSE(cache_ext_accessed_key);
++DEFINE_STATIC_KEY_FALSE(cache_ext_reclaim_key);
 +
 +struct cache_ext_pcpu {
 +	int in_hook;
@@ -167,6 +212,10 @@ index 0000000..d36aade
 +	u64 added_calls;
 +	u64 refault_seen;
 +	u64 accessed_calls;
++	u64 reclaim_calls;
++	u64 reclaim_file;
++	u64 reclaim_anon;
++	u64 reclaim_default;
 +};
 +
 +static DEFINE_PER_CPU(struct cache_ext_pcpu, cache_ext_pcpu);
@@ -175,6 +224,7 @@ index 0000000..d36aade
 +static bool key_evict_on;
 +static bool key_added_on;
 +static bool key_accessed_on;
++static bool key_reclaim_on;
 +
 +/*
 + * SAFETY: Called either under lruvec->lru_lock (IRQs disabled) or with a folio
@@ -221,6 +271,8 @@ index 0000000..d36aade
 +		flags |= CACHE_EXT_F_READAHEAD;
 +	if (refault)
 +		flags |= CACHE_EXT_F_REFAULT;
++	if (coldstart_is_protected(ctx->dev, inode->i_ino))
++		flags |= CACHE_EXT_F_COLDSTART;
 +
 +	ctx->ino = inode->i_ino;
 +	ctx->index = folio->index;
@@ -336,6 +388,58 @@ index 0000000..d36aade
 +	preempt_enable();
 +}
 +
++int __cache_ext_choose_reclaim_type(struct lruvec *lruvec, int swappiness,
++				    int sc_priority)
++{
++	struct cache_ext_reclaim_ctx ctx;
++	struct cache_ext_pcpu *pcpu;
++	struct cache_ext_ops *ops;
++	int verdict = CACHE_EXT_RECLAIM_DEFAULT;
++	unsigned long nr_file, nr_anon;
++
++	preempt_disable();
++	pcpu = this_cpu_ptr(&cache_ext_pcpu);
++	if (unlikely(pcpu->in_hook)) {
++		preempt_enable();
++		return CACHE_EXT_RECLAIM_DEFAULT;
++	}
++
++	nr_file = lruvec_page_state(lruvec, NR_INACTIVE_FILE) +
++		  lruvec_page_state(lruvec, NR_ACTIVE_FILE);
++	nr_anon = lruvec_page_state(lruvec, NR_INACTIVE_ANON) +
++		  lruvec_page_state(lruvec, NR_ACTIVE_ANON);
++
++	ctx.file_refaults = global_node_page_state(WORKINGSET_REFAULT_FILE);
++	ctx.anon_refaults = global_node_page_state(WORKINGSET_REFAULT_ANON);
++	ctx.nr_file_pages = (u32)min_t(unsigned long, nr_file, U32_MAX);
++	ctx.nr_anon_pages = (u32)min_t(unsigned long, nr_anon, U32_MAX);
++	ctx.swappiness = (u32)swappiness;
++	ctx.sc_priority = (u8)sc_priority;
++	ctx.is_t0 = chaos_soc_task_is_t0(current) ? 1 : 0;
++	ctx.pad = 0;
++
++	pcpu->in_hook = 1;
++	rcu_read_lock();
++	ops = rcu_dereference(cache_ext_active);
++	if (ops && ops->choose_reclaim_type) {
++		pcpu->reclaim_calls++;
++		verdict = ops->choose_reclaim_type(&ctx);
++	}
++	rcu_read_unlock();
++	pcpu->in_hook = 0;
++
++	if (verdict == CACHE_EXT_RECLAIM_FILE) {
++		pcpu->reclaim_file++;
++	} else if (verdict == CACHE_EXT_RECLAIM_ANON) {
++		pcpu->reclaim_anon++;
++	} else {
++		pcpu->reclaim_default++;
++		verdict = CACHE_EXT_RECLAIM_DEFAULT;
++	}
++	preempt_enable();
++	return verdict;
++}
++
 +/* ---- BPF struct_ops registration ---- */
 +
 +static void cache_ext_sync_keys_locked(const struct cache_ext_ops *ops)
@@ -343,6 +447,7 @@ index 0000000..d36aade
 +	bool want_evict = ops && ops->folio_evict;
 +	bool want_added = ops && ops->folio_added;
 +	bool want_accessed = ops && ops->folio_accessed;
++	bool want_reclaim = ops && ops->choose_reclaim_type;
 +
 +	if (want_evict != key_evict_on) {
 +		if (want_evict)
@@ -364,6 +469,13 @@ index 0000000..d36aade
 +		else
 +			static_branch_disable(&cache_ext_accessed_key);
 +		key_accessed_on = want_accessed;
++	}
++	if (want_reclaim != key_reclaim_on) {
++		if (want_reclaim)
++			static_branch_enable(&cache_ext_reclaim_key);
++		else
++			static_branch_disable(&cache_ext_reclaim_key);
++		key_reclaim_on = want_reclaim;
 +	}
 +}
 +
@@ -483,10 +595,16 @@ index 0000000..d36aade
 +{
 +}
 +
++static int cache_ext_stub_choose_reclaim_type(const struct cache_ext_reclaim_ctx *ctx)
++{
++	return CACHE_EXT_RECLAIM_DEFAULT;
++}
++
 +static struct cache_ext_ops __bpf_cache_ext_ops = {
 +	.folio_evict = cache_ext_stub_folio_evict,
 +	.folio_added = cache_ext_stub_folio_added,
 +	.folio_accessed = cache_ext_stub_folio_accessed,
++	.choose_reclaim_type = cache_ext_stub_choose_reclaim_type,
 +};
 +
 +static const struct bpf_verifier_ops cache_ext_verifier_ops = {
@@ -526,16 +644,21 @@ index 0000000..d36aade
 +		sum.added_calls += READ_ONCE(p->added_calls);
 +		sum.refault_seen += READ_ONCE(p->refault_seen);
 +		sum.accessed_calls += READ_ONCE(p->accessed_calls);
++		sum.reclaim_calls += READ_ONCE(p->reclaim_calls);
++		sum.reclaim_file += READ_ONCE(p->reclaim_file);
++		sum.reclaim_anon += READ_ONCE(p->reclaim_anon);
++		sum.reclaim_default += READ_ONCE(p->reclaim_default);
 +	}
 +
 +	rcu_read_lock();
 +	ops = rcu_dereference(cache_ext_active);
 +	if (ops)
-+		seq_printf(m, "state=attached policy=%s hooks=%s%s%s\n",
++		seq_printf(m, "state=attached policy=%s hooks=%s%s%s%s\n",
 +			   ops->name[0] ? ops->name : "unnamed",
 +			   ops->folio_evict ? "evict," : "",
 +			   ops->folio_added ? "added," : "",
-+			   ops->folio_accessed ? "accessed" : "");
++			   ops->folio_accessed ? "accessed," : "",
++			   ops->choose_reclaim_type ? "reclaim" : "");
 +	else
 +		seq_puts(m, "state=detached policy=none hooks=none\n");
 +	rcu_read_unlock();
@@ -545,6 +668,9 @@ index 0000000..d36aade
 +		   sum.evict_default, sum.evict_capped);
 +	seq_printf(m, "added_calls=%llu refault_seen=%llu accessed_calls=%llu\n",
 +		   sum.added_calls, sum.refault_seen, sum.accessed_calls);
++	seq_printf(m, "reclaim_calls=%llu file=%llu anon=%llu default=%llu\n",
++		   sum.reclaim_calls, sum.reclaim_file, sum.reclaim_anon,
++		   sum.reclaim_default);
 +	return 0;
 +}
 +
@@ -562,6 +688,89 @@ index 0000000..d36aade
 +	return 0;
 +}
 +late_initcall(cache_ext_init);
+diff --git a/include/linux/coldstart_prefetch.h b/include/linux/coldstart_prefetch.h
+index 1111111..2222222 100644
+--- a/include/linux/coldstart_prefetch.h
++++ b/include/linux/coldstart_prefetch.h
+@@ -16,4 +16,13 @@ static inline void coldstart_record_major_fault(struct file *file, pgoff_t index
+ 		__coldstart_record_fault(file, index);
+ }
+ 
++#ifdef CONFIG_CACHE_EXT
++bool coldstart_is_protected(dev_t dev, unsigned long ino);
++#else
++static inline bool coldstart_is_protected(dev_t dev, unsigned long ino)
++{
++	return false;
++}
++#endif
++
+ #endif /* _LINUX_COLDSTART_PREFETCH_H */
+diff --git a/mm/coldstart_prefetch.c b/mm/coldstart_prefetch.c
+index 1111111..2222222 100644
+--- a/mm/coldstart_prefetch.c
++++ b/mm/coldstart_prefetch.c
+@@ -47,6 +47,51 @@ static atomic64_t cs_stat_prefetched = ATOMIC64_INIT(0);
+ static atomic64_t cs_stat_skipped = ATOMIC64_INIT(0);
+ static struct workqueue_struct *cs_ra_wq;
+ 
++#ifdef CONFIG_CACHE_EXT
++#define CS_PROT_SLOTS		16
++#define CS_PROT_TTL_NS		(10ULL * NSEC_PER_SEC)
++
++struct cs_prot_slot {
++	dev_t dev;
++	unsigned long ino;
++	u64 until_ns;
++};
++
++static struct cs_prot_slot cs_prot_ring[CS_PROT_SLOTS];
++static atomic_t cs_prot_idx = ATOMIC_INIT(0);
++
++static void cs_mark_protected(struct inode *inode)
++{
++	u32 slot = (u32)atomic_inc_return(&cs_prot_idx) & (CS_PROT_SLOTS - 1);
++	u64 until = ktime_get_ns() + CS_PROT_TTL_NS;
++
++	WRITE_ONCE(cs_prot_ring[slot].dev, inode->i_sb->s_dev);
++	WRITE_ONCE(cs_prot_ring[slot].ino, inode->i_ino);
++	smp_wmb();
++	WRITE_ONCE(cs_prot_ring[slot].until_ns, until);
++}
++
++bool coldstart_is_protected(dev_t dev, unsigned long ino)
++{
++	u64 now = ktime_get_ns();
++	int i;
++
++	for (i = 0; i < CS_PROT_SLOTS; i++) {
++		u64 until = READ_ONCE(cs_prot_ring[i].until_ns);
++
++		if (until <= now)
++			continue;
++		smp_rmb();
++		if (READ_ONCE(cs_prot_ring[i].ino) == ino &&
++		    READ_ONCE(cs_prot_ring[i].dev) == dev)
++			return true;
++	}
++	return false;
++}
++#else
++static inline void cs_mark_protected(struct inode *inode) {}
++#endif
++
+ static void cs_disarm_work_fn(struct work_struct *work)
+ {
+ 	unsigned long flags;
+@@ -162,6 +207,8 @@ static void cs_ra_job_fn(struct work_struct *work)
+ 	    (!mapping->a_ops->readahead && !mapping->a_ops->read_folio))
+ 		goto out_close;
+ 
++	cs_mark_protected(file_inode(filp));
++
+ 	max_idx = DIV_ROUND_UP(i_size_read(file_inode(filp)), PAGE_SIZE);
+ 	cur = job->start;
+ 	if (cur >= max_idx)
 diff --git a/mm/Kconfig b/mm/Kconfig
 index 0d5e085..ee70ddb 100644
 --- a/mm/Kconfig
@@ -715,3 +924,27 @@ index 8dc2772..e62cfc8 100644
  				sorted += delta;
  			else if (isolate_folio(lruvec, folio, sc)) {
  				list_add(&folio->lru, list);
+@@ -4856,15 +5473,22 @@ static int get_tier_idx(struct lruvec *lruvec, int type)
+ 	return tier - 1;
+ }
+ 
+-static int get_type_to_scan(struct lruvec *lruvec, int swappiness)
++static int get_type_to_scan(struct lruvec *lruvec, int swappiness, int sc_priority)
+ {
+ 	struct ctrl_pos sp, pv;
++	int ce;
+ 
+ 	if (swappiness <= MIN_SWAPPINESS + 1)
+ 		return LRU_GEN_FILE;
+ 
+ 	if (swappiness >= MAX_SWAPPINESS)
+ 		return LRU_GEN_ANON;
++
++	ce = cache_ext_choose_reclaim_type(lruvec, swappiness, sc_priority);
++	if (ce == CACHE_EXT_RECLAIM_FILE)
++		return LRU_GEN_FILE;
++	if (ce == CACHE_EXT_RECLAIM_ANON)
++		return LRU_GEN_ANON;
+ 	/*
+ 	 * Compare the sum of all tiers of anon with that of file to determine
+ 	 * which type to scan.

@@ -27,12 +27,13 @@ struct chaos_topo_ffi {
 	__u32 c1_rep_cpu;
 };
 
-_Static_assert(sizeof(struct chaos_cfg) == 100, "chaos_cfg ABI");
+_Static_assert(sizeof(struct chaos_cfg) == 104, "chaos_cfg ABI");
 _Static_assert(sizeof(struct chaos_gpu_state) == 64, "chaos_gpu_state ABI");
 _Static_assert(sizeof(struct chaos_pmu_state) == 40, "chaos_pmu_state ABI");
 _Static_assert(sizeof(struct chaos_binder_state) == 40, "chaos_binder_state ABI");
-_Static_assert(STAT_NR == 49, "STAT_NR ABI");
-_Static_assert(sizeof(struct chaos_stats) == 392, "chaos_stats ABI");
+_Static_assert(sizeof(struct chaos_vsync_state) == 40, "chaos_vsync_state ABI");
+_Static_assert(STAT_NR == 50, "STAT_NR ABI");
+_Static_assert(sizeof(struct chaos_stats) == 400, "chaos_stats ABI");
 _Static_assert(sizeof(struct chaos_topo_ffi) == 40, "chaos_topo ABI");
 
 extern int chaos_rust_main(int argc, char **argv);
@@ -44,7 +45,7 @@ int main(int argc, char **argv)
 
 static void disable_tp_autoattach(struct chaos_bpf *skel)
 {
-	struct bpf_program *progs[11] = {
+	struct bpf_program *progs[12] = {
 		skel->progs.tp_kgsl_gpubusy_prog,
 		skel->progs.tp_kgsl_pwrlevel_prog,
 		skel->progs.tp_kgsl_issueibcmds_prog,
@@ -56,9 +57,10 @@ static void disable_tp_autoattach(struct chaos_bpf *skel)
 		skel->progs.tp_binder_thread_selected_prog,
 		skel->progs.tp_binder_transaction_received_prog,
 		skel->progs.tp_binder_wait_for_work_prog,
+		skel->progs.tp_drm_vblank_prog,
 	};
 
-	for (int i = 0; i < 11; i++)
+	for (int i = 0; i < 12; i++)
 		if (progs[i])
 			bpf_program__set_autoattach(progs[i], false);
 }
@@ -133,6 +135,8 @@ void chaos_ffi_pin_core_maps(struct chaos_bpf *skel)
 	bpf_map__pin(skel->maps.gpu_state, CHAOS_PIN_GPU);
 	unlink(CHAOS_PIN_BINDER);
 	bpf_map__pin(skel->maps.binder_state, CHAOS_PIN_BINDER);
+	unlink(CHAOS_PIN_VSYNC);
+	bpf_map__pin(skel->maps.vsync_state, CHAOS_PIN_VSYNC);
 }
 
 int chaos_ffi_attach_gpu(struct chaos_bpf *skel, struct bpf_link **links, bool pin)
@@ -230,15 +234,30 @@ struct bpf_link *chaos_ffi_attach_pmu(struct chaos_bpf *skel, bool pin)
 	return plink;
 }
 
+struct bpf_link *chaos_ffi_attach_vsync(struct chaos_bpf *skel, bool pin)
+{
+	struct bpf_link *vlink = bpf_program__attach(skel->progs.tp_drm_vblank_prog);
+
+	if (pin && vlink) {
+		unlink(CHAOS_PIN_TP_VBLANK);
+		if (bpf_link__pin(vlink, CHAOS_PIN_TP_VBLANK) != 0)
+			fprintf(stderr, "chaos: warn: pin %s failed: %s\n",
+				CHAOS_PIN_TP_VBLANK, strerror(errno));
+	}
+	return vlink;
+}
+
 void chaos_ffi_read_states(struct chaos_bpf *skel,
 			   struct chaos_gpu_state *gs,
 			   struct chaos_pmu_state *ps,
-			   struct chaos_binder_state *bs)
+			   struct chaos_binder_state *bs,
+			   struct chaos_vsync_state *vs)
 {
 	__u32 zero = 0;
 	bpf_map__lookup_elem(skel->maps.gpu_state, &zero, sizeof(zero), gs, sizeof(*gs), 0);
 	bpf_map__lookup_elem(skel->maps.pmu_state, &zero, sizeof(zero), ps, sizeof(*ps), 0);
 	bpf_map__lookup_elem(skel->maps.binder_state, &zero, sizeof(zero), bs, sizeof(*bs), 0);
+	bpf_map__lookup_elem(skel->maps.vsync_state, &zero, sizeof(zero), vs, sizeof(*vs), 0);
 }
 
 int chaos_ffi_obj_get(const char *path)

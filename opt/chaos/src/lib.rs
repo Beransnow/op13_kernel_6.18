@@ -12,16 +12,17 @@ use std::time::Duration;
 
 use abi::{
     chaos_ffi_attach_binder, chaos_ffi_attach_gpu, chaos_ffi_attach_ops, chaos_ffi_attach_pmu,
-    chaos_ffi_destroy, chaos_ffi_link_destroy, chaos_ffi_link_pin, chaos_ffi_map_lookup,
-    chaos_ffi_map_update, chaos_ffi_num_possible_cpus, chaos_ffi_obj_get, chaos_ffi_open_load,
-    chaos_ffi_pin_core_maps, chaos_ffi_read_states, chaos_ffi_seed_cfg, chaos_ffi_update_pmu_cpu,
-    close, dup2, fork, get_profile_preset, kill, nice, open, open_pmu_event, profile_name,
-    reset_and_install_signals, setsid, stop_requested, ChaosBinderState, ChaosCfg, ChaosGpuState,
-    ChaosPmuState, ChaosStats, ALL_PIN_FILES, CHAOS_NR_CPUS, CHAOS_PIN_BINDER, CHAOS_PIN_CFG,
-    CHAOS_PIN_DIR, CHAOS_PIN_GPU, CHAOS_PIN_LINK, CHAOS_PIN_PMU, CHAOS_PIN_STATS, O_RDWR,
-    PERF_TYPE_RAW, PRESET_AUTO, PROFILE_CUSTOM, SIGTERM, STAT_DVFS_RATELIMIT, STAT_DVFS_SET,
-    STAT_DVFS_SKIP, STAT_LAT_GE8M, STAT_LAT_LT200, STAT_LAT_LT2M, STAT_LAT_LT50, STAT_LAT_LT500,
-    STAT_LAT_LT8M, STAT_NAMES, STAT_NR, STAT_TIER0, STAT_TIER1, STAT_TIER2, STAT_TIER3, TUNE_TABLE,
+    chaos_ffi_attach_vsync, chaos_ffi_destroy, chaos_ffi_link_destroy, chaos_ffi_link_pin,
+    chaos_ffi_map_lookup, chaos_ffi_map_update, chaos_ffi_num_possible_cpus, chaos_ffi_obj_get,
+    chaos_ffi_open_load, chaos_ffi_pin_core_maps, chaos_ffi_read_states, chaos_ffi_seed_cfg,
+    chaos_ffi_update_pmu_cpu, close, dup2, fork, get_profile_preset, kill, nice, open,
+    open_pmu_event, profile_name, reset_and_install_signals, setsid, stop_requested,
+    ChaosBinderState, ChaosCfg, ChaosGpuState, ChaosPmuState, ChaosStats, ChaosVsyncState,
+    ALL_PIN_FILES, CHAOS_NR_CPUS, CHAOS_PIN_BINDER, CHAOS_PIN_CFG, CHAOS_PIN_DIR, CHAOS_PIN_GPU,
+    CHAOS_PIN_LINK, CHAOS_PIN_PMU, CHAOS_PIN_STATS, CHAOS_PIN_VSYNC, O_RDWR, PERF_TYPE_RAW,
+    PRESET_AUTO, PROFILE_CUSTOM, SIGTERM, STAT_DVFS_RATELIMIT, STAT_DVFS_SET, STAT_DVFS_SKIP,
+    STAT_LAT_GE8M, STAT_LAT_LT200, STAT_LAT_LT2M, STAT_LAT_LT50, STAT_LAT_LT500, STAT_LAT_LT8M,
+    STAT_NAMES, STAT_NR, STAT_TIER0, STAT_TIER1, STAT_TIER2, STAT_TIER3, TUNE_TABLE,
 };
 use sysfs::{
     enforce_conflicts_once, ensure_state_dirs, isolate_oppo_conflicts, kernel_has_native_chaos_gate,
@@ -161,6 +162,10 @@ fn cmd_start(prof_arg: Option<&str>, force_legacy: bool) -> i32 {
         unsafe { chaos_ffi_link_destroy(l) };
     }
 
+    let vlink = unsafe { chaos_ffi_attach_vsync(skel, true) };
+    let vsync_tp = i32::from(!vlink.is_null());
+    unsafe { chaos_ffi_link_destroy(vlink) };
+
     let pmu_cpus = setup_pmu_events(skel);
     if pmu_cpus > 0 {
         let plink = unsafe { chaos_ffi_attach_pmu(skel, true) };
@@ -175,7 +180,7 @@ fn cmd_start(prof_arg: Option<&str>, force_legacy: bool) -> i32 {
 
     let state = read_sysfs("/sys/kernel/sched_ext/state").unwrap_or_else(|_| "unknown".into());
     println!(
-        "chaos: started (state={state}, mode={}, profile={}, pinned={CHAOS_PIN_LINK}, gov={gov}, knobs={touched_knobs}, kgsl_tp={kgsl_tp}/6, binder_tp={binder_tp}/4, pmu_cpus={pmu_cpus}/8, topo=c0:0x{:x}({},fmin={}) c1:0x{:x}({},fmin={}), lb_enable=untouched, panic_on_walt_bug=0)",
+        "chaos: started (state={state}, mode={}, profile={}, pinned={CHAOS_PIN_LINK}, gov={gov}, knobs={touched_knobs}, kgsl_tp={kgsl_tp}/6, binder_tp={binder_tp}/4, vsync_tp={vsync_tp}/1, pmu_cpus={pmu_cpus}/8, topo=c0:0x{:x}({},fmin={}) c1:0x{:x}({},fmin={}), lb_enable=untouched, panic_on_walt_bug=0)",
         if native_gate { "native-gated" } else { "legacy-isolated" },
         profile_name(init_cfg.profile_id),
         topo.c0_mask, topo.c0_cap, topo.c0_fmin_perf,
@@ -197,6 +202,8 @@ fn cmd_verify() -> i32 {
     let mut binder_links = [ptr::null_mut::<c_void>(); 4];
     let kgsl_tp = unsafe { chaos_ffi_attach_gpu(skel, gpu_links.as_mut_ptr(), false) };
     let binder_tp = unsafe { chaos_ffi_attach_binder(skel, binder_links.as_mut_ptr(), false) };
+    let vlink = unsafe { chaos_ffi_attach_vsync(skel, false) };
+    let vsync_tp = i32::from(!vlink.is_null());
     let pmu_cpus = setup_pmu_events(skel);
     let plink = if pmu_cpus > 0 {
         unsafe { chaos_ffi_attach_pmu(skel, false) }
@@ -209,16 +216,19 @@ fn cmd_verify() -> i32 {
     let mut gs = ChaosGpuState::default();
     let mut ps = ChaosPmuState::default();
     let mut bs = ChaosBinderState::default();
+    let mut vs = ChaosVsyncState::default();
     unsafe {
-        chaos_ffi_read_states(skel, &mut gs, &mut ps, &mut bs);
+        chaos_ffi_read_states(skel, &mut gs, &mut ps, &mut bs, &mut vs);
         chaos_ffi_link_destroy(plink);
+        chaos_ffi_link_destroy(vlink);
         for l in binder_links { chaos_ffi_link_destroy(l); }
         for l in gpu_links { chaos_ffi_link_destroy(l); }
         chaos_ffi_destroy(skel);
     }
 
     println!(
-        "chaos verify: OK (bpf_load=0 kgsl_tp={kgsl_tp}/6 binder_tp={binder_tp}/4 binder_sync={} binder_hops={} binder_bg={} binder_sel={} binder_recv={} pmu_cpus={pmu_cpus}/8 pmu_samples={} avg_ipc={:.2} avg_mem={}% gpu_busy={}% gpu_submits={} gpu_samples={})",
+        "chaos verify: OK (bpf_load=0 kgsl_tp={kgsl_tp}/6 binder_tp={binder_tp}/4 vsync_tp={vsync_tp}/1 vsync_hz={} vsync_pulses={} binder_sync={} binder_hops={} binder_bg={} binder_sel={} binder_recv={} pmu_cpus={pmu_cpus}/8 pmu_samples={} avg_ipc={:.2} avg_mem={}% gpu_busy={}% gpu_submits={} gpu_samples={})",
+        vs.hz, vs.pulses,
         bs.sync_txns, bs.chain_hops, bs.async_bg_txns, bs.sel_hits, bs.recv_hits,
         ps.samples, ps.avg_ipc_x100 as f64 / 100.0, ps.avg_mem_pct,
         gs.busy_pct, gs.submit_cnt, gs.busy_samples
@@ -533,6 +543,18 @@ fn cmd_status() -> i32 {
             );
         }
         unsafe { close(bfd) };
+    }
+
+    let vfd = bpf_obj_get_path(CHAOS_PIN_VSYNC);
+    if vfd >= 0 {
+        let mut vs = ChaosVsyncState::default();
+        if unsafe { chaos_ffi_map_lookup(vfd, &zero as *const u32 as *const c_void, &mut vs as *mut ChaosVsyncState as *mut c_void) } == 0 {
+            println!(
+                "vsync=on hz={} period_us={} pulses={} rescues={} crtc={}",
+                vs.hz, vs.period_ns / 1000, vs.pulses, vs.rescues, vs.crtc
+            );
+        }
+        unsafe { close(vfd) };
     }
 
     let fd = bpf_obj_get_path(CHAOS_PIN_STATS);

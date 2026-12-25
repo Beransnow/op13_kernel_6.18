@@ -262,6 +262,13 @@ struct {
 } gpu_state SEC(".maps");
 
 struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(key_size, sizeof(u32));
+	__uint(value_size, sizeof(struct chaos_vsync_state));
+	__uint(max_entries, 1);
+} vsync_state SEC(".maps");
+
+struct {
 	__uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);
 	__uint(key_size, sizeof(u32));
 	__uint(value_size, sizeof(u32));
@@ -490,6 +497,68 @@ struct tp_kgsl_thermal_constraint {
 	u64 pad0;
 	s32 max_freq;
 };
+
+/* /sys/kernel/tracing/events/drm/drm_vblank_event/format:
+ *   common: 8B, s32 crtc @8, u32 seq @12, s64 time @16, u8 high_prec @24
+ */
+struct tp_drm_vblank_event {
+	u64 pad0;
+	s32 crtc;
+	u32 seq;
+	s64 time;
+	u8  high_prec;
+};
+
+static struct chaos_vsync_state g_vsync;
+
+static __always_inline bool vsync_deadline_urgent(u64 now)
+{
+	u64 lv = CHAOS_READ_ONCE(g_vsync.last_vsync_ns);
+	u32 pns = CHAOS_READ_ONCE(g_vsync.period_ns);
+	u64 elapsed;
+	u32 thresh;
+
+	if (!lv || pns < 5000000U || pns > 25000000U || now <= lv)
+		return false;
+	elapsed = now - lv;
+	if (elapsed >= (u64)pns)
+		return false;
+	/* 68.75% of live hardware frame budget (branchless bit shifts). */
+	thresh = (pns >> 1) + (pns >> 3) + (pns >> 4);
+	return elapsed >= (u64)thresh;
+}
+
+SEC("tp/drm/drm_vblank_event")
+int tp_drm_vblank_prog(struct tp_drm_vblank_event *ctx)
+{
+	u64 now = bpf_ktime_get_ns();
+	u64 prev = g_vsync.last_vsync_ns;
+	u32 zero = 0;
+	struct chaos_vsync_state *m;
+
+	if (ctx->crtc != 0)
+		return 0;
+
+	if (prev && now > prev) {
+		u64 delta = now - prev;
+
+		if (delta >= 5000000ULL && delta <= 25000000ULL) {
+			u32 p = g_vsync.period_ns;
+
+			p = p ? ((p * 3U + (u32)delta) >> 2) : (u32)delta;
+			g_vsync.period_ns = p;
+			g_vsync.hz = (u32)((1000000000ULL + (u64)(p >> 1)) / (u64)p);
+		}
+	}
+	g_vsync.last_vsync_ns = now;
+	g_vsync.pulses++;
+	g_vsync.crtc = (u32)ctx->crtc;
+
+	m = bpf_map_lookup_elem(&vsync_state, &zero);
+	if (m)
+		*m = g_vsync;
+	return 0;
+}
 
 static __always_inline void sync_gpu_map(void)
 {
@@ -1588,6 +1657,18 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 				    tctx->util_ewma < promo_util + 80U)
 					stat_inc(st, STAT_PMU_COMPUTE_BOOST);
 			}
+			if (c->vsync_synergy && (tier == TIER_INTERACTIVE || vendor_heavy) &&
+			    tctx->util_ewma >= (c->c1_demote_util >> 1) &&
+			    vsync_deadline_urgent(now)) {
+				if (promo_util > c->c1_demote_util)
+					promo_util = c->c1_demote_util;
+				if (vendor_heavy || direct_t0 || umin >= c->t0_uclamp_min) {
+					want_c1 = true;
+					stat_inc(st, STAT_VSYNC_RESCUE);
+					CHAOS_WRITE_ONCE(g_vsync.rescues,
+							 CHAOS_READ_ONCE(g_vsync.rescues) + 1);
+				}
+			}
 			if (umin >= c->c1_promote_uclamp || tctx->util_ewma >= promo_util) {
 				want_c1 = true;
 			} else if (tctx->last_cluster == 1 &&
@@ -2257,7 +2338,8 @@ void BPF_STRUCT_OPS(chaos_dispatch, s32 cpu, struct task_struct *prev)
 static __always_inline void maybe_emit_soc_hint(const struct task_struct *p,
 						const struct task_ctx *tctx,
 						struct cpu_ctx *cctx, u64 now,
-						bool gpu_bound, bool memwall)
+						bool gpu_bound, bool memwall,
+						bool vsync_urgent)
 {
 	if (!bpf_ksym_exists(scx_bpf_chaos_soc_hint) || !cctx || !tctx)
 		return;
@@ -2267,14 +2349,14 @@ static __always_inline void maybe_emit_soc_hint(const struct task_struct *p,
 
 	{
 		u32 en_adios = (tctx->tier == TIER_INTERACTIVE && tctx->t0_direct) ? CHAOS_SOC_EN_ADIOS : 0U;
-		u32 en_kgsl = (gpu_bound || (tctx->vendor_heavy && tctx->util_ewma >= 520U)) ? CHAOS_SOC_EN_KGSL : 0U;
-		u32 en_dcvs = memwall ? CHAOS_SOC_EN_DCVS : 0U;
+		u32 en_kgsl = (gpu_bound || vsync_urgent || (tctx->vendor_heavy && tctx->util_ewma >= 520U)) ? CHAOS_SOC_EN_KGSL : 0U;
+		u32 en_dcvs = (memwall || vsync_urgent) ? CHAOS_SOC_EN_DCVS : 0U;
 		u32 flags = en_adios | en_kgsl | en_dcvs;
 
 		barrier_var(flags);
 		if (flags) {
-			u32 gpu_boost = en_kgsl ? (gpu_bound ? 2U : 1U) : 0U;
-			u32 ddr_pct = en_dcvs ? ((tctx->util_ewma >= 760U) ? 80U : 60U) : 0U;
+			u32 gpu_boost = en_kgsl ? ((gpu_bound || vsync_urgent) ? 2U : 1U) : 0U;
+			u32 ddr_pct = en_dcvs ? ((tctx->util_ewma >= 760U || vsync_urgent) ? 80U : 60U) : 0U;
 			u32 t0_tgid = en_adios ? (u32)p->tgid : 0U;
 
 			cctx->last_soc_ts = now;
@@ -2377,10 +2459,14 @@ void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 			bool gpu_bound = c->gpu_synergy && task_is_gpu_bound(tctx, now);
 			bool memwall = c->pmu_synergy && tctx->util_ewma >= 520U &&
 				       task_is_pmu_memwall(tctx, now);
+			bool vsync_urgent = c->vsync_synergy &&
+					    (tctx->tier == TIER_INTERACTIVE || tctx->vendor_heavy) &&
+					    vsync_deadline_urgent(now);
 
 			barrier_var(gpu_bound);
 			barrier_var(memwall);
-			maybe_emit_soc_hint(p, tctx, cctx, now, gpu_bound, memwall);
+			barrier_var(vsync_urgent);
+			maybe_emit_soc_hint(p, tctx, cctx, now, gpu_bound, memwall, vsync_urgent);
 			update_cpuperf(cpu, c, cctx, st, now, tctx->util_ewma, umin, umax,
 				       tctx->tier, frame_elig, gpu_bound, memwall);
 		}
@@ -2535,10 +2621,14 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 			bool gpu_bound = c->gpu_synergy && task_is_gpu_bound(tctx, now);
 			bool memwall = c->pmu_synergy && tctx->util_ewma >= 520U &&
 				       task_is_pmu_memwall(tctx, now);
+			bool vsync_urgent = c->vsync_synergy &&
+					    (tctx->tier == TIER_INTERACTIVE || tctx->vendor_heavy) &&
+					    vsync_deadline_urgent(now);
 
 			barrier_var(gpu_bound);
 			barrier_var(memwall);
-			maybe_emit_soc_hint(p, tctx, cctx, now, gpu_bound, memwall);
+			barrier_var(vsync_urgent);
+			maybe_emit_soc_hint(p, tctx, cctx, now, gpu_bound, memwall, vsync_urgent);
 			update_cpuperf(cpu, c, cctx, st, now, tctx->util_ewma, umin, umax,
 				       tctx->tier, frame_elig, gpu_bound, memwall);
 		}

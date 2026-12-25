@@ -112,6 +112,21 @@ static void sync_top_app_uids(int map_fd, uint32_t *prev_uids, int *prev_cnt)
 	*prev_cnt = cur_cnt;
 }
 
+static void read_small_file(const char *path, char *out, size_t sz)
+{
+	FILE *f = fopen(path, "r");
+
+	out[0] = '\0';
+	if (!f)
+		return;
+	if (fgets(out, (int)sz, f)) {
+		size_t n = strlen(out);
+		while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r'))
+			out[--n] = '\0';
+	}
+	fclose(f);
+}
+
 static void print_status(void)
 {
 	FILE *f = fopen("/proc/cache_ext", "r");
@@ -124,6 +139,21 @@ static void print_status(void)
 		fclose(f);
 	} else {
 		printf("/proc/cache_ext unavailable (%s)\n", strerror(errno));
+	}
+
+	char corder[32], en64[64], alloc64[32], fb64[32];
+	read_small_file("/proc/sys/vm/compact_target_order", corder, sizeof(corder));
+	read_small_file("/sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled",
+			en64, sizeof(en64));
+	read_small_file("/sys/kernel/mm/transparent_hugepage/hugepages-64kB/stats/anon_fault_alloc",
+			alloc64, sizeof(alloc64));
+	read_small_file("/sys/kernel/mm/transparent_hugepage/hugepages-64kB/stats/anon_fault_fallback",
+			fb64, sizeof(fb64));
+	if (corder[0] || en64[0]) {
+		printf("=== CONTPTE 64KB mTHP ===\n"
+		       "compact_target_order=%s hugepages-64kB=%s alloc=%s fallback=%s\n",
+		       corder[0] ? corder : "?", en64[0] ? en64 : "?",
+		       alloc64[0] ? alloc64 : "0", fb64[0] ? fb64 : "0");
 	}
 
 	int sfd = bpf_obj_get(CE_PIN_STATS);
@@ -143,6 +173,7 @@ static void print_status(void)
 		for (int i = 0; i < ncpus; i++) {
 			sum.evict_total += percpu[i].evict_total;
 			sum.evict_protect_t0 += percpu[i].evict_protect_t0;
+			sum.evict_protect_coldstart += percpu[i].evict_protect_coldstart;
 			sum.evict_protect_refault += percpu[i].evict_protect_refault;
 			sum.evict_protect_fg += percpu[i].evict_protect_fg;
 			sum.evict_protect_exec += percpu[i].evict_protect_exec;
@@ -152,15 +183,21 @@ static void print_status(void)
 			sum.evict_default += percpu[i].evict_default;
 			sum.added_total += percpu[i].added_total;
 			sum.added_refault += percpu[i].added_refault;
+			sum.reclaim_total += percpu[i].reclaim_total;
+			sum.reclaim_file += percpu[i].reclaim_file;
+			sum.reclaim_anon += percpu[i].reclaim_anon;
+			sum.reclaim_default += percpu[i].reclaim_default;
 		}
 		printf("=== BPF policy breakdown ===\n"
 		       "evict_total=%llu default=%llu\n"
-		       "protect: t0=%llu refault=%llu fg=%llu exec=%llu hot=%llu\n"
+		       "protect: t0=%llu coldstart=%llu refault=%llu fg=%llu exec=%llu hot=%llu\n"
 		       "evict:   stream=%llu cold_large=%llu\n"
-		       "added:   total=%llu refault=%llu\n",
+		       "added:   total=%llu refault=%llu\n"
+		       "reclaim: total=%llu file=%llu anon=%llu default=%llu\n",
 		       (unsigned long long)sum.evict_total,
 		       (unsigned long long)sum.evict_default,
 		       (unsigned long long)sum.evict_protect_t0,
+		       (unsigned long long)sum.evict_protect_coldstart,
 		       (unsigned long long)sum.evict_protect_refault,
 		       (unsigned long long)sum.evict_protect_fg,
 		       (unsigned long long)sum.evict_protect_exec,
@@ -168,7 +205,11 @@ static void print_status(void)
 		       (unsigned long long)sum.evict_force_stream,
 		       (unsigned long long)sum.evict_force_cold_large,
 		       (unsigned long long)sum.added_total,
-		       (unsigned long long)sum.added_refault);
+		       (unsigned long long)sum.added_refault,
+		       (unsigned long long)sum.reclaim_total,
+		       (unsigned long long)sum.reclaim_file,
+		       (unsigned long long)sum.reclaim_anon,
+		       (unsigned long long)sum.reclaim_default);
 	}
 	free(percpu);
 	close(sfd);
@@ -213,6 +254,7 @@ int main(int argc, char **argv)
 		.large_file_pages = 4096,
 		.enable_protect = 1,
 		.enable_evict = 1,
+		.enable_reclaim = 1,
 	};
 	uint32_t zero = 0;
 	if (bpf_map__update_elem(skel->maps.cfg_map, &zero, sizeof(zero),

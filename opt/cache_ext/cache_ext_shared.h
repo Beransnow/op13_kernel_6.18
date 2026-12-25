@@ -17,6 +17,10 @@
 #define CE_VERDICT_PROTECT	1
 #define CE_VERDICT_EVICT	2
 
+#define CE_RECLAIM_DEFAULT	0
+#define CE_RECLAIM_FILE		1
+#define CE_RECLAIM_ANON		2
+
 #define CE_F_EXEC		(1U << 0)
 #define CE_F_MAPPED		(1U << 1)
 #define CE_F_WORKINGSET		(1U << 2)
@@ -25,6 +29,7 @@
 #define CE_F_REFAULT		(1U << 5)
 #define CE_F_EROFS		(1U << 6)
 #define CE_F_F2FS		(1U << 7)
+#define CE_F_COLDSTART		(1U << 8)
 
 #define CE_INODE_MAP_MAX	8192
 #define CE_FG_UID_MAX		64
@@ -57,12 +62,13 @@ struct ce_cfg {
 	CE_U32 large_file_pages;	/* Cold bg large file threshold (default 4096 = 16MB) */
 	CE_U32 enable_protect;		/* 1 = enable PROTECT verdicts */
 	CE_U32 enable_evict;		/* 1 = enable EVICT verdicts */
-	CE_U32 pad;
+	CE_U32 enable_reclaim;		/* 1 = enable dynamic anon/file reclaim steering */
 };
 
 struct ce_stats {
 	CE_U64 evict_total;
 	CE_U64 evict_protect_t0;
+	CE_U64 evict_protect_coldstart;
 	CE_U64 evict_protect_refault;
 	CE_U64 evict_protect_fg;
 	CE_U64 evict_protect_exec;
@@ -72,6 +78,10 @@ struct ce_stats {
 	CE_U64 evict_default;
 	CE_U64 added_total;
 	CE_U64 added_refault;
+	CE_U64 reclaim_total;
+	CE_U64 reclaim_file;
+	CE_U64 reclaim_anon;
+	CE_U64 reclaim_default;
 };
 
 #endif /* _CACHE_EXT_SHARED_H */

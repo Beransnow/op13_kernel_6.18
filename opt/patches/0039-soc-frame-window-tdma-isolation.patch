@@ -29,12 +29,12 @@ diff --git a/include/linux/chaos_soc.h b/include/linux/chaos_soc.h
  	u64 gpu_boost_until_ns;
  	u32 ddr_boost_pct;
  	u64 ddr_boost_until_ns;
-+	u64 frame_gate_until_ns;
  	u32 t0_tgids[CHAOS_SOC_T0_SLOTS];
  	u64 t0_until_ns[CHAOS_SOC_T0_SLOTS];
  	atomic64_t adios_t0_hits;
  	atomic64_t kgsl_boosts;
  	atomic64_t dcvs_kicks;
++	u64 frame_gate_until_ns;
 +	atomic64_t tdma_compact_yields;
 +	atomic64_t tdma_gc_yields;
 +	atomic64_t tdma_wb_yields;

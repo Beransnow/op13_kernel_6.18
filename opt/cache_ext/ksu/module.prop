@@ -1,0 +1,6 @@
+id=op13_cache_ext
+name=OP13 cache_ext (eBPF Programmable Page Cache)
+version=v1.0
+versionCode=100
+author=walunt236
+description=SOSP 2025 cache_ext-inspired eBPF struct_ops page cache policy (scan-resistant stream eviction + refault shield + foreground app & chaos T0 protection)

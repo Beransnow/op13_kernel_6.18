@@ -163,10 +163,10 @@ index ee709d2f3..e71604dd9 100644
 +
 +	sheaf_cache_32 = kmem_cache_create("slab_sheaf_32",
 +			struct_size_t(struct slab_sheaf, objects, 32), 0,
-+			SLAB_NO_MERGE | SLAB_PANIC | SLAB_NO_OBJ_EXT, NULL);
++			SLAB_NO_MERGE | SLAB_PANIC | SLAB_NOLEAKTRACE, NULL);
 +	sheaf_cache_16 = kmem_cache_create("slab_sheaf_16",
 +			struct_size_t(struct slab_sheaf, objects, 16), 0,
-+			SLAB_NO_MERGE | SLAB_PANIC | SLAB_NO_OBJ_EXT, NULL);
++			SLAB_NO_MERGE | SLAB_PANIC | SLAB_NOLEAKTRACE, NULL);
 +
 +	for (type = 0; type < NR_KMALLOC_TYPES; type++) {
 +		if (type != KMALLOC_NORMAL && type != KMALLOC_RECLAIM &&
